@@ -119,7 +119,6 @@ from runquota_protocol import observedCpuPct
 import runquota_client
 import runquota_core
 import runquota_observation_store
-import runquota_observation_store/ambient_cadence
 import daemon_binary
 import pinned_cpu_pressure
 import scratch_root
@@ -150,12 +149,6 @@ var
   spinnerBurn: Atomic[bool]
   spinnerDeadline: Atomic[float]
   spinnerSink: array[maxSpinners, uint64]
-
-const probeSlots = 256
-var
-  probeStop: Atomic[bool]
-  probeCount: Atomic[int]
-  probeSamples: array[probeSlots, float]
 
 proc spinner(slot: int) {.thread.} =
   var x = 0'u64
@@ -575,55 +568,45 @@ const
     ## measured loss on this platform is between one in eight on a quiet
     ## host and a little over one in four while the rest of this suite is
     ## running. The allowance is roughly twice the worse of those.
+  clockBandLow = 0.95
+  clockBandHigh = 1.05
+    ## The capacity band's tolerance. A wall delta outside this fraction of
+    ## the monotonic delta is already more than that band can absorb, so a
+    ## floor counted from the wall clock is not one a sampler that kept its
+    ## cadence in running time can be held to. The edges are strict, the
+    ## same `>` and `<` as the band.
 
-proc samplerCadenceStarvation(medianWakeStretch: float): string =
-  ## Why the row-count floor and the cadence-gap ceiling cannot be judged,
-  ## or "" when they can.
+proc clockDisagreement(wallMillis, monoMillis: float): string =
+  ## Why the wall-clock cadence floor is not the floor to judge, or ""
+  ## when the two clocks agree within `clockBandLow`..`clockBandHigh`.
   ##
-  ## `waitAmbientCadence` returns once per call. A host that returns from
-  ## a `cadenceMillis` wait more than `cadenceLossAllowance` times later
-  ## does not leave a perfect sampler enough wakeups to clear a floor of
-  ## half the wall-clock ticks: rows track wakeups, `eligibleTicks` tracks
-  ## the wall clock. A wakeup that came back on time is not this, and an
-  ## idle host (measured stretch 1.00, 39 rows against a floor of 19) is
-  ## still judged. A sampler that sleeps too long while the host returns
-  ## on time still fails the floor. No measurement (a stretch of 0, the
-  ## probe never completed a wait) does not skip.
-  if medianWakeStretch <= 0.0 or
-      medianWakeStretch <= float(cadenceLossAllowance):
+  ## The sampler writes one row per wakeup and does not catch up a period
+  ## it missed. Those wakeups advance with the guest. A wall clock that
+  ## jumps while the guest is stopped counts ticks the sampler was never
+  ## running to write. Recorded (job 153504389926): eligible=100, which is
+  ## 22200 ms of wall for this window's formula, and 43 rows. 43 rows is a
+  ## monotonic window of 10000 ms (eligible 39). No measurement (a
+  ## non-positive delta) does not skip. The floor that is judged is the
+  ## monotonic one, so a sampler that slept through running time still
+  ## fails it.
+  if wallMillis <= 0.0 or monoMillis <= 0.0:
     return ""
-  "a " & $cadenceMillis & " ms cadence wakeup took " &
-    formatFloat(medianWakeStretch, ffDecimal, 2) &
-    "x as long as asked, past the " & $cadenceLossAllowance &
-    "x loss allowance, so the sampler could not have written half the " &
-    "wall-clock ticks"
+  let ratio = wallMillis / monoMillis
+  if ratio > clockBandLow and ratio < clockBandHigh:
+    return ""
+  "wall clock advanced " & formatFloat(wallMillis, ffDecimal, 0) &
+    " ms while monotonic time advanced " &
+    formatFloat(monoMillis, ffDecimal, 0) &
+    " ms (" & formatFloat(ratio, ffDecimal, 4) &
+    " of monotonic time), outside " &
+    formatFloat(clockBandLow, ffDecimal, 2) & ".." &
+    formatFloat(clockBandHigh, ffDecimal, 2)
 
-proc cadenceProbe() {.thread.} =
-  ## The same wait the sampler uses, taken for as long as the cadence
-  ## window is open. Each sample is how many times longer than
-  ## `cadenceMillis` the host took to return. The sampler writes one row
-  ## per return and does not catch up the periods it missed, so this is
-  ## the resource the row-count floor assumes.
-  var timer = openAmbientCadence(cadenceMillis)
-  defer: closeAmbientCadence(timer)
-  while not probeStop.load(moRelaxed):
-    let started = getMonoTime()
-    discard waitAmbientCadence(timer)
-    let stretch = float((getMonoTime() - started).inMilliseconds) /
-      float(cadenceMillis)
-    let n = probeCount.load(moRelaxed)
-    if n < probeSamples.len:
-      probeSamples[n] = stretch
-      probeCount.store(n + 1, moRelaxed)
-
-proc probeMedianStretch(): float =
-  let n = probeCount.load(moRelaxed)
-  if n <= 0:
-    return 0.0
-  var values = newSeq[float](min(n, probeSamples.len))
-  for i in 0 ..< values.len:
-    values[i] = probeSamples[i]
-  median(values)
+proc eligibleTicksOf(elapsedMillis: float): int =
+  ## Ticks whose batch had certainly closed and which a live lease could
+  ## have let write, over `elapsedMillis`. The same formula the cadence
+  ## case used to apply to the wall clock.
+  int(elapsedMillis / float(cadenceMillis)) - defaultAmbientFlushSamples - 1
 
 suite "ambient_load_attribution":
 
@@ -1235,19 +1218,29 @@ suite "ambient_load_attribution":
       daemon.close()
     check not load.running
 
-  test "the cadence floor is skipped when wakeups stretched past the loss allowance":
-    # 36 rows against a floor of 50 is about 100 wall-clock ticks and 36
-    # wakeups, 2.78x a 200 ms wait. That is past the allowance, so the
-    # floor is not judged. A wait that returned on time is judged, and so
-    # is one that took exactly the allowance (the floor is half the ticks,
-    # which a 2x wait can still meet).
-    let starved = samplerCadenceStarvation(100.0 / 36.0)
-    check starved.len > 0
-    check formatFloat(100.0 / 36.0, ffDecimal, 2) in starved
-    check $cadenceLossAllowance & "x" in starved
-    check samplerCadenceStarvation(1.0) == ""
-    check samplerCadenceStarvation(float(cadenceLossAllowance)) == ""
-    check samplerCadenceStarvation(0.0) == ""
+  test "the wall-clock cadence floor is skipped when the clocks disagree":
+    # Job 153504389926 printed eligible=100 and 43 rows for this 10000 ms
+    # window. eligible = elapsed/cadence - flush - 1, so 100 is 22200 ms of
+    # wall and 39 (a quiet run of the same window) is 10000 ms of monotonic
+    # time. 43 rows clear the monotonic floor (19) and miss the wall floor
+    # (50). A window whose clocks agree is judged on that one figure. Ten
+    # rows in the monotonic window still miss its floor.
+    let wall = 22200.0
+    let mono = 10000.0
+    let reason = clockDisagreement(wall, mono)
+    check reason.len > 0
+    check "22200" in reason
+    check "10000" in reason
+    check "0.95..1.05" in reason
+    check eligibleTicksOf(wall) == 100
+    check eligibleTicksOf(mono) == 39
+    check 43 >= eligibleTicksOf(mono) div cadenceLossAllowance
+    check 43 < eligibleTicksOf(wall) div cadenceLossAllowance
+    check 10 < eligibleTicksOf(mono) div cadenceLossAllowance
+    check clockDisagreement(mono, mono) == ""
+    check clockDisagreement(mono * clockBandLow, mono).len > 0
+    check clockDisagreement(mono * clockBandHigh, mono).len > 0
+    check clockDisagreement(0.0, mono) == ""
 
   test "a real daemon samples on a fixed cadence, independent of executions":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -1266,10 +1259,10 @@ suite "ambient_load_attribution":
     putEnv("RUNQUOTA_SOCKET", socketPath)
 
     # Taken BEFORE the process exists, so the sampler inside it cannot have
-    # ticked before this instant. It is what the row ceiling below is
-    # derived from: a sampler cannot have ticked more often than its
-    # configured cadence allows in the time it has been alive.
-    let daemonStartedAt = epochTime()
+    # ticked before this instant. The row ceiling below is this monotonic
+    # interval: a sampler cannot have ticked more often than its cadence
+    # allows in the time the guest was running.
+    let daemonStartedMono = getMonoTime()
     let daemon = startProcess(daemonBinary,
       args = @["--socket", socketPath, "--observation-db", dbPath,
                "--host-identity-file", dir / "host-id",
@@ -1283,6 +1276,8 @@ suite "ambient_load_attribution":
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
     var ticksPossible = 0
     var eligibleTicks = 0
+    var wallEligible = 0
+    var clocks = ""
     # The in-flight figures this test's client declares about its own lease
     # (over the socket write path). Held as constants so the daemon's
     # `self_*` can be asserted to
@@ -1292,9 +1287,6 @@ suite "ambient_load_attribution":
       reportedRssBytes = 3_500_000_000'u64
     let reportedCpuPct = observedCpuPct(reportedCpuMilliPct)
     var reportedAt = 0'i64
-    var wakeStretch = 0.0
-    var probeThread: Thread[void]
-    var probeJoined = true
     try:
       # Exactly the three lines the daemon prints when a store path was
       # given, and then it goes quiet.
@@ -1320,7 +1312,10 @@ suite "ambient_load_attribution":
       check lease.active
       # Taken AFTER the grant returned, so the daemon granted it no later
       # than this: a budget measured from here can only be an undercount.
+      # Both clocks, so a wall jump during the window is visible beside
+      # the monotonic time the sampler was actually running.
       let leaseGrantedAt = epochTime()
+      let leaseGrantedMono = getMonoTime()
 
       # THE SOCKET WRITE PATH CLOSES THE ATTRIBUTION DEFERRAL, AND THIS IS
       # WHERE IT SHOWS.
@@ -1341,20 +1336,7 @@ suite "ambient_load_attribution":
       lease.reportObservation(reportedCpuMilliPct, reportedRssBytes,
         uint64(reportedAt))
 
-      # THE SAME WAIT THE SAMPLER IS BLOCKED IN, measured beside it. The
-      # row floor is half of the wall-clock ticks; the sampler writes one
-      # row per return and does not catch up a period it missed. The
-      # probe's median stretch is that return, independent of how many
-      # rows this daemon wrote.
-      probeStop.store(false, moRelaxed)
-      probeCount.store(0, moRelaxed)
-      createThread(probeThread, cadenceProbe)
-      probeJoined = false
       sleep(cadenceWindowMillis)
-      probeStop.store(true, moRelaxed)
-      joinThread(probeThread)
-      probeJoined = true
-      wakeStretch = probeMedianStretch()
       # THE BUDGET, MEASURED, over the interval rows could come from. A tick
       # writes a row only if a lease was live across the interval it
       # measures, so nothing before `leaseGrantedAt` counts; a row is
@@ -1377,18 +1359,29 @@ suite "ambient_load_attribution":
       # start and grant, the smaller the budget, and past 7.8 seconds it
       # went negative -- `eligible=-22` after a twelve-second start on a
       # loaded host, a figure no sampler could be held to or measured by.
+      #
+      # THE FIGURE USED IS MONOTONIC. The sampler's waits advance with the
+      # guest. A wall clock that jumps while the guest is stopped counts
+      # ticks the sampler was never running to write, and a floor taken
+      # from it fails a sampler that kept its cadence (recorded: wall
+      # eligible 100, 43 rows, monotonic eligible 39).
       let storeReadAt = epochTime()
-      eligibleTicks = int((storeReadAt - leaseGrantedAt) * 1000.0 /
-        float(cadenceMillis)) - defaultAmbientFlushSamples - 1
+      let storeReadMono = getMonoTime()
+      let wallMillis = (storeReadAt - leaseGrantedAt) * 1000.0
+      let monoMillis = float((storeReadMono - leaseGrantedMono).inMilliseconds)
+      eligibleTicks = eligibleTicksOf(monoMillis)
+      wallEligible = eligibleTicksOf(wallMillis)
+      clocks = clockDisagreement(wallMillis, monoMillis)
       let store = openObservationStore(dbPath)
       check store.captureEnabled
       rowsWhileRunning = store.readAmbientSamples()
       # How many times the fixed cadence COULD have fired since the process
-      # was created. Each iteration of the sampler loop sleeps a whole
-      # cadence before it reads anything, so this is an upper bound and not
-      # an estimate; it is read after the rows so that it can only be
-      # generous.
-      ticksPossible = int((epochTime() - daemonStartedAt) * 1000.0 /
+      # was created, in monotonic time. Each iteration of the sampler loop
+      # sleeps a whole cadence before it reads anything, so this is an
+      # upper bound and not an estimate; it is read after the rows so that
+      # it can only be generous.
+      ticksPossible = int(float(
+        (storeReadMono - daemonStartedMono).inMilliseconds) /
         float(cadenceMillis))
       check store.readExecutions().len == 0
       # One `runs` row, written at session registration. It is the only
@@ -1399,9 +1392,6 @@ suite "ambient_load_attribution":
       session.closeSession()
       client.close()
     finally:
-      if not probeJoined:
-        probeStop.store(true, moRelaxed)
-        joinThread(probeThread)
       if daemon.running:
         daemon.terminate()
         discard daemon.waitForExit(5000)
@@ -1421,28 +1411,29 @@ suite "ambient_load_attribution":
     # at or below `defaultAmbientFlushSamples` is satisfied by one.
     #
     # The ceiling is the number of times the configured cadence could have
-    # fired at all. A sampler that ignored its interval and spun exceeds
-    # it; the previous ceiling of twenty was a wall-clock guess that would
-    # simply have been wrong at this window length.
-    let cadenceStarved = samplerCadenceStarvation(wakeStretch)
+    # fired at all, in monotonic time. A sampler that ignored its interval
+    # and spun exceeds it; the previous ceiling of twenty was a wall-clock
+    # guess that would simply have been wrong at this window length.
+    #
+    # `eligibleTicks` is that monotonic budget. The floor and the
+    # more-than-one-batch check are judged against it, including when the
+    # wall clock disagrees: a sampler that did not keep its cadence in
+    # running time still fails. The skip names the wall floor that was
+    # not judged.
     echo "  m11 cadence: rows=", rowsWhileRunning.len,
       " eligible=", eligibleTicks,
+      " wallEligible=", wallEligible,
       " floor=", max(eligibleTicks div cadenceLossAllowance,
         defaultAmbientFlushSamples + 1),
       " ticksPossible=", ticksPossible,
-      " window=", cadenceWindowMillis, "ms",
-      " wakeStretch=", formatFloat(wakeStretch, ffDecimal, 2)
+      " window=", cadenceWindowMillis, "ms"
     check eligibleTicks > defaultAmbientFlushSamples
-    if cadenceStarved.len == 0:
-      check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
-      check rowsWhileRunning.len > defaultAmbientFlushSamples
-    else:
-      # Both of these assume the host returned from the cadence wait
-      # often enough to fill half the wall-clock ticks and to close more
-      # than one batch. The measured stretch says it did not. The rows
-      # that did arrive are still checked below, including the ceiling:
-      # a sampler that spun would still exceed ticksPossible.
-      echo "SKIPPED the cadence-rate comparisons: ", cadenceStarved
+    check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
+    check rowsWhileRunning.len > defaultAmbientFlushSamples
+    if clocks.len > 0:
+      echo "SKIPPED the wall-clock cadence floor: ", clocks,
+        " (wall eligible ", wallEligible,
+        ", monotonic eligible ", eligibleTicks, ")"
     check rowsWhileRunning.len <= ticksPossible
     let hostIds = block:
       var ids: seq[string] = @[]
@@ -1531,12 +1522,11 @@ suite "ambient_load_attribution":
     # negative `sampled_at` anywhere in the run drops a gap and shows up
     # here.
     check gaps.len == rowsWhileRunning.len - 1
-    # The gap band assumes the host delivered the cadence. When the probe
-    # says it did not, the band is the same fact as the row floor.
-    if cadenceStarved.len == 0:
-      let medianGap = median(gaps)
-      check medianGap >= float(cadenceMillis) * 0.8
-      check medianGap <= float(cadenceMillis) * 2.5
+    # The median gap is the sampler's own spacing. One wall jump between
+    # two rows does not move the median of a window of them.
+    let medianGap = median(gaps)
+    check medianGap >= float(cadenceMillis) * 0.8
+    check medianGap <= float(cadenceMillis) * 2.5
 
     # And the sampler stopped with the daemon.
     let settled = openObservationStore(dbPath).readAmbientSamples()

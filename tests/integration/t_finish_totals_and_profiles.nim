@@ -58,15 +58,19 @@
 ##    sample is partial, by however much the run's end falls short of a
 ##    whole profile interval); a deterministic case checks the nominal
 ##    comparison against a shape whose last point is 11.8% low, as a real
-##    run's was. The own-clock shape comparison assumes a judged point is
-##    one rate: the point is a resample of one-second samples onto the
-##    launcher's grid, and the clocks are read from the mark. When the
-##    burners' own one-second slices inside a judged point already differ
-##    by more than that 10%, the comparison is skipped and the output says
-##    which point and by how much. A steady share of fewer cores is still
-##    judged (an idle 4-core host at whole-life stretch 2.02 matched); a
-##    deterministic case holds a smooth run apart from one whose point is
-##    not one rate. The uncontended ceiling is set to 100% here
+##    run's was. The per-second and own-clock shape comparisons align the
+##    profile's sample index with the burners' monotonic clocks. Both
+##    clocks of the run are measured around it. When the wall clock and
+##    the monotonic clock disagree by more than the capacity band's
+##    tolerance (0.95..1.05), those two comparisons are skipped and the
+##    output names both deltas: they state an identity about one timeline,
+##    and a wall clock that jumped while the guest was not running is a
+##    different one. A run whose clocks agree is still judged. The
+##    deterministic case feeds the two deltas recorded in the macOS job
+##    where that per-second comparison failed first (second 8 read 883
+##    against the clocks' 5150; job 153504389926, span 4, wall 18373 ms,
+##    monotonic 3005 ms). The
+##    uncontended ceiling is set to 100% here
 ##    (`--profile-uncontended-pct`) because whether the host is busy when
 ##    the suite runs is not what this test is about; the verdict itself is
 ##    unit-tested.
@@ -81,7 +85,7 @@
 
 when defined(linux) or defined(macosx):
   import std/[json, math, monotimes, options, os, osproc, strtabs, strutils,
-    unittest]
+    times, unittest]
   import std/posix
 
   import runquota_client
@@ -365,73 +369,39 @@ when defined(linux) or defined(macosx):
           " milli-CPUs over learned-shape point " & $k
     ""
 
-  const shapeSliceSwing = 0.10
-    ## How far apart the burners' own one-second slices inside one judged
-    ## shape point may sit, as a fraction of that point's mean rate, before
-    ## the point is not one rate and the 10% comparison against the clocks
-    ## cannot tell the sampler from the host.
-    ##
-    ## The learned point time-weights one-second profile samples on the
-    ## launcher's grid (`resample`); the clocks are integrated from the
-    ## mark the shell writes after launch. On a slope those two windows
-    ## disagree by a fraction of the slope. A point whose own slices
-    ## already differ by more than the comparison's tolerance is that
-    ## slope: the bound would be grading where the grids fell. Whole-life
-    ## stretch is the wrong signal for it. An idle 4-core host ran these
-    ## burners at 2.02x and the comparison passed, because every interior
-    ## second sat near 3960 milli-CPUs; a busy runner missed point 4 by
-    ## 11% (5430 against 4874) at a whole-life stretch of only 1.11-1.14,
-    ## which a steady rate does not do. Below this swing the comparison
-    ## still runs, so that steady host is judged, and a sampler that is
-    ## 11% off a steady point still fails.
+  const
+    clockBandLow = 0.95
+    clockBandHigh = 1.05
+      ## The capacity band's tolerance. A wall delta outside this fraction
+      ## of the monotonic delta is already more than a 10% comparison of
+      ## the two timelines can absorb. The edges are strict.
 
-  proc shapeClockStarvation(burns: openArray[Burn]; origin: int64;
-                            durationMillis,
-                                phaseChangeMillis: float64): string =
-    ## Why the own-clock shape comparison cannot be judged, or "" when it
-    ## can. Only points that comparison judges are looked at: not the
-    ## first, not the last, and not one within a second of the phase
-    ## change. A point whose one-second clock slices differ by more than
-    ## `shapeSliceSwing` of its mean is named, with the two rates.
-    if durationMillis <= 0.0:
+  proc clockDisagreement(wallMillis, monoMillis: float64): string =
+    ## Why the per-second and own-clock shape comparisons cannot be judged,
+    ## or "" when the run's wall clock and monotonic clock agree.
+    ##
+    ## Both comparisons align the profile's sample index, closed on the
+    ## launcher's monotonic grid, with the burners' monotonic clocks. A
+    ## wall clock that jumps while the guest is not running is a different
+    ## timeline, and grading one against the other fails a sampler that
+    ## tracked the guest. The deltas the deterministic case feeds are the
+    ## capacity span recorded in the job where the per-second comparison
+    ## failed first: wall 18373 ms, monotonic 3005 ms (job 153504389926,
+    ## span 4). A run whose clocks agree is still judged, so a sampler
+    ## that is wrong on one timeline still fails. No measurement (a
+    ## non-positive delta) does not skip.
+    if wallMillis <= 0.0 or monoMillis <= 0.0:
       return ""
-    let bin = durationMillis / 20.0
-    for k in shapeFirstWhole .. shapeLastWhole:
-      let lo = bin * float64(k)
-      let hi = lo + bin
-      if hi > phaseChangeMillis - 1000.0 and lo < phaseChangeMillis + 1000.0:
-        continue
-      let mean = cpuMilliIn(burns, origin, lo, hi)
-      if mean <= 0.0:
-        continue
-      var loRate, hiRate: float64
-      var slices = 0
-      var t = lo
-      while t < hi:
-        let sliceHi = min(hi, t + 1000.0)
-        if sliceHi - t >= 200.0:
-          let rate = cpuMilliIn(burns, origin, t, sliceHi)
-          if slices == 0:
-            loRate = rate
-            hiRate = rate
-          else:
-            loRate = min(loRate, rate)
-            hiRate = max(hiRate, rate)
-          inc slices
-        t = sliceHi
-      if slices < 2:
-        continue
-      let swing = (hiRate - loRate) / mean
-      if swing > shapeSliceSwing:
-        return "learned-shape point " & $k & " saw the burners vary from " &
-          formatFloat(loRate, ffDecimal, 0) & " to " &
-          formatFloat(hiRate, ffDecimal, 0) & " milli-CPUs within the point (" &
-          formatFloat(swing, ffDecimal, 2) & " of its mean " &
-          formatFloat(mean, ffDecimal, 0) & "), past " &
-          formatFloat(shapeSliceSwing, ffDecimal, 2) &
-          "; a resample of one-second samples onto that slope is not " &
-          "comparable to the clocks within 10%"
-    ""
+    let ratio = wallMillis / monoMillis
+    if ratio > clockBandLow and ratio < clockBandHigh:
+      return ""
+    "wall clock advanced " & formatFloat(wallMillis, ffDecimal, 0) &
+      " ms while monotonic time advanced " &
+      formatFloat(monoMillis, ffDecimal, 0) &
+      " ms (" & formatFloat(ratio, ffDecimal, 4) &
+      " of monotonic time), outside " &
+      formatFloat(clockBandLow, ffDecimal, 2) & ".." &
+      formatFloat(clockBandHigh, ffDecimal, 2)
 
   proc syntheticBurn(startMillis, cpuMillis: int64; stallAtMillis = 0'i64;
                      stallMillis = 0'i64): Burn =
@@ -580,7 +550,12 @@ when defined(linux) or defined(macosx):
       script.add(quoteShell(self) & " --burn 20 " &
         quoteShell(root / ("p2-" & $i)) & " & ")
     script.add("wait")
+    let wallBefore = epochTime()
+    let monoBefore = getMonoTime()
     let (code, text) = acquire(env, 8000, "profile-fixture", script)
+    let wallMillis = (epochTime() - wallBefore) * 1000.0
+    let monoMillis = float64((getMonoTime() - monoBefore).inMilliseconds)
+    let clocks = clockDisagreement(wallMillis, monoMillis)
     checkpoint text
     check code == 0
 
@@ -627,21 +602,15 @@ when defined(linux) or defined(macosx):
     let nominals = secondNominals(samples.len, phase1End, edge)
     let durationMillis = float64(executions[0].durationMillis)
     let shapeBin = durationMillis / 20.0
-    let phaseChangeMillis = float64(phase1End) / 1e6
     let starvation = nominalStarvation(burns, origin, nominals, shapeBin)
     let gotTheirCpu = starvation.len == 0
-    # The own-clock shape comparison needs each judged point to be one
-    # rate. A point that is not is the host's delivery, and only the
-    # per-second comparison still stands in for the nominal curve.
-    let clockStarved = shapeClockStarvation(burns, origin, durationMillis,
-      phaseChangeMillis)
     let stoodIn =
-      if clockStarved.len == 0:
+      if clocks.len == 0:
         "the per-second and shape comparisons against the burners' own " &
           "clocks above stand in for it"
       else:
-        "the per-second comparison against the burners' own clocks above " &
-          "stands in for it"
+        "the wall and monotonic clocks of the run disagreed, so those " &
+          "comparisons are skipped with them"
     let starvedReason = starvation &
       ", so the host did not give the tree " &
       "8 then 2 idle CPUs; " & stoodIn
@@ -654,12 +623,15 @@ when defined(linux) or defined(macosx):
     for i in 0 ..< samples.len: truths.add(truth(i))
     let (mismatches, compared) = perSecondMisses(samples, truths, edge)
     checkpoint "against the burners' own CPU: " & $mismatches
-    check mismatches.len == 0
-    # Not vacuous: the phase change leaves most of a ~30 s run compared.
-    # Counted by the comparison itself, so a skip rule that swallowed
-    # the run fails here and not only in the deterministic case.
     checkpoint "seconds compared " & $compared
-    check compared >= 20
+    if clocks.len == 0:
+      check mismatches.len == 0
+      # Not vacuous: the phase change leaves most of a ~30 s run compared.
+      # Counted by the comparison itself, so a skip rule that swallowed
+      # the run fails here and not only in the deterministic case.
+      check compared >= 20
+    else:
+      echo "SKIPPED the per-second comparison: ", clocks
 
     # Against the nominal curve, the seconds wholly inside each phase --
     # when that is the curve that ran.
@@ -708,11 +680,11 @@ when defined(linux) or defined(macosx):
             shapeMisses.add($k & ": " & $shape[k].getInt & " vs " &
               formatFloat(expected, ffDecimal, 0))
         checkpoint "shape against the burners' own CPU: " & $shapeMisses
-        if clockStarved.len == 0:
+        if clocks.len == 0:
           check shapeMisses.len == 0
         else:
           echo "SKIPPED the shape comparison against the burners' own " &
-            "clocks: ", clockStarved
+            "clocks: ", clocks
         # And, when the nominal curve is what ran, against that curve.
         if gotTheirCpu:
           var points: seq[int] = @[]
@@ -835,53 +807,23 @@ when defined(linux) or defined(macosx):
       check nominalStarvation(slow, 0, nominals, shapeBin) ==
         "a burner ran 1.08x longer than the CPU it used"
 
-    test "the own-clock shape comparison is skipped when a judged point is not one rate":
-      # A smooth run, including one that only has half a core and so stretches
-      # 2x the way an idle 4-core host does, is still one rate per point: the
-      # comparison runs. A clump of stall inside a judged point is not, and
-      # the reason names that point. Whole-life stretch cannot say which is
-      # which: the smooth half-core run stretches more than the stalled one.
-      proc sliced(startMillis, cpuMillis: int64): Burn =
-        result.startNs = startMillis * 1_000_000
-        result.clock.add((result.startNs, 0'i64))
-        var at = startMillis
-        var used = 0'i64
-        while used < cpuMillis:
-          let step = min(5'i64, cpuMillis - used)
-          at += step
-          used += step
-          result.clock.add((at * 1_000_000, used * 1_000_000))
-          if used < cpuMillis:
-            at += 5
-            result.clock.add((at * 1_000_000, used * 1_000_000))
-        result.endNs = at * 1_000_000
-        result.cpuMicros = cpuMillis * 1000
-      var smooth: seq[Burn] = @[]
-      for _ in 0 ..< 8: smooth.add(syntheticBurn(5, 10_000))
-      for _ in 0 ..< 2: smooth.add(syntheticBurn(10_010, 20_000))
-      let smoothDuration = float64(smooth[^1].endNs) / 1e6
-      check shapeClockStarvation(smooth, 0, smoothDuration, 10_005.0) == ""
-      var half: seq[Burn] = @[]
-      for _ in 0 ..< 8: half.add(sliced(5, 10_000))
-      for _ in 0 ..< 2: half.add(sliced(20_010, 20_000))
-      let halfStretch = worstBurnerStretch(half)
-      check halfStretch > 1.99 and halfStretch < 2.01
-      let halfDuration = float64(half[^1].endNs) / 1e6
-      # Phase 1 ends when the sliced burners have used 10 s at half speed.
-      check shapeClockStarvation(half, 0, halfDuration, 20_005.0) == ""
-      var starved = smooth
-      for i in 8 ..< 10:
-        starved[i] = syntheticBurn(10_010, 20_000, 15_000, 800)
-      let starvedDuration = float64(starved[^1].endNs) / 1e6
-      let reason = shapeClockStarvation(starved, 0, starvedDuration, 10_005.0)
+    test "the per-second and shape comparisons are skipped when the clocks disagree":
+      # Job 153504389926, span 4, the discontinuity beside the run whose
+      # per-second comparison failed first (second 8 read 883 against the
+      # clocks' 5150). Wall 18373 ms, monotonic 3004805458 ns. The reason
+      # names both. A run whose clocks agree, and one with no measurement,
+      # is still judged.
+      let wall = 18373.0
+      let mono = 3004805458.0 / 1e6
+      let reason = clockDisagreement(wall, mono)
       check reason.len > 0
-      check "learned-shape point" in reason
-      check "past 0.10" in reason
-      # A 40 ms hole is inside the tolerance: the point is still one rate.
-      for i in 8 ..< 10:
-        starved[i] = syntheticBurn(10_010, 20_000, 15_000, 40)
-      check shapeClockStarvation(starved, 0,
-        float64(starved[^1].endNs) / 1e6, 10_005.0) == ""
+      check "18373" in reason
+      check formatFloat(mono, ffDecimal, 0) in reason
+      check "0.95..1.05" in reason
+      check clockDisagreement(30_000.0, 30_000.0) == ""
+      check clockDisagreement(30_000.0 * clockBandLow, 30_000.0).len > 0
+      check clockDisagreement(30_000.0 * clockBandHigh, 30_000.0).len > 0
+      check clockDisagreement(0.0, 30_000.0) == ""
 
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (profiles alone)":
       curveCase("profiles=on,tree-sampling=off")

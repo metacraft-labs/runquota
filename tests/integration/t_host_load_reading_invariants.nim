@@ -82,15 +82,8 @@ import runquota_observation_store/ids
 
 when defined(windows):
   import std/winlean
-  proc getSystemTimes(idle, kernel, user: ptr FILETIME): WINBOOL
-    {.stdcall, dynlib: "kernel32.dll", importc: "GetSystemTimes".}
 else:
   import std/posix
-
-when defined(macosx):
-  proc sysctlbyname(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
-                    newp: pointer; newlen: csize_t): cint
-    {.importc: "sysctlbyname", header: "<sys/sysctl.h>".}
 
 import runquota_observation_store
 
@@ -169,65 +162,6 @@ proc selfCpuMillis(): float =
       float(usage.ru_stime.tv_sec) + float(usage.ru_stime.tv_usec) / 1e6)
 
 proc f(value: float; digits = 4): string = value.formatFloat(ffDecimal, digits)
-
-proc kernelCpuTotalMillis(): int64 =
-  ## The kernel's cumulative CPU time, every state, every logical core,
-  ## in milliseconds. Read here, not through `readHostLoad`: a skip may
-  ## depend only on the counters the band is about, so a reader that
-  ## scaled them wrong is still judged when these advanced. -1 when the
-  ## kernel could not be read; that is not a shortfall and does not skip.
-  when defined(linux):
-    try:
-      for line in readFile("/proc/stat").splitLines():
-        let fields = line.splitWhitespace()
-        if fields.len < 5 or fields[0] != "cpu":
-          continue
-        # user nice system idle iowait irq softirq steal. Guest fields are
-        # already inside user and nice. USER_HZ is 100.
-        var ticks = 0'i64
-        for i in 1 .. min(8, fields.high):
-          ticks += parseBiggestInt(fields[i])
-        return ticks * 10
-    except CatchableError:
-      return -1
-    -1
-  elif defined(macosx):
-    var size: csize_t = 0
-    if sysctlbyname("kern.cp_time", nil, addr size, nil, 0) != 0 or
-        size == 0 or size mod csize_t(sizeof(clong)) != 0:
-      return -1
-    var ticks = newSeq[clong](int(size div csize_t(sizeof(clong))))
-    if sysctlbyname("kern.cp_time", addr ticks[0], addr size, nil, 0) != 0:
-      return -1
-    var sum = 0'i64
-    for tick in ticks:
-      sum += int64(tick)
-    let hz = sysconf(SC_CLK_TCK)
-    if hz <= 0:
-      return -1
-    sum * 1000'i64 div int64(hz)
-  elif defined(windows):
-    var idle, kernel, user: FILETIME
-    if getSystemTimes(addr idle, addr kernel, addr user) == 0:
-      return -1
-    proc ticks(value: FILETIME): int64 =
-      (int64(value.dwHighDateTime) shl 32) or int64(uint32(value.dwLowDateTime))
-    # KERNEL includes idle. Total CPU time is kernel + user, in 100 ns.
-    let total = ticks(kernel) + ticks(user)
-    if total <= 0:
-      return -1
-    total div 10_000
-  else:
-    -1
-
-proc kernelCapacityRatio(beforeMillis, afterMillis: int64;
-                         elapsedMillis: float; cores: int): float =
-  ## Counter advance divided by elapsed time times logical cores, or -1
-  ## when the counters or the clock cannot support the division.
-  if beforeMillis < 0 or afterMillis < beforeMillis or
-      elapsedMillis <= 0.0 or cores <= 0:
-    return -1.0
-  float(afterMillis - beforeMillis) / (elapsedMillis * float(cores))
 
 proc median(values: seq[float]): float =
   var sorted = values
@@ -402,31 +336,34 @@ type CapacityEndpointEvidence = object
   polls: int
   rawAfter: JsonNode
 
-proc capacityCounterShortfall(kernelRatio: float): string =
-  ## Why the capacity band cannot be judged, or "" when it can.
+proc clockDisagreement(wallMillis, monoMillis: float): string =
+  ## Why the wall-clock form of the capacity band cannot be judged, or ""
+  ## when it can.
   ##
-  ## `kernelRatio` is `kernelCapacityRatio` for the span. The band is an
-  ## identity about those counters: a correct reader cannot land inside
-  ## `(0.95, 1.05)` when the kernel's own sum is already outside it, and
-  ## failing the reader would grade the host. The edges are the band's
-  ## own, strict, so a ratio of exactly 0.95 or 1.05 cannot pass
-  ## `ratio > 0.95` and `ratio < 1.05`. Inside the band the reader is
-  ## judged, which is an idle host: measured here at about 0.999. A
-  ## negative ratio is "no measurement", and that does not skip. A reader
-  ## that scaled a healthy counter down to 0.19 still fails, because this
-  ## does not look at the reader's figure. Observed on a starved runner:
-  ## the kernel sum advanced 0.19 of wall time times cores.
-  if kernelRatio < 0.0:
+  ## The band divides `cpu_total` by elapsed time times cores. The elapsed
+  ## time it was written against is the wall clock, and the counters track
+  ## monotonic time: a guest whose wall clock jumps while it is not running
+  ## moves the denominator and leaves the counters with the monotonic
+  ## clock. Recorded on a macOS runner (job 153504389926, span 4): wall
+  ## 18373 ms, monotonic 3005 ms, `cpu_total` 47970 ms on 16 cores. Against
+  ## the wall that is 0.163; against monotonic time it is 0.998. The
+  ## tolerance is the band's own, strict, so a wall delta outside
+  ## (0.95, 1.05) of the monotonic delta is already more than the band can
+  ## absorb, and judging it would fail a reader that reported the counters
+  ## correctly. Inside the tolerance the wall comparison still runs. That
+  ## is an idle host: wall and monotonic time stay within a millisecond and
+  ## the ratio sits near 0.999. No measurement (a non-positive delta) does
+  ## not skip. The identity is then judged against the monotonic delta, so
+  ## a reader that scaled the counters is still caught.
+  if wallMillis <= 0.0 or monoMillis <= 0.0:
     return ""
-  if kernelRatio <= capacityBandLow:
-    return "kernel CPU counters advanced " & f(kernelRatio) &
-      " of elapsed time times logical cores, at or below the " &
-      f(capacityBandLow, 2) & " floor the band assumes"
-  if kernelRatio >= capacityBandHigh:
-    return "kernel CPU counters advanced " & f(kernelRatio) &
-      " of elapsed time times logical cores, at or above the " &
-      f(capacityBandHigh, 2) & " ceiling the band assumes"
-  ""
+  let ratio = wallMillis / monoMillis
+  if ratio > capacityBandLow and ratio < capacityBandHigh:
+    return ""
+  "wall clock advanced " & f(wallMillis, 0) &
+    " ms while monotonic time advanced " & f(monoMillis, 0) &
+    " ms (" & f(ratio) & " of monotonic time), outside " &
+    f(capacityBandLow, 2) & ".." & f(capacityBandHigh, 2)
 
 proc rawCapacityEvidence(): JsonNode =
   let openedMono = getMonoTime().ticks
@@ -560,23 +497,38 @@ suite "host_load_reading_invariants":
     # The saturation test below is where that direction is caught.
     check float(first.cpuBusyMillis) / float(first.cpuTotalMillis) <= 1.0
 
-  test "the capacity band is skipped when the kernel counters themselves fell short":
-    # 0.19 is a starved runner: the kernel sum did not keep wall time, so
-    # a correct reader cannot clear 0.95 and the band is not judged. 0.999
-    # is this idle host's counters, and the band is judged. Exactly the
-    # band's own edges cannot satisfy the strict checks. No measurement
-    # does not skip.
-    let starved = capacityCounterShortfall(0.19)
+  test "the capacity band is skipped when the wall clock and monotonic time disagree":
+    # Job 153504389926, span 4. The wall clock advanced 18373 ms, monotonic
+    # time 3004805458 ns, and cpu_total 47970 ms on 16 cores. The wall
+    # ratio is 0.163 and fails the 0.95 floor; the monotonic ratio is
+    # 0.998 and is what the band judges. A span from the same run whose
+    # clocks agree (wall 3011 ms, monotonic 3011330042 ns) is judged on
+    # the wall figure. Exactly the band's edges disagree. No measurement
+    # does not skip. Halving the counters fails the monotonic identity.
+    let wall = 18373.0
+    let mono = 3004805458.0 / 1e6
+    let total = 47970.0
+    let cores = 16.0
+    let starved = clockDisagreement(wall, mono)
     check starved.len > 0
-    check "0.1900" in starved
-    check "0.95" in starved
-    check capacityCounterShortfall(0.9993) == ""
-    check capacityCounterShortfall(1.0) == ""
-    check capacityCounterShortfall(capacityBandLow).len > 0
-    check capacityCounterShortfall(capacityBandHigh).len > 0
-    check capacityCounterShortfall(capacityBandLow + 0.001) == ""
-    check capacityCounterShortfall(capacityBandHigh - 0.001) == ""
-    check capacityCounterShortfall(-1.0) == ""
+    check "18373" in starved
+    check f(mono, 0) in starved
+    check "0.95..1.05" in starved
+    let wallRatio = total / (wall * cores)
+    let monoRatio = total / (mono * cores)
+    check wallRatio < capacityBandLow
+    check monoRatio > capacityBandLow
+    check monoRatio < capacityBandHigh
+    check total / 2.0 / (mono * cores) < capacityBandLow
+    let agreedWall = 3011.0
+    let agreedMono = 3011330042.0 / 1e6
+    check clockDisagreement(agreedWall, agreedMono) == ""
+    check clockDisagreement(mono * capacityBandLow, mono).len > 0
+    check clockDisagreement(mono * capacityBandHigh, mono).len > 0
+    check clockDisagreement(mono * (capacityBandLow + 0.001), mono) == ""
+    check clockDisagreement(mono * (capacityBandHigh - 0.001), mono) == ""
+    check clockDisagreement(0.0, mono) == ""
+    check clockDisagreement(wall, 0.0) == ""
 
   test "cpu_total_millis advances at one millisecond per logical core":
     # AN IDENTITY ABOUT TIME, NOT ABOUT LOAD, which is what lets it be
@@ -601,14 +553,8 @@ suite "host_load_reading_invariants":
     for span in 0 ..< capacitySpans:
       var beforeEvidence, afterEvidence: CapacityEndpointEvidence
       let before = advancedReading(readHostLoad(), addr beforeEvidence)
-      let kernelBefore = kernelCpuTotalMillis()
-      let kernelMark = getMonoTime()
       sleep(capacitySpanMillis)
       let after = advancedReading(readHostLoad(), addr afterEvidence)
-      let kernelAfter = kernelCpuTotalMillis()
-      let kernelElapsed = float((getMonoTime() - kernelMark).inMilliseconds)
-      let kernelRatio = kernelCapacityRatio(kernelBefore, kernelAfter,
-        kernelElapsed, cores)
       # Emit original endpoints before any assertion/continue. No remeasurement,
       # filtering or change to the denominator: failed spans stay failed.
       echo $(%*{"kind": "hostload-capacity-span-evidence", "span": span,
@@ -628,17 +574,26 @@ suite "host_load_reading_invariants":
         continue
       let elapsedMillis = after.atUnixMillis - before.atUnixMillis
       check elapsedMillis > 0
-      let capacity = float(elapsedMillis) * float(cores)
+      let wallMillis = float(elapsedMillis)
+      let monoMillis = float(afterEvidence.monoOpenedNs -
+        beforeEvidence.monoClosedNs) / 1e6
+      let capacity = wallMillis * float(cores)
       let totalDelta = float(after.cpuTotalMillis - before.cpuTotalMillis)
       let ratio = totalDelta / capacity
-      ratios.add(ratio)
-      let shortfall = capacityCounterShortfall(kernelRatio)
-      if shortfall.len == 0:
+      let disagree = clockDisagreement(wallMillis, monoMillis)
+      if disagree.len == 0:
+        ratios.add(ratio)
         check ratio > capacityBandLow
         check ratio < capacityBandHigh
       else:
-        echo "SKIPPED the capacity band on span ", span, ": ", shortfall,
-          " (reader ratio ", f(ratio), ")"
+        # The wall denominator moved without the counters. Judge the same
+        # identity against the monotonic delta the counters tracked.
+        echo "SKIPPED the capacity band on span ", span, ": ", disagree
+        check monoMillis > 0.0
+        let monoRatio = totalDelta / (monoMillis * float(cores))
+        ratios.add(monoRatio)
+        check monoRatio > capacityBandLow
+        check monoRatio < capacityBandHigh
     echo "  hostload capacity: cores=", cores, " spans=", ratios.len,
       " median=", f(median(ratios)),
       " min=", f(min(ratios)), " max=", f(max(ratios)),
@@ -692,11 +647,12 @@ suite "host_load_reading_invariants":
         # reports really did happen inside the interval the host counters
         # cover, and the inequality below is exact rather than
         # approximate.
-        let before = advancedReading(readHostLoad())
+        var beforeEvidence, afterEvidence: CapacityEndpointEvidence
+        let before = advancedReading(readHostLoad(), addr beforeEvidence)
         let ownBefore = selfCpuMillis()
         sleep(saturationBurnMillis)
         let ownAfter = selfCpuMillis()
-        let after = advancedReading(readHostLoad())
+        let after = advancedReading(readHostLoad(), addr afterEvidence)
 
         check before.available
         check after.available
@@ -728,15 +684,26 @@ suite "host_load_reading_invariants":
         # foreign load only reinforces.
         check busyDelta >= saturatedBusyFloor * totalDelta
 
-        # THE WALL-CLOCK IDENTITY AGAIN, asserted in both places on
-        # purpose: this one covers it while the counters are moving
-        # fastest, the other while they are moving slowest.
+        # THE SAME IDENTITY, while the counters move fastest. A wall clock
+        # that jumped is skipped by name and the ratio is taken against
+        # monotonic time, as in the ambient spans above.
         let elapsedMillis = float(after.atUnixMillis - before.atUnixMillis)
         check elapsedMillis > 0.0
-        let capacityRatio = totalDelta / (elapsedMillis * float(cores))
-        capacityRatios.add(capacityRatio)
-        check capacityRatio > capacityBandLow
-        check capacityRatio < capacityBandHigh
+        let monoMillis = float(afterEvidence.monoOpenedNs -
+          beforeEvidence.monoClosedNs) / 1e6
+        let disagree = clockDisagreement(elapsedMillis, monoMillis)
+        if disagree.len == 0:
+          let capacityRatio = totalDelta / (elapsedMillis * float(cores))
+          capacityRatios.add(capacityRatio)
+          check capacityRatio > capacityBandLow
+          check capacityRatio < capacityBandHigh
+        else:
+          echo "SKIPPED the capacity band on a saturated span: ", disagree
+          check monoMillis > 0.0
+          let monoRatio = totalDelta / (monoMillis * float(cores))
+          capacityRatios.add(monoRatio)
+          check monoRatio > capacityBandLow
+          check monoRatio < capacityBandHigh
 
         busyOverTotal.add(busyDelta / totalDelta)
         busyOverOwn.add(busyDelta / ownMillis)
