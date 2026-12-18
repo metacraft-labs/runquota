@@ -8,8 +8,11 @@
 ##   caller's hardware projects to: before the approval it is empty, after
 ##   it holds the suite's records. Mutation: the approval join dropped.
 ## * It reads attested mainline pushes only: a run of the mainline ref that
-##   was not a push and a push to another branch are left out. Mutations: the event or the ref
-##   condition dropped.
+##   was not a push, a push to another branch, and a push to the mainline
+##   from a workflow the repository's allow-list does not name are left out.
+##   Mutations: the event, the ref or the workflow condition dropped.
+## * A repository is registered only with a workflow allow-list: an empty
+##   one is refused. Mutation: the registration check dropped.
 ## * The first attempt of a commit counts, not a re-run; the newest `runs`
 ##   commits by the push's `iat`; per metric the median. Mutation: the
 ##   re-run allowed to displace the first attempt.
@@ -64,8 +67,12 @@ suite "benchmark reads at the hub":
     writeJwks(dir / "jwks.json", [("k1", key)])
     let bench = BenchSettings(githubOwnerId: Owner,
       jwksUrl: "file://" & dir / "jwks.json")
+    # No workflow allow-list: refused, since an empty list would admit any
+    # workflow's push.
+    check "workflow" in db.addBenchRepository(RepoId,
+      "https://github.com/o/bench-repo", @["refs/heads/dev"], @[], Now)
     check db.addBenchRepository(RepoId, "https://github.com/o/bench-repo",
-      @["refs/heads/dev"], @[], Now) == ""
+      @["refs/heads/dev"], @["w"], Now) == ""
     let store = openObservationStore(dir / "store.sqlite")
     require store.captureEnabled
     require store.ensureHostRow(Host, "boot")
@@ -76,14 +83,14 @@ suite "benchmark reads at the hub":
     let t0 = realNow - 600_000
     var n = 0
     proc put(sha: string; at: int64; value: float64; attempt = 1;
-             event = "push"; refName = "refs/heads/dev") =
+             event = "push"; refName = "refs/heads/dev"; workflow = "w") =
       inc n
       let claims = %*{"iss": githubIssuer, "aud": attestAudience(Host),
         "repository_owner_id": $Owner, "repository_id": $RepoId,
         "repository": "o/bench-repo", "sha": sha, "ref": refName,
         "event_name": event, "runner_environment": "self-hosted",
         "run_id": $(1000 + n), "run_attempt": $attempt, "jti": "j" & $n,
-        "workflow_ref": "w", "job_workflow_ref": "w",
+        "workflow_ref": workflow, "job_workflow_ref": workflow,
         "iat": at div 1000, "exp": at div 1000 + 300}
       let token = sign(dir, key, "k1", claims)
       doAssert store.recordBenchmark(BenchmarkRecord(recordId: "r" & $n,
@@ -104,6 +111,8 @@ suite "benchmark reads at the hub":
     # out (a pull request's run carries its own merge ref as well).
     put("c5", t0 + 5000, 5000.0, event = "workflow_dispatch")
     put("c6", t0 + 6000, 6000.0, refName = "refs/heads/feature")
+    # A push to the mainline from a workflow the allow-list does not name.
+    put("c7", t0 + 7000, 7000.0, workflow = "other")
     let exported = store.exportSince(FleetOwners(shareOwners:
       @["ci-runner-*"]), 0, dir / "spool", realNow)
     require exported.ok

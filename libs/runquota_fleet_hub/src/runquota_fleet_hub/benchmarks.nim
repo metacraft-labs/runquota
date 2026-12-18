@@ -718,6 +718,14 @@ proc addBenchRepository*(ch: ClickHouse; githubRepositoryId: int64;
     return "not a repository remote: " & remote
   if mainlineRefs.len == 0:
     return "name at least one mainline ref (--mainline refs/heads/dev)"
+  # The workflow allow-list is required: a baseline reads only a push to a
+  # mainline ref from a listed workflow (its token's `job_workflow_ref`, the
+  # file that defines the job at its ref). An empty list once meant "any
+  # workflow", so a push to the mainline from any other workflow of the
+  # repository that could mint a token would have counted.
+  if workflows.len == 0:
+    return "name at least one workflow allowed to produce baselines " &
+      "(--workflow owner/repo/.github/workflows/<file>@refs/heads/dev)"
   for r in mainlineRefs & workflows:
     if r.len == 0 or r.len > 512 or r.contains({'\0'..'\x1f'}):
       return "not a ref or workflow: " & r

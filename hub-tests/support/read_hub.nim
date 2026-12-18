@@ -187,7 +187,8 @@ proc openReadHub*(): ReadHub =
   result.bob = result.db.addReader("bob", nowMillis())
   result.carol = result.db.addReader("carol", nowMillis())
   doAssert result.db.addBenchRepository(repoId,
-    "https://github.com/o/bench-repo", @["refs/heads/dev"], @[],
+    "https://github.com/o/bench-repo", @["refs/heads/dev"],
+    @["o/bench-repo/.github/workflows/b.yml@refs/heads/dev"],
     nowMillis()) == ""
   let artifact = buildArtifacts(result.dir / "a", defaultSpec("host-one"))[0]
   result.artifactBody = compressZstd(readFile(artifact))

@@ -109,7 +109,7 @@ const
   runquota-hubd readers list [connection]
   runquota-hubd bench repos add <github-repository-id> <remote>
                                 --mainline REF [--mainline REF]...
-                                [--workflow REF]... [connection]
+                                --workflow REF [--workflow REF]... [connection]
   runquota-hubd bench repos remove <github-repository-id> [connection]
   runquota-hubd bench repos list [connection]
   runquota-hubd bench approve <fleet-name> <hardware-id> [--class ID]
