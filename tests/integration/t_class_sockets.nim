@@ -323,6 +323,7 @@ when defined(linux):
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
       "--cpu-pressure-file", host.state / "cpu-pressure",
+      "--load-file", host.state / "load",
       "--cpu-milli", $cpuMilli, "--memory-bytes", $(8'u64 * 1024'u64 * MiB)]
 
   proc startDaemon(host: var Host; cpuMilli = 2000;

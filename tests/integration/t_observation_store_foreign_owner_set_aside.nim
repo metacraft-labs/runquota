@@ -131,7 +131,8 @@ when defined(linux):
       "--measurement", "capture=on",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
-      "--cpu-pressure-file", stateDir / "cpu-pressure"]
+      "--cpu-pressure-file", stateDir / "cpu-pressure",
+      "--load-file", stateDir / "load"]
     writeFile(stateDir / "cpu-pressure",
       "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" &
       "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")

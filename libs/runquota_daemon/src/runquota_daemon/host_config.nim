@@ -34,6 +34,7 @@ import std/[options, os, strutils, tables]
 import runquota_core/memory_cap
 import ./cpu_pressure
 import ./io_pressure
+import ./host_load
 
 when defined(posix):
   import std/posix
@@ -290,6 +291,11 @@ type
       ## `pressure-max-hold` interval, host-wide. Absent: one per
       ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
       ## `MinPressureHoldGrants`.
+    loadLimit*: Option[float64]
+      ## `[admission] load-limit`: `"off"` (kept as `LoadLimitOff`) or a
+      ## decimal from `MinLoadLimit` to `MaxLoadLimit`, a multiple of the
+      ## host's logical processors. While the one-minute load is above it,
+      ## no new host lease is granted. Absent: `DefaultLoadLimit`.
     memoryFloorBytes*: Option[uint64]
       ## `[memory] floor_bytes`: what must stay available after a
       ## memory-heavy grant; 0 is allowed (the request alone must fit).
@@ -862,6 +868,14 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "pressure-hold-grants must be from 1 to " &
             $MaxPressureHoldGrants & ", got " & value)
         result.pressureHoldGrantsLimit = some(uint32(grants))
+      of "load-limit":
+        var limit = 0.0
+        if not parseLoadLimit(parseQuoted(value, path, lineNo), limit):
+          fail(path, lineNo, "load-limit must be a multiple of the logical " &
+            "processors from \"" & $MinLoadLimit & "\" to \"" &
+            $int(MaxLoadLimit) & "\" such as \"1.5\", or \"off\", got " &
+            value)
+        result.loadLimit = some(limit)
       of "oversubscription":
         var permille = 0'u32
         if not parseOversubscriptionPermille(parseQuoted(value, path, lineNo),
@@ -875,7 +889,7 @@ proc parseHostConfig*(text, path: string;
           "expected order, max-wait, share-between-users, predictive, " &
           "horizon, pressure-high, pressure-low, pressure-floor, " &
           "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
-          "io-pressure-low, io-heavy-rate or oversubscription")
+          "io-pressure-low, io-heavy-rate, load-limit or oversubscription")
     of "memory":
       # The memory-heavy admission rules (`memory_fit`).
       case key
@@ -1268,7 +1282,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "admission.pressure-low, admission.pressure-floor, " &
       "admission.pressure-max-hold, admission.pressure-hold-grants, " &
       "admission.io-pressure-high, admission.io-pressure-low, " &
-      "admission.io-heavy-rate, admission.oversubscription, " &
+      "admission.io-heavy-rate, admission.load-limit, " &
+      "admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
       "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
@@ -1289,12 +1304,12 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
         "predictive", "horizon", "pressure-high", "pressure-low",
         "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
         "io-pressure-high", "io-pressure-low", "io-heavy-rate",
-        "oversubscription"]:
+        "load-limit", "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
         "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
         "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
-        "io-pressure-low, io-heavy-rate and oversubscription")
+        "io-pressure-low, io-heavy-rate, load-limit and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:

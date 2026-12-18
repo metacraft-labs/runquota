@@ -25,6 +25,7 @@ pressure-hold-grants = "3"
 io-pressure-high = "70"
 io-pressure-low = "20"
 io-heavy-rate = "128MiB/s"
+load-limit = "3"
 oversubscription = "0.125"
 
 [benchmark]

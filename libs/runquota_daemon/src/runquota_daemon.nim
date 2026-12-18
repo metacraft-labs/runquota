@@ -158,6 +158,8 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     pressureHoldGrantsLimit: 0'u32,
     pressureLowPct: DefaultPressureLowPct,
     cpuPressureFile: DefaultCpuPressureFile,
+    loadLimit: DefaultLoadLimit,
+    loadFile: DefaultLoadFile,
     ioPressureHighPct: DefaultIoPressureHighPct,
     ioPressureLowPct: DefaultIoPressureLowPct,
     ioHeavyRateBytes: DefaultIoHeavyRateBytes,
@@ -267,6 +269,7 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
     host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
   config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
+  config.loadLimit = host.loadLimit.get(DefaultLoadLimit)
   config.ioPressureHighPct =
     host.ioPressureHighPct.get(DefaultIoPressureHighPct)
   config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
@@ -1041,6 +1044,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   result = RunQuotaDaemon(
     config: effectiveConfig,
     ioPressureReader: initIoPressureReader(effectiveConfig.ioPressureFile),
+    hostLoadReader: initHostLoadReader(effectiveConfig.loadFile),
     state: dsStarting,
     namespaces: currentNamespaces(),
     nextSessionId: 1'u64,
@@ -3096,6 +3100,20 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if daemon.memoryPass.held.hasKey(lease.id.value):
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
+  if lease.id.value in daemon.loadHeldIds:
+    # Held by the host-load ceiling: the host runs more threads than this
+    # host is set to bear, whoever runs them.
+    let sample = daemon.hostLoad.lastSample
+    let ceiling = limitLoad(daemon.config.loadLimit,
+      daemon.hostLoad.logicalProcessors)
+    return diagnostic(diagDenied, "waiting on host load (" &
+      formatFloat(sample.load1, ffDecimal, 2) & " > " &
+      formatFloat(ceiling, ffDecimal, 2) & ")",
+      "the host's one-minute load is above admission.load-limit (" &
+      loadLimitText(daemon.config.loadLimit) & ") x its " &
+      $daemon.hostLoad.logicalProcessors & " logical processors; no new " &
+      "lease is granted, within the pressure floor, on the gate's timer or " &
+      "within a class reservation, until it is at or below that")
   if lease.id.value in daemon.gateHeldIds and
       lease.id.value in daemon.ioGateHeldIds:
     # Held by both gates: the one timer lets it through past both.
@@ -3582,6 +3600,41 @@ proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
       if since > 0'i64:
         result = max(result, now - since)
 
+proc loadLimitJson(daemon: RunQuotaDaemon): string =
+  ## The host-load ceiling as in force: where the load is read, the last
+  ## reading (or why there is none), the limit, and what the last pass held
+  ## for it. Before the first reading the processors are the host's now, so
+  ## `limit_load` already says where the ceiling will be drawn.
+  let ceiling = daemon.hostLoad
+  let processors =
+    if ceiling.read: ceiling.logicalProcessors else: max(1, countProcessors())
+  let off = daemon.config.loadLimit <= LoadLimitOff
+  let available = ceiling.read and ceiling.lastSample.available
+  let detail =
+    if off: "admission.load-limit is off"
+    elif not ceiling.read: "not read yet: no admission pass has had a " &
+      "lease to grant or widen"
+    else: ceiling.lastSample.detail
+  var held: seq[uint64] = @[]
+  for id in daemon.loadHeldIds:
+    held.add(id)
+  held.sort()
+  var heldText: seq[string] = @[]
+  for id in held:
+    heldText.add($id)
+  "{\"source\":" & jsonEscape(daemon.hostLoadReader.sourceName()) &
+    ",\"available\":" & $available &
+    ",\"detail\":" & jsonEscape(detail) &
+    ",\"load1\":" & (if available: $ceiling.lastSample.load1 else: "null") &
+    ",\"logical_processors\":" & $processors &
+    ",\"limit_x\":" & (if off: "\"off\"" else: $daemon.config.loadLimit) &
+    ",\"limit_load\":" & (if off: "null"
+    else: $limitLoad(daemon.config.loadLimit, processors)) &
+    ",\"holding\":" & $ceiling.holding &
+    ",\"held\":" & $held.len &
+    ",\"held_leases\":[" & heldText.join(",") & "]" &
+    ",\"passes_held\":" & $ceiling.passesHeld & "}"
+
 proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
   ## Predictive admission and the CPU pressure gate, as in force.
   let gate = daemon.cpuPressure
@@ -3617,6 +3670,9 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
       let oldest = daemon.oldestGateHeldMillis(monoMillis());
       if oldest < 0: "null" else: $oldest) &
     ",\"gate_timer_grants\":" & $daemon.gateTimerGrants &
+    # THE HOST-LOAD CEILING over every grant, the floor and the timer
+      # included.
+    ",\"load_limit\":" & daemon.loadLimitJson() &
     ",\"reclaimed_granted\":" & $daemon.reclaimedGranted &
     ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
     "}"
@@ -7208,6 +7264,37 @@ proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
     daemon.ioPressure.observe(daemon.ioPressureReader.read(),
       daemon.config.ioPressureHighPct, daemon.config.ioPressureLowPct, now)
 
+proc hostLoadCeilingHolds(daemon: var RunQuotaDaemon; now: int64): bool =
+  ## THE HOST-LOAD CEILING: whether a new host lease (or a widening) must
+  ## wait because the host's one-minute load is above `admission.load-limit`
+  ## x its online logical processors (`host_load`).
+  ##
+  ## It sits above every other admission rule: the CPU pressure gate's
+  ## floor and timer exist so that outside work cannot shut leased work out
+  ## and so that every held request is reached in turn, and both are right
+  ## only up to a load the host can bear. Beyond the ceiling the host is
+  ## past optimally loaded, another lease makes every lease on it slower,
+  ## and none is granted until the load is back at or below the limit.
+  ##
+  ## Called only where a pass would grant a host lease or widen one, so a
+  ## pass with nothing to grant reads nothing; the load is read at most every
+  ## `LoadReadIntervalMillis`. With the limit off nothing is read, and an
+  ## unreadable load holds nothing. No hysteresis: the one-minute load is
+  ## already smoothed, so the comparison is made afresh on every reading.
+  if daemon.config.loadLimit <= LoadLimitOff:
+    return false
+  if daemon.hostLoad.due(now):
+    let processors = max(1, countProcessors())
+    daemon.hostLoad.observe(daemon.hostLoadReader.read(processors),
+      processors, now)
+  daemon.hostLoad.exceeded(daemon.config.loadLimit)
+
+proc noteLoadHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The ceiling held this request in this pass: counted under
+  ## `load_limit.held`, and named in its queue diagnostic.
+  daemon.loadHeldIds.incl(id)
+  daemon.hostLoad.appliedInPass = true
+
 proc isHostLeaseHolding(lease: LeaseRow): bool =
   lease.parentLeaseId == 0'u64 and
     lease.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
@@ -7458,6 +7545,11 @@ proc widenIntoFreeSlots(daemon: var RunQuotaDaemon; now: int64) =
       entry.waitedMillis = 0
       growth.add(entry)
   if growth.len == 0:
+    return
+  # NO LEASE GROWS ABOVE THE HOST-LOAD CEILING: a widening adds threads to
+  # a host already past its limit, exactly as a new grant would.
+  if daemon.hostLoadCeilingHolds(now):
+    daemon.hostLoad.appliedInPass = true
     return
   # "PRESSURE IS LOW": no lease grows while the CPU pressure gate is closed.
   daemon.refreshCpuPressure(now)
@@ -7861,6 +7953,14 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     startGrantSeq: daemon.totalGranted)
   inc daemon.passesRun
   defer: daemon.memoryPass.active = false
+  # WHAT THE HOST-LOAD CEILING HELD IN THIS PASS, reported as the last
+  # pass's once it ends, however it ends.
+  daemon.loadHeldIds.clear()
+  daemon.hostLoad.appliedInPass = false
+  defer:
+    daemon.hostLoad.holding = daemon.hostLoad.appliedInPass
+    if daemon.hostLoad.appliedInPass:
+      inc daemon.hostLoad.passesHeld
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
@@ -7987,6 +8087,15 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
+        if daemon.hostLoadCeilingHolds(now):
+          # ABOVE THE HOST-LOAD CEILING EVEN A RESERVATION WAITS: a
+          # reservation promises a class capacity among RunQuota's leases,
+          # not processors the host does not have. It holds no capacity for
+          # itself (no `headWaiter`: narrowing a lease would not lower the
+          # load), and it keeps its place in the order for the next pass.
+          daemon.noteLoadHeld(candidate.id)
+          waiting = true
+          continue
         if not daemon.fitMemoryWidth(candidate.id, reserved = true):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota. Within its reservation, no
@@ -8070,6 +8179,19 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
           0'u32
         else:
           width
+    # THE HOST-LOAD CEILING comes before the CPU and I/O gates: above it
+    # neither the pressure floor nor a gate's timer lets a request through,
+    # and a reclaimed grant waits too. The request is held as one a gate
+    # holds is (it waits, keeps its `admission.max-wait` and its place in
+    # the order, holds no capacity for itself, and blocks widening), and a
+    # request that cannot wait (`RequestLease`) is therefore refused. It is
+    # decided before host memory too, so a held request costs no memory
+    # sample.
+    if (fitsLedger or reclaimable > 0'u32) and
+        daemon.hostLoadCeilingHolds(now):
+      daemon.noteLoadHeld(candidate.id)
+      waiting = true
+      continue
     # The gate is decided BEFORE host memory, so a request it holds costs
     # no host memory sample however many passes it waits through; only the
     # one its timer lets through goes on to the memory check.

@@ -82,6 +82,7 @@ proc testDaemon(root: string): RunQuotaDaemon =
   config.hostConfigPath = root / "runquotad.toml"
   config.writeStatsDisabled = true
   config.cpuPressureFile = writeZeroCpuPressure(root)
+  config.loadFile = writeZeroLoad(root)
   let host = readHostConfig(config.hostConfigPath)
   config.resolveBudget(host)
   config.admissionMaxWaitMillis = MaxWaitMillis

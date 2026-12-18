@@ -59,6 +59,24 @@ let
     // {
       description = "positive byte rate such as \"64MiB/s\" or \"500MB/s\"";
     };
+  # `[admission] load-limit`: "off", or a multiple of the logical processors
+  # from 0.1 to 1000 (`host_load.parseLoadLimit`, `MinLoadLimit`,
+  # `MaxLoadLimit`). The pattern keeps the text a plain decimal JSON reads,
+  # so the bound is checked on its value.
+  loadLimit =
+    types.addCheck (types.strMatching "off|(0|[1-9][0-9]{0,3})(\\.[0-9]{1,6})?") (
+      text:
+      text == "off"
+      || (
+        let
+          value = builtins.fromJSON text;
+        in
+        value >= 0.1 && value <= 1000
+      )
+    )
+    // {
+      description = "\"off\", or a multiple of the logical processors from \"0.1\" to \"1000\" such as \"1.5\"";
+    };
   # A decimal fraction from 0 to 1 with at most three decimals.
   fraction = types.strMatching "(0(\\.[0-9]{1,3})?|1(\\.0{1,3})?)";
   # The memory-cap factor as the file writes it (a bare number, at most
@@ -285,6 +303,15 @@ in
         ioHeavyRate = nullable byteRate ''
           `[admission] io-heavy-rate`: the learned I/O rate above which a
           command is learned io-heavy, such as `"64MiB/s"`.
+        '';
+        loadLimit = nullable loadLimit ''
+          `[admission] load-limit`: the host-load ceiling, a multiple of the
+          host's logical processors such as `"1.5"` or `"3"` (from `"0.1"`
+          to `"1000"`), or `"off"`. While the host's one-minute load is
+          above it, no new host lease is granted: not within the pressure
+          floor, not on the gate's timer, not within a class reservation.
+          Unset: `"1.5"`. A host whose ordinary load sits higher sets its
+          own.
         '';
         oversubscription = nullable fraction ''
           `[admission] oversubscription`: the CPU oversubscription target, a
@@ -531,6 +558,7 @@ in
         ++ entry "io-pressure-high" cfg.admission.ioPressureHigh quoted
         ++ entry "io-pressure-low" cfg.admission.ioPressureLow quoted
         ++ entry "io-heavy-rate" cfg.admission.ioHeavyRate quoted
+        ++ entry "load-limit" cfg.admission.loadLimit quoted
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )
       ++ table "[benchmark]" (

@@ -159,6 +159,10 @@ when defined(posix):
     ## `--cpu-pressure-file`, which comes later and wins). The I/O pressure
     ## signal likewise (`--io-pressure-file`, `root/io-pressure`): an I/O
     ## gate test writes it; every other test reads no host disk pressure.
+    ## The host's one-minute load likewise (`--load-file`, `root/load`): an
+    ## unreadable load applies no host-load ceiling, so no test holds its
+    ## grants because the shared host it runs on is busy, and a test about
+    ## the ceiling writes the file.
     result = @["--socket", socket,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
@@ -167,7 +171,8 @@ when defined(posix):
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
       "--cpu-pressure-file", root / "cpu-pressure",
-      "--io-pressure-file", root / "io-pressure"]
+      "--io-pressure-file", root / "io-pressure",
+      "--load-file", root / "load"]
     for arg in extra: result.add(arg)
 
   proc launch*(root, socket: string; env: StringTableRef;

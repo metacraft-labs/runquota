@@ -188,6 +188,7 @@ suite "e2e_runquota_multi_client_fairness":
       "--host-identity-file", socketPath.parentDir / "host-id",
       # Pinned CPU pressure: the gate never reads this host's load.
       "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--load-file", writeZeroLoad(socketPath.parentDir),
       "--cpu-milli", "3000",
       "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64),
       "--io-slots", "1",
@@ -338,6 +339,7 @@ suite "e2e_runquota_multi_client_fairness":
       "--host-identity-file", socketPath.parentDir / "host-id",
       # Pinned CPU pressure: the gate never reads this host's load.
       "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--load-file", writeZeroLoad(socketPath.parentDir),
       "--cpu-milli", "2000",
       "--memory-bytes", $(2048'u64 * 1024'u64 * 1024'u64),
       "--io-slots", "1"
@@ -463,6 +465,7 @@ suite "e2e_runquota_multi_client_fairness":
       "--host-identity-file", socketPath.parentDir / "host-id",
       # Pinned CPU pressure: the gate never reads this host's load.
       "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--load-file", writeZeroLoad(socketPath.parentDir),
       "--cpu-milli", "3000",
       "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
     ],
@@ -606,6 +609,7 @@ suite "e2e_runquota_multi_client_fairness":
       "--host-identity-file", socketPath.parentDir / "host-id",
       # Pinned CPU pressure: the gate never reads this host's load.
       "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--load-file", writeZeroLoad(socketPath.parentDir),
       "--machine", "host=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
           ",1,physical",
       "--machine", "vm=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
@@ -718,6 +722,7 @@ suite "e2e_runquota_multi_client_fairness":
       "--host-identity-file", socketPath.parentDir / "host-id",
       # Pinned CPU pressure: the gate never reads this host's load.
       "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--load-file", writeZeroLoad(socketPath.parentDir),
       "--cpu-milli", "3000",
       "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
     ],

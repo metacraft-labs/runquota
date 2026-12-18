@@ -30,6 +30,7 @@
     ioPressureHigh = "70";
     ioPressureLow = "20";
     ioHeavyRate = "128MiB/s";
+    loadLimit = "3";
     oversubscription = "0.125";
   };
   benchmark = {

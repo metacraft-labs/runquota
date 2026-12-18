@@ -281,6 +281,7 @@ when defined(linux) or defined(macosx):
       "--ambient-sample-interval-millis", "200",
       "--profile-uncontended-pct", "100",
       "--cpu-pressure-file", root / "psi",
+      "--load-file", root / "load",
       "--host-cpu-busy-file", root / "host-busy"]
     # Named either way: capture is on by default, and the capture-off case
     # must not be capture-on by omission.

@@ -212,6 +212,10 @@ when defined(linux):
     config.writeStatsDisabled = true
     config.resolveBudget(readHostConfig(config.hostConfigPath))
     config.cpuPressureFile = root / "cpu"
+    # The host load is read from a file the test never writes: an
+    # unreadable load applies no host-load ceiling, so the gate's own
+    # behaviour is what this case sees, whatever the host's load.
+    config.loadFile = root / "load"
     config.pressureFloorMilli = 1000'u32
     config.pressureMaxHoldMillis = 3_600_000'i64
     config.admissionMaxWaitMillis = 3_600_000'i64

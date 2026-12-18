@@ -128,6 +128,7 @@ when defined(linux):
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
       "--cpu-pressure-file", host.state / "cpu-pressure",
+      "--load-file", host.state / "load",
       "--cpu-milli", "2000", "--memory-bytes", $(8'u64 * 1024'u64 * MiB)]
     host.daemon = startAs(RqdAccount, findExe("sh"), args, host.env)
     let deadline = epochTime() + 30.0

@@ -154,7 +154,7 @@ when isMainModule:
   var config = defaultDaemonConfig(defaultEndpoint())
   config.exitWithParentPid = exitWithParentPid
   config.socketActivation = socketActivation
-  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes N] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes N] [--cpu-pressure-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
+  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes N] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes N] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
   var measurementSwitches: seq[string]
   var i = 0
   while i < args.len:
@@ -242,6 +242,19 @@ when isMainModule:
         echo "runquotad: --cpu-pressure-file needs a path\n" & usage
         quit 2
       config.cpuPressureFile = args[i + 1]
+      i += 2
+    of "--load-file":
+      # The host's one-minute load, which the host-load ceiling over every
+      # grant compares with `admission.load-limit`: a file in
+      # `/proc/loadavg`'s format (its first field is read). The default
+      # path means the platform's own reading (`/proc/loadavg` on Linux,
+      # `getloadavg` on macOS, the damped PDH figure on Windows); another
+      # path replaces it on every platform, for tests, which must not read
+      # the shared host's load.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --load-file needs a path\n" & usage
+        quit 2
+      config.loadFile = args[i + 1]
       i += 2
     of "--io-pressure-file":
       # The I/O pressure signal behind the I/O admission gate, read as a

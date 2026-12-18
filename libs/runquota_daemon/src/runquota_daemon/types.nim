@@ -15,6 +15,7 @@ import ./capacity_metrics
 import ./admission_counters
 import ./cpu_pressure
 import ./io_pressure
+import ./host_load
 import ./peer_namespaces
 import ./vm_records
 import ./host_config
@@ -23,6 +24,7 @@ export cpu_shape
 export vm_records
 export cpu_pressure
 export io_pressure
+export host_load
 export capacity_metrics
 export admission_counters
 export peer_namespaces
@@ -322,6 +324,15 @@ type
     cpuPressureFile*: string
       ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
       ## default `/proc/pressure/cpu`).
+    loadLimit*: float64
+      ## `admission.load-limit` (`host_load.DefaultLoadLimit`): no new host
+      ## lease while the host's one-minute load is above this multiple of its
+      ## logical processors. `LoadLimitOff` (0, also what an object built
+      ## without it holds): no ceiling.
+    loadFile*: string
+      ## Where the host's one-minute load is read (`--load-file`, default
+      ## `/proc/loadavg`, which on macOS and Windows means the platform's own
+      ## reader). Empty: never readable, so no ceiling applies.
     ioPressureHighPct*: float64
     ioPressureLowPct*: float64
       ## `admission.io-pressure-high` / `io-pressure-low` (defaults 60 and
@@ -1199,6 +1210,14 @@ type
     ioPressureReader*: IoPressureReader
       ## What reads the I/O signal (it keeps state between reads on macOS
       ## and Windows, whose figures are rates).
+    hostLoad*: HostLoadCeiling
+      ## The host-load ceiling over every host grant: the last reading of
+      ## the one-minute load, and whether the last pass applied it.
+    hostLoadReader*: HostLoadReader
+      ## What reads the load (it keeps the damped average on Windows).
+    loadHeldIds*: HashSet[uint64]
+      ## The requests the last admission pass held for the host-load
+      ## ceiling, so their queue diagnostic says why they wait.
     gateTimerGrantTimes*: seq[int64]
       ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
       ## through on their timer

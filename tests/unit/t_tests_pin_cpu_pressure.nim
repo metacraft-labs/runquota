@@ -1,4 +1,5 @@
-## EVERY `runquotad` A TEST OR BENCHMARK STARTS READS A PINNED CPU PRESSURE.
+## EVERY `runquotad` A TEST OR BENCHMARK STARTS READS A PINNED CPU PRESSURE
+## AND A PINNED HOST LOAD.
 ##
 ## The daemon's CPU pressure gate holds reclaimed admission and widening
 ## while the host's CPU pressure is high (`runquota_daemon/cpu_pressure`).
@@ -10,21 +11,34 @@
 ## the fixtures' `daemonArgs`, or an explicit `--cpu-pressure-file`), and
 ## every in-process daemon a test builds sets `cpuPressureFile`.
 ##
+## THE HOST LOAD, THE SAME WAY. The daemon grants no new host lease while
+## the host's one-minute load is above `admission.load-limit` x its logical
+## processors (`runquota_daemon/host_load`). A daemon started without
+## `--load-file` reads the shared host's real load, and on a host running at
+## 1.7x every grant of every test would wait. So a launching file must also
+## pin the load (`pinnedCpuPressureArgs`, which pins both; a fixture's
+## `daemonArgs`; `writeZeroLoad`; or an explicit `--load-file`), and an
+## in-process daemon built from the default configuration sets `loadFile`.
+##
 ## THE RULE THIS FILE ENFORCES, AND IT IS TEXTUAL. Over every `.nim` and `.sh`
 ## file under `tests/`, `libs/*/tests/` and `benchmarks/`, ignoring lines
 ## whose first non-blank character is `#`:
 ##
 ##   * a file that LAUNCHES a daemon -- a line naming `daemonPath()`,
 ##     `daemonBin`, `build/bin/runquotad`, or the `runquota daemon start`
-##     verb -- must also name `pinnedCpuPressureArgs`, `writeZeroCpuPressure`,
-##     `--cpu-pressure-file`, a fixture's `daemonArgs(` (both
-##     `private_daemon_fixture` and `windows_daemon_fixture` pin it), or
-##     import a launcher from `benchmarks/lib/` (each benchmark's own
-##     `startDaemon` pins it, and is itself scanned);
+##     verb -- must name a CPU pressure pin: `pinnedCpuPressureArgs`,
+##     `writeZeroCpuPressure`, `--cpu-pressure-file`, a fixture's
+##     `daemonArgs(` (both `private_daemon_fixture` and
+##     `windows_daemon_fixture` pin it), or import a launcher from
+##     `benchmarks/lib/` (each benchmark's own `startDaemon` pins it, and is
+##     itself scanned); AND a load pin: `pinnedCpuPressureArgs`,
+##     `writeZeroLoad`, `--load-file`, a fixture's `daemonArgs(` or a
+##     `benchmarks/lib/` launcher;
 ##   * a file that BUILDS an in-process daemon from the default
 ##     configuration -- naming both `defaultDaemonConfig(` and `initDaemon(`
-##     -- must also name `cpuPressureFile`. The default is the host's
-##     `/proc/pressure/cpu` (on macOS and Windows, the native reader).
+##     -- must also name `cpuPressureFile` and `loadFile`. The defaults are
+##     the host's `/proc/pressure/cpu` and `/proc/loadavg` (on macOS and
+##     Windows, the native readers).
 ##
 ## ITS LIMITS, stated so nobody reads more into a green run than it says:
 ##
@@ -34,16 +48,18 @@
 ##   * it does not follow imports or data flow: a launch through a helper
 ##     whose name it does not list, or a binary path held under another
 ##     name, is not seen, and naming the pin is taken as using it;
-##   * `private_daemon_fixture.daemonArgs` pins a path the test may leave
+##   * `private_daemon_fixture.daemonArgs` pins paths the test may leave
 ##     unwritten -- an unreadable signal, deterministic and not the host's,
-##     but not the zero-pressure file `pinned_cpu_pressure` writes;
+##     but not the zero files `pinned_cpu_pressure` writes (an unreadable
+##     load applies no ceiling, as a zero load does);
 ##   * it does not scan `scripts/`: the benchmark scripts hand the binary's
 ##     PATH to a benchmark program (`--daemon=`), and the program, which is
 ##     scanned, is what starts the daemon;
 ##   * an in-process daemon built from a `DaemonConfig(...)` object
-##     constructor is not flagged: its `cpuPressureFile` is empty, which the
-##     reader reports as unavailable on every platform (deterministic, not
-##     the host's);
+##     constructor is not flagged: its `cpuPressureFile` and `loadFile` are
+##     empty, which the readers report as unavailable on every platform
+##     (deterministic, not the host's), and its `loadLimit` is 0, which is
+##     "off";
 ##   * the few files that name a launch marker without starting a daemon are
 ##     exempt by name in `Exempt`, each with its reason.
 ##
@@ -66,9 +82,14 @@ const
     ## `runquotad` process.
   PinMarkers = ["pinnedCpuPressureArgs", "writeZeroCpuPressure",
     "--cpu-pressure-file", "daemonArgs(", "benchmarks/lib/runquota_"]
+    ## Names that pin the CPU pressure input.
+  LoadPinMarkers = ["pinnedCpuPressureArgs", "writeZeroLoad", "--load-file",
+    "daemonArgs(", "benchmarks/lib/runquota_"]
+    ## Names that pin the host load. `pinnedCpuPressureArgs` pins both.
   InProcessMarkers = ["initDaemon(", "defaultDaemonConfig("]
     ## A file naming ALL of these builds a daemon from the default config.
   InProcessPinMarkers = ["cpuPressureFile"]
+  InProcessLoadPinMarkers = ["loadFile"]
   Exempt = [
     ("tests/support/daemon_binary.nim",
       "defines `daemonPath()`; it resolves the binary and starts nothing"),
@@ -110,12 +131,18 @@ proc namesAll(lines: openArray[string]; markers: openArray[string]): bool =
 proc unpinnedReason(text: string): string =
   ## Why a source breaks the rule, or "" when it keeps it.
   let lines = codeLines(text)
-  if lines.namesAny(LaunchMarkers) and not lines.namesAny(PinMarkers):
-    return "launches runquotad without `pinnedCpuPressureArgs`, a " &
-      "fixture's `daemonArgs(` or `--cpu-pressure-file`"
-  if lines.namesAll(InProcessMarkers) and
-      not lines.namesAny(InProcessPinMarkers):
-    return "builds an in-process daemon without setting `cpuPressureFile`"
+  if lines.namesAny(LaunchMarkers):
+    if not lines.namesAny(PinMarkers):
+      return "launches runquotad without `pinnedCpuPressureArgs`, a " &
+        "fixture's `daemonArgs(` or `--cpu-pressure-file`"
+    if not lines.namesAny(LoadPinMarkers):
+      return "launches runquotad without `pinnedCpuPressureArgs`, a " &
+        "fixture's `daemonArgs(` or `--load-file`"
+  if lines.namesAll(InProcessMarkers):
+    if not lines.namesAny(InProcessPinMarkers):
+      return "builds an in-process daemon without setting `cpuPressureFile`"
+    if not lines.namesAny(InProcessLoadPinMarkers):
+      return "builds an in-process daemon without setting `loadFile`"
   ""
 
 proc isLauncher(text: string): bool =
@@ -144,7 +171,7 @@ proc exempt(relPath: string): bool =
       return true
   false
 
-suite "tests pin the daemon's CPU pressure input":
+suite "tests pin the daemon's CPU pressure and load inputs":
   test "the classifier flags an unpinned launch and accepts a pinned one":
     let unpinned = "  let p = startProcess(daemonPath(),\n" &
       "    args = [\"--socket\", socket])\n"
@@ -158,7 +185,16 @@ suite "tests pin the daemon's CPU pressure input":
       "  var daemon = initDaemon(config)\n"
     let configOnly = "  let config = defaultDaemonConfig(endpoint)\n"
     let inProcessPinned = inProcess &
+      "  config.cpuPressureFile = writeZeroCpuPressure(root)\n" &
+      "  config.loadFile = writeZeroLoad(root)\n"
+    let inProcessWithoutLoad = inProcess &
       "  config.cpuPressureFile = writeZeroCpuPressure(root)\n"
+    let pressureOnly = "  let p = startProcess(daemonPath(),\n" &
+      "    args = [\"--cpu-pressure-file\", pressure])\n"
+    let loadOnly = "  let p = startProcess(daemonPath(),\n" &
+      "    args = [\"--load-file\", load])\n"
+    let bothLiteral = "  let p = startProcess(daemonPath(),\n" &
+      "    args = [\"--cpu-pressure-file\", p, \"--load-file\", l])\n"
     let shellHarness = "  \"$daemon\" --socket \"$sock\" &\n" &
       "startProcess(\"sh\", args = [\"-c\", script, daemonPath()])\n"
     check unpinnedReason(unpinned).len > 0
@@ -167,6 +203,10 @@ suite "tests pin the daemon's CPU pressure input":
     check unpinnedReason(commentedPin).len > 0
     check unpinnedReason(inProcess).len > 0
     check unpinnedReason(inProcessPinned).len == 0
+    check "loadFile" in unpinnedReason(inProcessWithoutLoad)
+    check "--load-file" in unpinnedReason(pressureOnly)
+    check "--cpu-pressure-file" in unpinnedReason(loadOnly)
+    check unpinnedReason(bothLiteral).len == 0
     check unpinnedReason(configOnly).len == 0
     check unpinnedReason(shellHarness).len > 0
     let viaBenchmark = "  import ../../benchmarks/lib/runquota_overhead_gate as gate\n" &
@@ -174,7 +214,7 @@ suite "tests pin the daemon's CPU pressure input":
     check unpinnedReason(viaBenchmark).len == 0
     check unpinnedReason("import std/os\necho 1\n").len == 0
 
-  test "every test and benchmark that starts a daemon pins its CPU pressure":
+  test "every test and benchmark that starts a daemon pins its CPU pressure and load":
     let root = repoRoot()
     let sources = scannedSources(root)
     var launchers = 0
@@ -194,5 +234,5 @@ suite "tests pin the daemon's CPU pressure input":
       "only " & $launchers & " launching files found under " & root &
       "; the scan is not reading the tree it should"
     doAssert offenders.len == 0,
-      "these files would read the host's real CPU pressure:\n  " &
+      "these files would read the host's real CPU pressure or load:\n  " &
       offenders.join("\n  ")

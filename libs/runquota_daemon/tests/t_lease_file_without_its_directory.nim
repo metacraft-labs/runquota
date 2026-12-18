@@ -69,6 +69,7 @@ proc testDaemon(root, stateDirectory, name: string): RunQuotaDaemon =
   config.writeStatsDisabled = true
   config.resolveBudget(readHostConfig(config.hostConfigPath))
   config.cpuPressureFile = root / "cpu"
+  config.loadFile = root / "load"
   result = initDaemon(config)
   result.sessions[1'u64] = SessionRow(id: sessionId(1'u64), name: "s",
     peer: PeerIdentity(kind: peerIdentityUser, processId: 4242'u64,

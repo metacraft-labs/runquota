@@ -157,6 +157,37 @@ A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
 as it refuses an unknown key: it does not start, and a reload is refused.
 Upgrade the daemon before setting it.
 
+The floor and the timer delay grants under pressure but never bound them,
+and *some* `avg10` stops rising long before a host stops getting busier. So
+one more limit sits above both: the **host-load ceiling**. While the host's
+one-minute load is above `load-limit` (default `1.5`) times its online
+logical processors, no new host lease is granted at all: not within the
+pressure floor, not on the timer, not within a class's reservation, not
+reclaimed, and no lease is widened. Sub-leases are still granted, since
+their CPU is their parent's. A request it holds waits as any held request
+does, with its `max-wait` and its place in the order unchanged, and its
+diagnostic is `waiting on host load (<load1> > <limit>)`; an immediate
+request is refused with that reason. There is no hysteresis: the one-minute
+load is already an average, so grants resume as soon as it is at or below
+the limit. The load is the first field of `/proc/loadavg` on Linux and of
+`getloadavg(3)` on macOS. Windows has no load average, so the daemon keeps
+one the way the Unix kernels do: the `\System\Processor Queue Length`
+counter plus the busy logical processors (`\Processor(_Total)\% Processor
+Time` x processors / 100), averaged with a 60-second time constant. A load
+that cannot be read applies no ceiling. A host whose ordinary load sits
+higher sets its own limit, and `"off"` removes the ceiling:
+
+```toml
+[admission]
+load-limit = "3"             # x the logical processors, or "off"
+```
+
+`admission_prediction.load_limit` in `runquota status --json` reports where
+the load is read, whether it could be, the last reading, the processors, the
+limit and the load it stands for, whether the last pass held anything for
+it, which requests it held, and how many passes it has held. A `runquotad`
+older than `load-limit` refuses a file that sets it.
+
 
 A second gate watches the disk. CPU pressure says runnable threads wait for
 a processor; I/O pressure says tasks wait for storage, and only the second
@@ -733,6 +764,7 @@ CPU pressure:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cpu-pressure-file PATH` | `/proc/pressure/cpu` | Where the CPU pressure signal that corrects predictive admission and stops widening is read (a file in the kernel's PSI format). |
+| `--load-file PATH` | `/proc/loadavg` | Where the host's one-minute load, which the host-load ceiling compares with `admission.load-limit`, is read: the first field of a file in `/proc/loadavg`'s format. On macOS and Windows the default means the platform's own reading; another path replaces it on every platform, for tests. |
 | `--host-cpu-busy-file PATH` | the ambient sampler | Read the host's busy CPU share, which predictive admission takes background demand from, as one percentage (0-100) from this file. For tests: what other tenants of a shared host keep busy is neither controllable nor repeatable. An unreadable file means no reclaimed grants. |
 
 Recording (see [the observation store](/usage_guide/observations)):

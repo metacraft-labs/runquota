@@ -73,7 +73,8 @@ fi
   --host-config "$out/host.toml" --host-identity-file "$out/host-id" \
   --estimate-db "$out/est.sqlite" --no-write-stats \
   --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
-  --cpu-pressure-file "$out/cpu-pressure" > "$out/daemon.out" 2>&1 &
+  --cpu-pressure-file "$out/cpu-pressure" --load-file "$out/load" \
+  > "$out/daemon.out" 2>&1 &
 pid=$!
 i=0
 while ! grep -q "runquotad listening" "$out/daemon.out" 2>/dev/null \

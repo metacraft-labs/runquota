@@ -71,6 +71,11 @@ let
       pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
       pressureHoldGrantsZero = refused { admission.pressureHoldGrants = 0; };
       pressureHoldGrantsAboveBound = refused { admission.pressureHoldGrants = 1001; };
+      loadLimitBelowBound = refused { admission.loadLimit = "0.05"; };
+      loadLimitAboveBound = refused { admission.loadLimit = "1000.5"; };
+      loadLimitNotANumber = refused { admission.loadLimit = "high"; };
+      loadLimitExponent = refused { admission.loadLimit = "1e2"; };
+      loadLimitNumber = refused { admission.loadLimit = 1.5; };
       benchmarkUserWithQuote = refused { benchmark.allowedUsers = [ "a\"b" ]; };
       benchmarkUserWithComma = refused { benchmark.allowedUsers = [ "a,b" ]; };
       benchmarkHoldZero = refused { benchmark.maxHold = "0m"; };

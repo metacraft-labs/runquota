@@ -103,6 +103,7 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
   config.hostConfigPath = root / "runquotad.toml"
   config.writeStatsDisabled = true
   config.cpuPressureFile = writeZeroCpuPressure(root)
+  config.loadFile = writeZeroLoad(root)
   let host = readHostConfig(config.hostConfigPath)
   config.resolveBudget(host)
   config.admissionMaxWaitMillis = MaxWaitMillis
@@ -580,6 +581,7 @@ when defined(linux):
       config.hostConfigPath = root / "absent.toml"
       config.writeStatsDisabled = true
       config.cpuPressureFile = writeZeroCpuPressure(root)
+      config.loadFile = writeZeroLoad(root)
       var daemon = initDaemon(config)
       daemon.sessions[1'u64] = SessionRow(id: sessionId(1'u64),
         name: "alice", peer: userPeer(alice))

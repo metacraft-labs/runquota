@@ -36,6 +36,7 @@ import std/[options, os, strutils, tables, unittest]
 
 import runquota_daemon/cpu_pressure
 import runquota_daemon/io_pressure
+import runquota_daemon/host_load
 import runquota_daemon/host_config
 
 const
@@ -190,6 +191,9 @@ when defined(posix):
       check MaxOversubscriptionPermille == 1000'u32
       # `holdGrants` of the module: `pressure-hold-grants` from 1 to this.
       check MaxPressureHoldGrants == 1000'u32
+      # `loadLimit` of the module: `load-limit` from 0.1 to 1000, or "off".
+      check MinLoadLimit == 0.1
+      check MaxLoadLimit == 1000.0
       check reservationClassProblem(repeat('a', 64)) == ""
       check reservationClassProblem(repeat('a', 65)) != ""
       check reservationClassProblem("a.b") != ""

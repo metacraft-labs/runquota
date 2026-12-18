@@ -24,6 +24,7 @@ import runquota_admission
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/host_config
+import runquota_daemon/host_load
 
 const GiB = 1024'u64 * 1024'u64 * 1024'u64
 
@@ -281,6 +282,75 @@ suite "runquota config set for [admission]":
       expect HostConfigError:
         discard editHostConfig(path, key, value, unset = false, changed)
     check not fileExists(path)
+
+suite "[admission] load-limit":
+  # The host-load ceiling's multiple of the logical processors. Mutations:
+  # accepting a value outside 0.1..1000 or a spelling the Nix module cannot
+  # write, reading "off" as a number, keeping the last file's limit after a
+  # reload drops the key, or leaving the key out of `config set`.
+  test "a decimal from 0.1 to 1000, or off; anything else refused":
+    check parsed("[admission]\nload-limit = \"3\"\n").loadLimit == some(3.0)
+    check parsed("[admission]\nload-limit = \"1.25\"\n").loadLimit ==
+      some(1.25)
+    check parsed("[admission]\nload-limit = \"0.1\"\n").loadLimit ==
+      some(0.1)
+    check parsed("[admission]\nload-limit = \"1000\"\n").loadLimit ==
+      some(1000.0)
+    check parsed("[admission]\nload-limit = \"off\"\n").loadLimit ==
+      some(LoadLimitOff)
+    check parsed("[admission]\n").loadLimit.isNone
+    for bad in ["\"0\"", "\"0.05\"", "\"1000.5\"", "\"-1\"", "\"1e2\"",
+        "\"inf\"", "\"none\"", "\"\"", "1.5"]:
+      let message = refusal("[admission]\nload-limit = " & bad & "\n")
+      check message.len > 0
+      if bad.startsWith("\""):
+        check "load-limit must be" in message
+    check $parseHostConfigKey("admission.load-limit") == "admission.load-limit"
+
+  test "put in force with its default, and a reload takes it back":
+    let root = scratch("load-limit")
+    var daemon = testDaemon(root)
+    check daemon.config.loadLimit == DefaultLoadLimit
+    check DefaultLoadLimit == 1.5
+    writeFile(root / "runquotad.toml", Head & "[admission]\n" &
+      "load-limit = \"3\"\n")
+    discard daemon.reloadHostConfig()
+    check daemon.config.loadLimit == 3.0
+    writeFile(root / "runquotad.toml", Head & "[admission]\n" &
+      "load-limit = \"off\"\n")
+    discard daemon.reloadHostConfig()
+    check daemon.config.loadLimit == LoadLimitOff
+    writeFile(root / "runquotad.toml", Head)
+    discard daemon.reloadHostConfig()
+    check daemon.config.loadLimit == DefaultLoadLimit
+    # A reload that does not parse leaves the limit in force.
+    writeFile(root / "runquotad.toml", Head & "[admission]\n" &
+      "load-limit = \"2\"\n")
+    discard daemon.reloadHostConfig()
+    writeFile(root / "runquotad.toml", Head & "[admission]\n" &
+      "load-limit = \"lots\"\n")
+    expect HostConfigError:
+      discard daemon.reloadHostConfig()
+    check daemon.config.loadLimit == 2.0
+
+  test "runquota config set writes it and refuses what the reader would":
+    let root = scratch("load-limit-set")
+    let path = root / "runquotad.toml"
+    var changed = false
+    var text = editHostConfig(path, "admission.load-limit", "3",
+      unset = false, changed)
+    check changed
+    check "load-limit = \"3\"" in text
+    writeFile(path, text)
+    check readHostConfig(path).loadLimit == some(3.0)
+    text = editHostConfig(path, "admission.load-limit", "off", unset = false,
+      changed)
+    writeFile(path, text)
+    check readHostConfig(path).loadLimit == some(LoadLimitOff)
+    for value in ["0", "2000", "high"]:
+      expect HostConfigError:
+        discard editHostConfig(path, "admission.load-limit", value,
+          unset = false, changed)
 
 suite "[enforcement] cgroups":
   # Read by RunQuota's launchers, which place the trees they start in cgroups

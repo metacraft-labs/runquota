@@ -26,6 +26,7 @@ import runquota_core
 from runquota_ipc import defaultEndpoint
 import runquota_daemon/host_config
 import runquota_daemon/cpu_pressure
+import runquota_daemon/host_load
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 
@@ -151,6 +152,12 @@ proc showFile(path: string): int =
     if host.pressureHoldGrantsLimit.isSome: $host.pressureHoldGrantsLimit.get
     else: "unset -> default one per " & $PressureHoldGrantsPerSlots &
       " CPU slots of the budget, at least " & $MinPressureHoldGrants)
+  echo "  admission.load-limit = " & (
+    if host.loadLimit.isSome: loadLimitText(host.loadLimit.get) &
+      (if host.loadLimit.get <= LoadLimitOff: " (no host-load ceiling)"
+        else: " x " & $max(1, countProcessors()) & " logical processors")
+    else: "unset -> default " & $DefaultLoadLimit & " x " &
+      $max(1, countProcessors()) & " logical processors")
   let memoryFloor = host.memoryFloorBytes
   echo "  memory.floor_bytes = " & (
     if memoryFloor.isSome: describeValue(memoryFloor.get, true)
