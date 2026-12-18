@@ -13,10 +13,16 @@
 ## the servers of test processes that are gone (`reapOrphans`). ClickHouse's
 ## own watchdog is turned off, so the process a fixture holds is the server.
 ##
-## The config differs from the deployment's on purpose in two ways: one user,
-## `hub`, with a password and loopback-only networks, and `system.query_log`
-## enabled with a short flush interval, so a test can check what the query
-## log keeps.
+## The config differs from the deployment's on purpose in two ways: the
+## users, `hub` and `reader`, have passwords and loopback-only networks, and
+## `system.query_log` is enabled with a short flush interval, so a test can
+## check what the query log keeps.
+##
+## `reader` is the account Grafana reads the store with, on the tests'
+## `fleet` database: `SELECT` on the `v_*` views and the two rollups and on
+## nothing else, under the read profile
+## (`readonly = 2`, `max_threads = 2`, `max_memory_usage = 1 GiB`,
+## `max_execution_time = 30`), so a test reads the store as Grafana does.
 
 import std/[net, os, osproc, posix, random, strtabs, strutils, times]
 
@@ -28,6 +34,8 @@ type
     port*: int
     process*: Process
     client*: ClickHouse
+    reader*: ClickHouse
+      ## Grafana's user on the `fleet` database (module header).
 
 proc freePort(): int =
   ## A port nothing listens on now; the server binds it a moment later.
@@ -102,6 +110,7 @@ proc startClickHouse*(): ClickHouseFixture =
   let http = freePort()
   let tcp = freePort()
   let password = "hub-test-" & $rand(1_000_000_000)
+  let readerPassword = "reader-test-" & $rand(1_000_000_000)
   writeFile(dir / "config.xml", """
 <clickhouse>
   <logger><level>warning</level><log>$1/server.log</log><errorlog>$1/server.err</errorlog></logger>
@@ -124,7 +133,15 @@ proc startClickHouse*(): ClickHouseFixture =
 """ % [dir, $http, $tcp])
   writeFile(dir / "users.xml", """
 <clickhouse>
-  <profiles><default><log_queries>1</log_queries></default></profiles>
+  <profiles>
+    <default><log_queries>1</log_queries></default>
+    <reader>
+      <readonly>2</readonly>
+      <max_threads>2</max_threads>
+      <max_memory_usage>1073741824</max_memory_usage>
+      <max_execution_time>30</max_execution_time>
+    </reader>
+  </profiles>
   <quotas><default/></quotas>
   <users>
     <hub>
@@ -133,9 +150,20 @@ proc startClickHouse*(): ClickHouseFixture =
       <profile>default</profile>
       <quota>default</quota>
     </hub>
+    <reader>
+      <password>$2</password>
+      <networks><ip>127.0.0.1</ip></networks>
+      <profile>reader</profile>
+      <quota>default</quota>
+      <grants>
+        <query>GRANT SELECT ON fleet.v_*</query>
+        <query>GRANT SELECT ON fleet.key_daily</query>
+        <query>GRANT SELECT ON fleet.ambient_hourly</query>
+      </grants>
+    </reader>
   </users>
 </clickhouse>
-""" % [password])
+""" % [password, readerPassword])
   var env = newStringTable()
   for k, v in envPairs():
     env[k] = v
@@ -148,7 +176,9 @@ proc startClickHouse*(): ClickHouseFixture =
     workingDir = dir, env = env, options = {poStdErrToStdOut})
   result = ClickHouseFixture(dir: dir, port: http, process: process,
     client: ClickHouse(endpoint: "http://127.0.0.1:" & $http, user: "hub",
-      password: password))
+      password: password),
+    reader: ClickHouse(endpoint: "http://127.0.0.1:" & $http, user: "reader",
+      password: readerPassword, database: "fleet"))
   let deadline = epochTime() + 60.0
   while epochTime() < deadline:
     if not process.running:

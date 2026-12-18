@@ -23,6 +23,12 @@
 ##   does (`host_id`, never `e.host_id`), in the order the hub declares
 ##   the table, which on this fresh store is the table's own. Mutation:
 ##   `r.*` / `e.*` in place of the column list.
+## * A reader granted only the views and the rollups, as Grafana's
+##   `grafana_ro` is, reads every view (and sees the hosts through one) and
+##   both rollups, and is refused every other table. ClickHouse runs a view
+##   as its reader by default (`SQL SECURITY INVOKER`), which would refuse
+##   such a reader every view. Mutation: a view made without
+##   `DEFINER = CURRENT_USER SQL SECURITY DEFINER`.
 ##
 ## NO MOCKS: a real ClickHouse server, artifacts from the observation
 ## store's export ingested by the hub's own ingest. The Windows owners are
@@ -204,3 +210,31 @@ suite "the fleet store's views":
       "received_at_unix_millis)) FROM v_ingest_batches") == "0"
     check q("SELECT arraySort(groupUniqArray(fleet_name)) FROM " &
       "v_ingest_batches") == "['one','two']"
+
+  test "a reader granted only the views and the rollups reads them and nothing else":
+    # The store's tables, read as the hub; each is then read as the reader.
+    let names = db.execute("SELECT name FROM system.tables " &
+      "WHERE database = 'fleet' AND engine != 'MaterializedView' " &
+      "ORDER BY name FORMAT TSV").strip().splitLines()
+    var views, rollups, refused: seq[string]
+    for name in names:
+      let granted = name.startsWith("v_") or
+        name in ["key_daily", "ambient_hourly"]
+      var denied = ""
+      try:
+        discard ch.reader.execute("SELECT count() FROM fleet." & name)
+      except ClickHouseError as e:
+        denied = e.msg
+      if granted:
+        check denied == ""
+        if denied != "": echo "  ", name, ": ", denied
+        if name.startsWith("v_"): views.add name else: rollups.add name
+      else:
+        check "ACCESS_DENIED" in denied
+        refused.add name
+    # Not vacuous: the store has its views, both rollups and raw tables.
+    check views.len >= 10
+    check rollups.len == 2
+    check "executions" in refused and "hosts" in refused
+    # A view read as the reader shows the hosts, not an empty result.
+    check ch.reader.execute("SELECT count() FROM fleet.v_hosts").strip() == "2"

@@ -67,6 +67,16 @@
 ## A view holds no data, so each is created with `CREATE OR REPLACE VIEW`
 ## at every start (`ddl.createFleetSchema`): its definition is always this
 ## hub's.
+##
+## A VIEW RUNS AS THE HUB, NOT AS ITS READER. Each is created `DEFINER =
+## CURRENT_USER SQL SECURITY DEFINER` (`viewHeader`), so its query runs with
+## the privileges of the user that ran the schema step, and a reader needs
+## the grant on the view alone: the account Grafana reads with holds
+## `SELECT` on the views and the rollups and on nothing else. ClickHouse's
+## default is `SQL SECURITY INVOKER`
+## (`default_normal_view_sql_security`), under which such a reader is refused
+## every view for want of the tables under it.
+## https://clickhouse.com/docs/sql-reference/statements/create/view#sql_security
 
 import std/strutils
 
@@ -76,6 +86,12 @@ import ./hub_table
 const nulls = "SETTINGS join_use_nulls = 1"
   ## Every view that joins is made under this (module header, "A join that
   ## matches nothing").
+
+proc viewHeader(d, name: string): string =
+  ## `CREATE OR REPLACE VIEW <d><name> … AS `, run as its definer (module
+  ## header, "A view runs as the hub"). `d` is the database followed by `.`.
+  "CREATE OR REPLACE VIEW " & d & name &
+    " DEFINER = CURRENT_USER SQL SECURITY DEFINER AS "
 
 proc exportViewStatement(database: string): string =
   ## `v_execution_export` (module header). The aliases are the local
@@ -88,7 +104,7 @@ proc exportViewStatement(database: string): string =
   var selected: seq[string] = @[]
   for column in exportColumns():
     selected.add(column.expression & " AS " & column.name)
-  "CREATE OR REPLACE VIEW " & d & "v_execution_export AS SELECT " &
+  viewHeader(d, "v_execution_export") & "SELECT " &
     selected.join(", ") & ", f.fleet_name AS fleet_name, " &
     "t.repository AS repository " &
     "FROM " & final("executions") & " AS e " &
@@ -128,14 +144,14 @@ proc viewStatements*(database: string;
   proc final(table: string): string =
     "(SELECT * FROM " & d & table & " FINAL)"
   @[
-    "CREATE OR REPLACE VIEW " & d & "v_fleet_names AS " &
+    viewHeader(d, "v_fleet_names") & "" &
       "SELECT fleet_name, host_id, role, toUInt8(1) AS current " &
       "FROM " & final("host_registry") & " " &
       "UNION ALL " &
       "SELECT fleet_name, arrayJoin(former_host_ids) AS host_id, role, " &
       "toUInt8(0) AS current FROM " & final("host_registry"),
 
-    "CREATE OR REPLACE VIEW " & d & "v_hosts AS " &
+    viewHeader(d, "v_hosts") & "" &
       "SELECT h.host_id AS host_id, h.created_at_unix_millis AS " &
       "created_at_unix_millis, fromUnixTimestamp64Milli(" &
       "h.created_at_unix_millis) AS created_at, h.last_boot_id AS " &
@@ -151,7 +167,7 @@ proc viewStatements*(database: string;
       "LEFT JOIN " & final("hardware_identities") & " AS hw " &
       "ON hw.hardware_id = latest.hardware_id " & nulls,
 
-    "CREATE OR REPLACE VIEW " & d & "v_users AS " &
+    viewHeader(d, "v_users") & "" &
       "SELECT u.host_id AS host_id, u.owner_uid AS owner_uid, " &
       "u.principal_kind AS principal_kind, u.principal AS principal, " &
       "u.name AS name, u.first_seen_at_unix_millis AS " &
@@ -164,7 +180,7 @@ proc viewStatements*(database: string;
     # The key is computed in a subquery under other names: ClickHouse
       # resolves an alias before a column, so an aggregate aliased like the
       # column the key reads would be read inside the key.
-    "CREATE OR REPLACE VIEW " & d & "v_owners AS " &
+    viewHeader(d, "v_owners") & "" &
       "SELECT owner_key, any(kind) AS principal_kind, " &
       "if(uniqExact(owner_name) = 1, any(owner_name), NULL) AS name, " &
       "arraySort(groupUniqArray((fleet, owner_name))) AS names, " &
@@ -178,7 +194,7 @@ proc viewStatements*(database: string;
       "AS first_seen, host_id AS host, fleet_name AS fleet FROM " & d &
       "v_users) GROUP BY owner_key",
 
-    "CREATE OR REPLACE VIEW " & d & "v_runs AS " &
+    viewHeader(d, "v_runs") & "" &
       "SELECT " & columnsAs(tables, "runs", "r") & ", " &
       "fromUnixTimestamp64Milli(r.started_at_unix_millis) AS " &
       "started_at, f.fleet_name AS fleet_name, p.name AS project, " &
@@ -192,7 +208,7 @@ proc viewStatements*(database: string;
       "LEFT JOIN " & d & "v_users AS u ON u.host_id = r.host_id " &
       "AND u.owner_uid = r.owner_uid " & nulls,
 
-    "CREATE OR REPLACE VIEW " & d & "v_executions AS " &
+    viewHeader(d, "v_executions") & "" &
       "SELECT " & columnsAs(tables, "executions", "e") & ", " &
       "fromUnixTimestamp64Milli(e.started_at_unix_millis) AS " &
       "started_at, f.fleet_name AS fleet_name, t.kind AS task_kind, " &
@@ -211,10 +227,10 @@ proc viewStatements*(database: string;
       "LEFT JOIN " & d & "v_users AS u ON u.host_id = e.host_id " &
       "AND u.owner_uid = e.owner_uid " & nulls,
 
-    "CREATE OR REPLACE VIEW " & d & "v_hardware AS " &
+    viewHeader(d, "v_hardware") & "" &
       "SELECT * FROM " & final("hardware_identities"),
 
-    "CREATE OR REPLACE VIEW " & d & "v_tasks AS " &
+    viewHeader(d, "v_tasks") & "" &
       "SELECT t.task_id AS task_id, t.kind AS kind, t.name AS name, " &
       "t.repository_id AS repository_id, repo.canonical_remote AS " &
       "repository FROM " & final("tasks") & " AS t " &
@@ -225,7 +241,7 @@ proc viewStatements*(database: string;
     # reads through a view like everything else (its read-only user may read
     # only the views and the rollups), with its time as a `DateTime64(3)`
     # for Grafana's macros.
-    "CREATE OR REPLACE VIEW " & d & "v_ingest_batches AS " &
+    viewHeader(d, "v_ingest_batches") & "" &
       "SELECT fleet_name, host_id, received_at_unix_millis, " &
       "fromUnixTimestamp64Milli(received_at_unix_millis) AS received_at, " &
       "digest, artifact_bytes, format_version, outcome, detail, " &
