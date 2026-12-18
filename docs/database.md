@@ -1590,10 +1590,12 @@ like their runs.
 
 **Comparing.** A baseline is the median of the newest attested mainline
 pushes of the suite. An attested mainline push is a token whose event is
-`push`, whose `ref` is one of the repository's `--mainline` refs and whose
-`job_workflow_ref` is one of its `--workflow` refs: the file that defines
-the job, at its ref, which for a job in a reusable workflow is the called
-file. A repository cannot be registered without at least one. A pull
+`push`, whose `ref` is one of the repository's `--mainline` refs, and whose
+`job_workflow_ref` (the file that defines the job) and `workflow_ref` (the
+workflow the run started from) are both among its `--workflow` refs. For a
+job in a reusable workflow these are the called file and its caller, and
+both are listed; otherwise they are the same file. A repository cannot be
+registered without at least one. A pull
 request can change the workflow it runs, but not these claims. The
 baseline counts the first attempt of each commit, from hosts the operator
 approved in the caller's hardware class: `runquota-hubd bench

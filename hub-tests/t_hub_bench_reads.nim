@@ -8,9 +8,11 @@
 ##   caller's hardware projects to: before the approval it is empty, after
 ##   it holds the suite's records. Mutation: the approval join dropped.
 ## * It reads attested mainline pushes only: a run of the mainline ref that
-##   was not a push, a push to another branch, and a push to the mainline
-##   from a workflow the repository's allow-list does not name are left out.
-##   Mutations: the event, the ref or the workflow condition dropped.
+##   was not a push, a push to another branch, a push to the mainline from
+##   a workflow the repository's allow-list does not name, and one whose
+##   job is defined by an allowed workflow but whose run was started by
+##   another (a caller that is not on the list) are left out. Mutations:
+##   the event, the ref, the workflow or the caller condition dropped.
 ## * A repository is registered only with a workflow allow-list: an empty
 ##   one is refused. Mutation: the registration check dropped.
 ## * The first attempt of a commit counts, not a re-run; the newest `runs`
@@ -83,14 +85,16 @@ suite "benchmark reads at the hub":
     let t0 = realNow - 600_000
     var n = 0
     proc put(sha: string; at: int64; value: float64; attempt = 1;
-             event = "push"; refName = "refs/heads/dev"; workflow = "w") =
+             event = "push"; refName = "refs/heads/dev"; workflow = "w";
+             caller = "") =
       inc n
       let claims = %*{"iss": githubIssuer, "aud": attestAudience(Host),
         "repository_owner_id": $Owner, "repository_id": $RepoId,
         "repository": "o/bench-repo", "sha": sha, "ref": refName,
         "event_name": event, "runner_environment": "self-hosted",
         "run_id": $(1000 + n), "run_attempt": $attempt, "jti": "j" & $n,
-        "workflow_ref": workflow, "job_workflow_ref": workflow,
+        "workflow_ref": (if caller.len > 0: caller else: workflow),
+        "job_workflow_ref": workflow,
         "iat": at div 1000, "exp": at div 1000 + 300}
       let token = sign(dir, key, "k1", claims)
       doAssert store.recordBenchmark(BenchmarkRecord(recordId: "r" & $n,
@@ -113,6 +117,9 @@ suite "benchmark reads at the hub":
     put("c6", t0 + 6000, 6000.0, refName = "refs/heads/feature")
     # A push to the mainline from a workflow the allow-list does not name.
     put("c7", t0 + 7000, 7000.0, workflow = "other")
+    # The allowed workflow's job, called from a workflow the list does not
+    # name: job_workflow_ref passes, workflow_ref does not.
+    put("c8", t0 + 8000, 8000.0, caller = "other")
     let exported = store.exportSince(FleetOwners(shareOwners:
       @["ci-runner-*"]), 0, dir / "spool", realNow)
     require exported.ok

@@ -9,9 +9,10 @@
 ## `repository` parameter, which an OIDC token may not carry.
 ##
 ## WHAT A BASELINE READS: attested `measure` records of mainline pushes
-## (`event_name` push, `ref` among the repository's mainline refs,
-## `job_workflow_ref` among its allowed workflows, a list that is never
-## empty), of the suite, from a host the operator
+## (`event_name` push, `ref` among the repository's mainline refs, and both
+## `job_workflow_ref`, the file that defines the job, and `workflow_ref`, the
+## workflow the run started from, among its allowed workflows, a list that
+## is never empty), of the suite, from a host the operator
 ## approved in the class the `hardware` parameter's identity projects to;
 ## the first attempt of each commit, the newest `runs` commits by the
 ## push's `iat`; per metric, the median. History lists every approved
@@ -175,7 +176,8 @@ const candidateStatement = "SELECT e.host_id AS host_id, e.record_id AS " &
   "br.github_repository_id = a.github_repository_id " &
   "WHERE r.attested = 1 AND r.mode = 'measure' AND a.event_name = 'push' " &
   "AND has(br.mainline_refs, a.ref) AND " &
-  "has(br.workflows, a.job_workflow_ref) " &
+  "has(br.workflows, a.job_workflow_ref) AND " &
+  "has(br.workflows, a.workflow_ref) " &
   "AND br.repository_id = (SELECT repository_id FROM req) " &
   "AND r.task_id IN (SELECT task_id FROM tasks FINAL WHERE kind = 'bench' " &
   "AND name = (SELECT suite FROM req) AND repository_id = (SELECT " &
