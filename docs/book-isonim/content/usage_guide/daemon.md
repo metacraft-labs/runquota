@@ -449,6 +449,37 @@ admission pass:
    above `critical` it is *critical*. Either level holds memory-heavy
    requests; the two differ only in what status and metrics report.
 
+**Memory reserved but not yet used counts as taken.** The host's available
+memory still counts the part of a running lease's reservation that its
+processes have not used yet. So rule 1 judges against the available memory
+less, for every lease still held, its reserved memory minus what its process
+tree uses now (never less than zero). Without this, two 12 GiB grants made a
+few minutes apart, before the first build has grown, would both fit the same
+free memory.
+
+- A lease's current use is read only from its own tree.
+  - On Linux, when the tree is in a RunQuota placement leaf (a `shared` or
+    `cap-…` cgroup below `runquota.slice/group-<name>` or
+    `runquota.slice/reclaimed`), it is the leaf's `memory.current`. A
+    `shared` leaf holds every uncapped tree of its group, so the leases in it
+    are judged together.
+  - Otherwise, on Linux, it is the sum of `VmRSS` over the child and its
+    descendants
+    ([proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html)).
+    The launcher's own cgroup is never read: it also holds work outside the
+    lease.
+  - On macOS it is the tree's resident memory.
+- A lease that has not reported its process yet has used nothing.
+- Memory used outside leases, such as an agent session, is counted once,
+  through the available memory.
+- These figures are read only in a pass that reads the host for a
+  memory-heavy grant.
+- Shared pages and page cache can make a tree look larger than it is, so the
+  rule errs towards granting.
+- The reason names the deduction (`less 11.00 GiB reserved but not yet used
+  by 1 lease`). Status `memory_pressure` reports `untouched_reserved_bytes`
+  and `untouched_leases` from the last reading.
+
 ```toml
 [memory]
 floor_bytes = 2147483648   # memory that must stay available after the grant; default 2 GiB, 0 allowed

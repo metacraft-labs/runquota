@@ -26,7 +26,7 @@
 ##
 ## Each case names the change that makes it fail.
 
-import std/[os, strutils, tables, times, unittest]
+import std/[os, sequtils, strutils, tables, times, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
@@ -82,6 +82,14 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
   ## (`saveEnv` / `restoreEnv`).
   putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
   putEnv("RUNQUOTA_PROC_ROOT", root / "proc")
+  # This process stands for every lease's child (`treesHaveGrown`): 1 TiB
+  # resident, more than any reservation here, so no lease has an untouched
+  # part.
+  let own = root / "proc" / $getCurrentProcessId()
+  createDir(own / "task" / $getCurrentProcessId())
+  writeFile(own / "status", "Name:\ttest\nPPid:\t1\nVmRSS:\t" &
+    $(1024'u64 * 1024'u64 * 1024'u64) & " kB\n")
+  writeFile(own / "task" / $getCurrentProcessId() / "children", "")
   writeFile(root / "runquotad.toml", "schema = \"runquota.host-config.v1\"\n" &
     "[memory]\nwarning = \"99\"\ncritical = \"99\"\n" & extraHostConfig)
   var config = defaultDaemonConfig(unixEndpoint(root / "rq.sock"))
@@ -104,6 +112,28 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
   result.sessions[2'u64] = SessionRow(id: sessionId(2'u64), name: "bob",
     peer: userPeer(bob))
 
+proc treesHaveGrown(daemon: var RunQuotaDaemon) =
+  ## EVERY GRANTED LEASE'S TREE HAS GROWN TO ITS WHOLE RESERVATION. The
+  ## cases here model a lease's use by lowering the sample ("its tree has
+  ## grown: 5 GiB stays available"), so a granted lease must not also count
+  ## as reserved but not yet used (`untouched_memory`), which a lease that
+  ## never reported a child does. Each granted lease is given this test
+  ## process as its child (alive for the whole case, so the lost-lease
+  ## reaper leaves it alone), whose status under the scratch /proc
+  ## (`testDaemon`) shows more resident memory than any reservation here.
+  ## The state stays `granted`, which the cases check.
+  for id in toSeq(daemon.leases.keys):
+    var row = daemon.leases[id]
+    if row.state == leaseStateGranted and row.childProcessId == 0'u64:
+      row.childProcessId = uint64(getCurrentProcessId())
+      daemon.leases[id] = row
+
+proc promote(daemon: var RunQuotaDaemon): seq[uint64] {.discardable.} =
+  ## One admission pass, after the trees of the leases granted so far have
+  ## grown (`treesHaveGrown`).
+  daemon.treesHaveGrown()
+  daemon.tryPromoteQueued()
+
 proc offer(daemon: var RunQuotaDaemon; session: uint64;
            memory: uint64; pool = ""; className = "";
            cpuMilli = 1000): uint64 =
@@ -117,7 +147,7 @@ proc offer(daemon: var RunQuotaDaemon; session: uint64;
     var row = daemon.leases[lease.id.value]
     row.className = className
     daemon.leases[lease.id.value] = row
-  discard daemon.tryPromoteQueued()
+  discard daemon.promote()
   lease.id.value
 
 proc state(daemon: RunQuotaDaemon; id: uint64): LeaseLifecycleState =
@@ -164,7 +194,7 @@ when defined(linux):
       # Alice's lease ends and its memory comes back.
       daemon.releaseLease(leaseId(holder))
       writeMeminfo(root / "proc", 64'u64 * GiB, 11'u64 * GiB)
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.state(heavy) == leaseStateGranted
       for light in lights:
         check daemon.state(light) == leaseStateGranted
@@ -240,7 +270,7 @@ when defined(linux):
       # share is not held against it, and nothing else is set aside).
       daemon.releaseLease(leaseId(holder))
       writeMeminfo(root / "proc", 64'u64 * GiB, 11'u64 * GiB)
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.state(first) == leaseStateGranted
       removeDir(root)
 
@@ -294,7 +324,7 @@ when defined(linux):
       # The holder finishes once its job ran; memory comes back.
       daemon.releaseLease(leaseId(holder))
       writeMeminfo(root / "proc", 64'u64 * GiB, 11'u64 * GiB)
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.state(heavy) == leaseStateGranted
       removeDir(root)
 
@@ -357,7 +387,7 @@ when defined(linux):
       check daemon.state(big) == leaseStateQueued
       writeMeminfo(root / "proc", 32'u64 * GiB, 20'u64 * GiB)
       discard daemon.offer(1, 1'u64 * GiB)
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check not daemon.leases.hasKey(big)
       var denied = false
       for decision in daemon.pendingDenials.getOrDefault(1'u64):
@@ -393,7 +423,7 @@ when defined(linux):
       # too, so the grant is not the evidence; the count is (the requested
       # pass ran, and cleared the request).
       let before = daemon.passesRun
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.state(light) == leaseStateGranted
       check not daemon.passRequested
       check daemon.passesRun == before + 2
@@ -611,7 +641,7 @@ when defined(linux):
           discard daemon.offer(2, 500'u64 * MiB, className = "ci")
         discard daemon.offer(1, 8'u64 * GiB)
         sleep(int(MaxWaitMillis) + 20)
-        discard daemon.tryPromoteQueued()
+        discard daemon.promote()
         if grantedAfter < 0.0 and daemon.state(x) == leaseStateGranted:
           grantedAfter = epochTime() - firstHeld
       checkpoint "X granted after " & $grantedAfter & " s"
@@ -668,7 +698,7 @@ when defined(linux):
       check daemon.state(heavy) == leaseStateQueued
       sleep(int(MaxWaitMillis) * 2)
       daemon.releaseLease(leaseId(pool))
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.state(heavy) == leaseStateGranted
       # It was a set-aside candidate (starved, and the ledger grants it):
       # the pass recorded it starved and set it aside before granting it.
@@ -771,7 +801,7 @@ when defined(linux):
         discard daemon.offer(2, 1'u64 * GiB, className = "ci")
       discard daemon.offer(1, 9'u64 * GiB)
       sleep(int(MaxWaitMillis) + 20)
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       check daemon.memoryPass.setAsideBytes > 0'u64
       check daemon.state(light) == leaseStateQueued
       checkpoint daemon.reason(light).detail
@@ -801,7 +831,7 @@ when defined(linux):
       sleep(int(MaxWaitMillis) * 2)
       daemon.releaseLease(leaseId(p1))
       daemon.releaseLease(leaseId(p2))
-      discard daemon.tryPromoteQueued()
+      discard daemon.promote()
       result = (daemon.leases[holder].curedSinceMillis != 0'i64,
         daemon.state(a) == leaseStateGranted)
       removeDir(root)

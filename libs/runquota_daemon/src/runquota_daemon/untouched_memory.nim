@@ -1,0 +1,254 @@
+## UNTOUCHED MEMORY of the leases a daemon holds: each lease's reserved
+## memory less what its process tree uses now, never less than zero.
+##
+## The host's available memory (the memory-fit rule's sample) still counts
+## a held lease's unused reservation as free, so two memory-heavy grants
+## decided a few minutes apart, before the first one's tree has grown, can
+## both "fit" the same memory. The fit rule therefore judges a memory-heavy
+## grant against the sample less this module's total.
+##
+## CURRENT USE comes from the lease's own tree, never from anything else:
+##
+## * in a RunQuota PLACEMENT LEAF (`<root>/group-<name>/shared`,
+##   `<root>/group-<name>/cap-<pid>-<n>`, or the same below `reclaimed`; the
+##   layout is the launcher's, `runquota_process`), the leaf's
+##   `memory.current`. A `cap-` leaf holds one tree; a `shared` leaf holds
+##   every uncapped tree of its group, so the leases placed in one shared
+##   leaf are judged together: the sum of their reservations less the
+##   leaf's figure;
+## * otherwise, the sum of `VmRSS` over the child and its descendants.
+##   The cgroup the child is in is then its launcher's, which also holds
+##   processes outside the lease (the agent session that started it), and
+##   is never read.
+##
+## Everything here errs towards a smaller untouched figure (shared pages
+## counted per process, page cache charged to a leaf, a process that left
+## the tree not counted), so the rule errs towards granting, never towards
+## holding a request the host could run.
+##
+## Reads happen only when the daemon asks, which it does only in an
+## admission pass that reads the host memory sample: a pass that judges no
+## memory-heavy grant reads nothing.
+##
+## Linux reads `<procRoot>/<pid>/{status,cgroup,task/*/children}`
+## (proc_pid_status(5), proc(5) `children`, cgroups(7)) and
+## `<cgroupFs><path>/memory.current` (Documentation/admin-guide/cgroup-v2.rst):
+## https://man7.org/linux/man-pages/man5/proc_pid_status.5.html
+## https://man7.org/linux/man-pages/man5/proc.5.html
+## https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files
+## macOS sums the tree's resident sizes as the launcher's tree telemetry
+## reads them (`proc_listchildpids`, `PROC_PIDTASKINFO`).
+
+import std/[os, sets, strutils, tables]
+
+when defined(macosx):
+  import runquota_host_macos/process_telemetry
+
+type
+  HeldLeaseMemory* = object
+    ## One held lease, as the daemon's ledger knows it.
+    leaseId*: uint64
+    reservedBytes*: uint64
+    childPid*: uint64
+      ## The process the lease reported running; 0 when none was reported
+      ## (granted, not yet started), which has used nothing.
+
+  UntouchedMemory* = object
+    bytes*: uint64
+      ## The total deducted from the sample.
+    leases*: int
+      ## How many leases have an untouched part (a shared leaf's leases
+      ## all count when the leaf has one).
+
+  TreeUse = object
+    ok: bool
+    bytes: uint64
+
+const MaxTreeProcesses = 65_536
+  ## A bound on one walk, so a malformed or enormous tree cannot stall an
+  ## admission pass. A tree this large is counted as far as it was walked,
+  ## which can only make its untouched part smaller.
+
+proc saturatingAdd(a, b: uint64): uint64 =
+  if a > high(uint64) - b: high(uint64) else: a + b
+
+proc saturatingSub(a, b: uint64): uint64 =
+  if a > b: a - b else: 0'u64
+
+proc isPlacementLeaf*(cgroupPath: string): bool =
+  ## Whether a cgroup v2 path names a RunQuota placement leaf: a `shared`
+  ## or `cap-…` leaf directly below a `group-…` or `reclaimed` directory.
+  ## Any other cgroup (a launcher's scope, a service, the root) is not one.
+  let parts = cgroupPath.strip(chars = {'/'}).split('/')
+  if parts.len < 2:
+    return false
+  let leaf = parts[^1]
+  let parent = parts[^2]
+  (leaf == "shared" or (leaf.startsWith("cap-") and leaf.len > 4)) and
+    (parent == "reclaimed" or (parent.startsWith("group-") and parent.len > 6))
+
+proc readSmallFile(path: string): string =
+  ## A procfs or cgroupfs file, or "" when it cannot be read (the process
+  ## or the cgroup is gone, which is not an error here).
+  try: readFile(path) except IOError, OSError: ""
+
+proc cgroupPathOf*(procRoot: string; pid: uint64): string =
+  ## The cgroup v2 path of `pid` (`0::<path>` in `/proc/<pid>/cgroup`), or
+  ## "" when it cannot be read or the process is in no v2 hierarchy.
+  for line in readSmallFile(procRoot / $pid / "cgroup").splitLines():
+    if line.startsWith("0::"):
+      return line[3 .. ^1].strip()
+  ""
+
+proc parseKibField(text, field: string): TreeUse =
+  ## `Field:   1234 kB` from a status-style file, in bytes.
+  for line in text.splitLines():
+    if line.startsWith(field & ":"):
+      let rest = line[field.len + 1 .. ^1].strip()
+      let number = rest.split(' ')[0]
+      try:
+        let kib = parseBiggestUInt(number)
+        if kib > high(uint64) div 1024'u64:
+          return TreeUse(ok: true, bytes: high(uint64))
+        return TreeUse(ok: true, bytes: uint64(kib) * 1024'u64)
+      except ValueError:
+        return TreeUse()
+  TreeUse()
+
+proc parentPid(status: string): uint64 =
+  for line in status.splitLines():
+    if line.startsWith("PPid:"):
+      try: return uint64(parseBiggestUInt(line[5 .. ^1].strip()))
+      except ValueError: return 0'u64
+  0'u64
+
+proc childrenOf(procRoot: string; pid: uint64; found: var bool): seq[uint64] =
+  ## The children of every thread of `pid`, from `task/<tid>/children`.
+  ## `found` is false when no such file exists (a kernel built without
+  ## CONFIG_PROC_CHILDREN), so the caller falls back to the PPid scan.
+  found = false
+  let taskDir = procRoot / $pid / "task"
+  try:
+    for kind, path in walkDir(taskDir):
+      if kind notin {pcDir, pcLinkToDir}:
+        continue
+      let file = path / "children"
+      if not fileExists(file):
+        continue
+      found = true
+      for field in readSmallFile(file).splitWhitespace():
+        try: result.add(uint64(parseBiggestUInt(field)))
+        except ValueError: discard
+  except OSError:
+    discard
+
+proc childrenByParent(procRoot: string): Table[uint64, seq[uint64]] =
+  ## Every process's children from its `PPid`: the fallback for a kernel
+  ## without `children` files. One scan of the procfs root.
+  try:
+    for kind, path in walkDir(procRoot):
+      if kind notin {pcDir, pcLinkToDir}:
+        continue
+      let name = path.extractFilename
+      if name.len == 0 or not name.allCharsInSet(Digits):
+        continue
+      let pid = try: uint64(parseBiggestUInt(name)) except ValueError: 0'u64
+      if pid == 0'u64:
+        continue
+      let parent = parentPid(readSmallFile(path / "status"))
+      if parent != 0'u64:
+        result.mgetOrPut(parent, @[]).add(pid)
+  except OSError:
+    discard
+
+proc linuxTreeRss*(procRoot: string; rootPid: uint64): uint64 =
+  ## The sum of `VmRSS` over `rootPid` and its descendants. 0 when the root
+  ## cannot be read (it has exited): a lease whose process is gone has used
+  ## nothing that is still resident.
+  if rootPid == 0'u64:
+    return 0'u64
+  var visited = initHashSet[uint64]()
+  var queue = @[rootPid]
+  var byParent: Table[uint64, seq[uint64]]
+  var scanned = false
+  var head = 0
+  while head < queue.len and visited.len < MaxTreeProcesses:
+    let pid = queue[head]
+    inc head
+    if pid in visited:
+      continue
+    visited.incl(pid)
+    let status = readSmallFile(procRoot / $pid / "status")
+    if status.len == 0:
+      continue
+    let rss = parseKibField(status, "VmRSS")
+    if rss.ok:
+      result = saturatingAdd(result, rss.bytes)
+    var found = false
+    let children = childrenOf(procRoot, pid, found)
+    if found:
+      queue.add(children)
+    else:
+      if not scanned:
+        byParent = childrenByParent(procRoot)
+        scanned = true
+      queue.add(byParent.getOrDefault(pid, @[]))
+
+proc readMemoryCurrent*(cgroupFs, cgroupPath: string): TreeUse =
+  ## `memory.current` of a cgroup v2 directory, in bytes.
+  let text = readSmallFile(cgroupFs / cgroupPath.strip(chars = {'/'}) /
+    "memory.current").strip()
+  if text.len == 0:
+    return TreeUse()
+  try: TreeUse(ok: true, bytes: uint64(parseBiggestUInt(text)))
+  except ValueError: TreeUse()
+
+proc treeUse(procRoot: string; pid: uint64): uint64 =
+  ## A tree's current use where it is not in a placement leaf.
+  when defined(linux):
+    linuxTreeRss(procRoot, pid)
+  elif defined(macosx):
+    discard procRoot
+    let sample = sampleMacosProcessTreeTelemetryNative(pid)
+    if sample.rootAlive: sample.residentMemoryBytes else: 0'u64
+  else:
+    discard procRoot
+    discard pid
+    0'u64
+
+proc untouchedMemory*(held: openArray[HeldLeaseMemory];
+                      procRoot, cgroupFs: string): UntouchedMemory =
+  ## The untouched memory of `held`: per lease, reserved less current use;
+  ## per shared placement leaf, the leases' reservations together less the
+  ## leaf's `memory.current` (read once per leaf).
+  var leafCurrent = initTable[string, TreeUse]()
+  var leafReserved = initOrderedTable[string, uint64]()
+  var leafCount = initTable[string, int]()
+  for lease in held:
+    if lease.reservedBytes == 0'u64:
+      continue
+    if lease.childPid == 0'u64:
+      # Granted, no process reported yet: it has used nothing.
+      result.bytes = saturatingAdd(result.bytes, lease.reservedBytes)
+      inc result.leases
+      continue
+    when defined(linux):
+      let path = cgroupPathOf(procRoot, lease.childPid)
+      if path.len > 0 and isPlacementLeaf(path):
+        if path notin leafCurrent:
+          leafCurrent[path] = readMemoryCurrent(cgroupFs, path)
+        if leafCurrent[path].ok:
+          leafReserved[path] = saturatingAdd(
+            leafReserved.getOrDefault(path, 0'u64), lease.reservedBytes)
+          leafCount[path] = leafCount.getOrDefault(path, 0) + 1
+          continue
+    let untouched = saturatingSub(lease.reservedBytes,
+      treeUse(procRoot, lease.childPid))
+    if untouched > 0'u64:
+      result.bytes = saturatingAdd(result.bytes, untouched)
+      inc result.leases
+  for path, reserved in leafReserved.pairs:
+    let untouched = saturatingSub(reserved, leafCurrent[path].bytes)
+    if untouched > 0'u64:
+      result.bytes = saturatingAdd(result.bytes, untouched)
+      result.leases += leafCount.getOrDefault(path, 0)

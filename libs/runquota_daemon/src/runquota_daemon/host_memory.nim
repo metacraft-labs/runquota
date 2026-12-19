@@ -27,6 +27,12 @@ proc memoryProcRootFromEnvironment*(): string =
   ## `memoryProcRoot` of this process's environment.
   procRootFromEnvironment()
 
+proc memoryCgroupFsFromEnvironment*(): string =
+  ## The cgroup v2 filesystem the memory-fit rule reads placement leaves
+  ## from: `/sys/fs/cgroup`, or `RUNQUOTA_CGROUP_FS_ROOT` in the private
+  ## scope only (`runquota_host.cgroupFsRootFor`).
+  cgroupFsRootFromEnvironment()
+
 proc hostPhysicalMemoryBytes*(procRoot: string): uint64 =
   ## Total physical memory in bytes: `GlobalMemoryStatusEx` on Windows,
   ## `MemTotal` from `<procRoot>/meminfo` on Linux, `hw.memsize` on macOS.

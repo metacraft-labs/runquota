@@ -108,7 +108,8 @@ type DaemonHandle = object
   process: Process
 
 proc startDaemon(socketPath, hostConfig, stateDir, procRoot: string;
-                 metricsFile = ""; budgetFlags = true): DaemonHandle =
+                 metricsFile = ""; budgetFlags = true;
+                 cgroupFs = ""): DaemonHandle =
   ## The default memory-pressure source, `host`, which is what the rule
   ## applies to. Budgets far above any request here, so the ledger never
   ## holds one: every hold below is the memory rule's.
@@ -126,6 +127,8 @@ proc startDaemon(socketPath, hostConfig, stateDir, procRoot: string;
     env[key] = value
   if procRoot.len > 0:
     env["RUNQUOTA_PROC_ROOT"] = procRoot
+  if cgroupFs.len > 0:
+    env["RUNQUOTA_CGROUP_FS_ROOT"] = cgroupFs
   let process = startProcess(daemonPath(), args = args, env = env,
     options = {poStdErrToStdOut})
   var started = false
@@ -199,6 +202,11 @@ when defined(linux):
     let state = hostStateDir(root)
     let procRoot = root / "proc"
     createDir(procRoot)
+    # The cgroup v2 filesystem the daemon reads a placement leaf's
+    # `memory.current` from (`RUNQUOTA_CGROUP_FS_ROOT`, honoured only in the
+    # private scope, as RUNQUOTA_PROC_ROOT is).
+    let cgroupFs = root / "cgroupfs"
+    createDir(cgroupFs)
     let file = root / "runquotad.toml"
     writeFile(file, "schema = \"runquota.host-config.v1\"\n")
     putEnv("RUNQUOTA_SOCKET", socket)
@@ -206,9 +214,28 @@ when defined(linux):
     # default warning share of 70%.
     writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
     let metrics = root / "runquota.prom"
-    var daemon = startDaemon(socket, file, state, procRoot, metrics)
+    var daemon = startDaemon(socket, file, state, procRoot, metrics,
+      cgroupFs = cgroupFs)
     var client = connect(endpointForPath(socket))
     var session = client.registerSession("memfit", "1")
+
+    # THIS PROCESS STANDS FOR A LEASE WHOSE TREE HAS GROWN (`grown`): 1 TiB
+    # resident under the scratch /proc, more than any reservation here, so
+    # such a lease has no untouched part. The set-aside cases model a
+    # lease's use by lowering the sample, and its reservation must not also
+    # count as not yet used.
+    block:
+      let own = procRoot / $getCurrentProcessId()
+      createDir(own / "task" / $getCurrentProcessId())
+      writeFile(own / "status", "Name:\ttest\nPPid:\t1\nVmRSS:\t" &
+        $(1024'u64 * 1024'u64 * 1024'u64) & " kB\n")
+      writeFile(own / "task" / $getCurrentProcessId() / "children", "")
+
+    proc grown(lease: var RunQuotaLease) =
+      ## The lease's tree has grown to its whole reservation: it reports
+      ## this test process (alive throughout) as its child.
+      lease.markStarting()
+      lease.markRunning(uint64(getCurrentProcessId()))
 
     proc metricsShow(line: string): bool =
       ## Whether the textfile, rewritten every 100 ms, shows `line` within
@@ -492,6 +519,7 @@ when defined(linux):
         "--file", file).code == 0
       var holder = session.offer(69, 6'u64 * GiB)
       check holder.lease.active and not holder.queued
+      holder.lease.grown()
       writeMeminfo(procRoot, 64'u64 * GiB, 5'u64 * GiB)
       let heavy = session.offer(70, 8'u64 * GiB)
       check heavy.queued
@@ -575,6 +603,7 @@ when defined(linux):
         "--file", file).code == 0
       var holder = session.offer(90, 6'u64 * GiB)
       check holder.lease.active and not holder.queued
+      holder.lease.grown()
       writeMeminfo(procRoot, 64'u64 * GiB, 5'u64 * GiB)
       check session.offer(91, 8'u64 * GiB).queued
       check session.offer(92, 8'u64 * GiB).queued
@@ -624,6 +653,202 @@ when defined(linux):
       let status = client.pressure()
       check status["level"].getStr == "pressureUnavailable"
       check not status["available"].getBool
+      granted.lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
+    # UNTOUCHED RESERVATIONS. A held lease's reservation less its tree's
+    # current use is not free memory, though the sample still counts it.
+    # Each lease runs a real `sleep` (the daemon watches a real pid), and
+    # what the daemon reads about its tree is laid out under the scratch
+    # /proc (`writeProcess`) and the scratch cgroup filesystem.
+
+    proc startChild(): Process =
+      startProcess("/bin/sh", args = ["-c", "exec sleep 600"],
+        options = {poParentStreams})
+
+    proc endChild(child: var Process) =
+      child.kill()
+      discard child.waitForExit(5000)
+      child.close()
+
+    proc writeProcess(pid: int; rss: uint64; children: seq[int] = @[];
+                      cgroup = "/user.slice/user-1000.slice/session-1.scope") =
+      ## `<procRoot>/<pid>/status` (proc_pid_status(5): `VmRSS` in kB),
+      ## `task/<pid>/children` (proc(5): space-separated child pids) and
+      ## `cgroup` (cgroup v2: `0::<path>`), as the kernel writes them.
+      let dir = procRoot / $pid
+      createDir(dir / "task" / $pid)
+      writeFile(dir / "status", "Name:\tsleep\nPPid:\t1\nVmRSS:\t" &
+        $(rss div KiB) & " kB\n")
+      var line = ""
+      for child in children: line.add($child & " ")
+      writeFile(dir / "task" / $pid / "children", line)
+      writeFile(dir / "cgroup", "0::" & cgroup & "\n")
+
+    proc writeLeaf(path: string; current: uint64) =
+      ## `memory.current` of a cgroup under the scratch cgroup filesystem.
+      createDir(cgroupFs / path)
+      writeFile(cgroupFs / path / "memory.current", $current & "\n")
+
+    proc runningLease(id: uint64; memory: uint64;
+                      child: Process): RunQuotaLease =
+      ## A heavy lease granted and reported running with `child`'s pid.
+      var decision = session.offer(id, memory)
+      doAssert decision.lease.active and not decision.queued,
+        decision.diagnostic.detail
+      result = decision.lease
+      result.markStarting()
+      result.markRunning(uint64(child.processID))
+
+    test "a held lease's unused reservation is not free memory":
+      # 30 GiB available: a 12 GiB lease is granted. Its tree (the child and
+      # a grandchild) has used 1 GiB, and the host now shows 20 GiB
+      # available, which still counts the 11 GiB the lease has not touched.
+      # A second 12 GiB request (plus the 2 GiB floor) does not fit in the
+      # 9 GiB left. Fails when the rule judges against the sample alone
+      # (the second request is granted into the first one's reservation).
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      var child = startChild()
+      var lease = runningLease(270, 12'u64 * GiB, child)
+      writeProcess(child.processID, 512'u64 * MiB, @[4100001])
+      writeProcess(4100001, 512'u64 * MiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      let held = session.offer(271, 12'u64 * GiB)
+      checkpoint held.diagnostic.message & ": " & held.diagnostic.detail
+      check held.queued
+      check held.diagnostic.message == "waiting on host memory"
+      check "reserved but not yet used by 1 lease" in held.diagnostic.detail
+      check "11.00 GiB" in held.diagnostic.detail
+      let status = client.pressure()
+      check status["untouched_reserved_bytes"].getBiggestInt ==
+        int64(11'u64 * GiB)
+      check status["untouched_leases"].getInt == 1
+      # NEGATIVE CONTROL: the tree has now used its whole reservation, so
+      # nothing is deducted and the same sample admits the request.
+      writeProcess(child.processID, 6'u64 * GiB, @[4100001])
+      writeProcess(4100001, 6'u64 * GiB)
+      var granted = session.pollFor(271)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      lease.release()
+      child.endChild()
+
+    test "a lease that ends gives back its unused reservation":
+      # Fails when an ended lease's untouched memory is still deducted.
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      var child = startChild()
+      var lease = runningLease(272, 12'u64 * GiB, child)
+      writeProcess(child.processID, 1'u64 * GiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      check session.offer(273, 12'u64 * GiB).queued
+      lease.release()
+      child.endChild()
+      var granted = session.pollFor(273)
+      check granted.lease.active and not granted.queued
+      check client.pressure()["untouched_leases"].getInt == 0
+      granted.lease.release()
+
+    test "memory used outside leases counts through the sample, once":
+      # The lease's tree has used its whole 12 GiB. A process outside any
+      # lease (an agent session, not in the tree) uses 6 GiB: that lowers
+      # MemAvailable, which is the only place it is counted.
+      # Fails when unleased memory is ignored (a drop to 13 GiB available
+      # would still admit 12 GiB + floor), or when it is counted as part of
+      # a lease's tree.
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      var child = startChild()
+      var lease = runningLease(274, 12'u64 * GiB, child)
+      writeProcess(child.processID, 12'u64 * GiB)
+      writeProcess(4100002, 6'u64 * GiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 13'u64 * GiB)
+      let held = session.offer(275, 12'u64 * GiB)
+      checkpoint held.diagnostic.message & ": " & held.diagnostic.detail
+      check held.queued
+      check "does not fit" in held.diagnostic.detail
+      check "not yet used" notin held.diagnostic.detail
+      check client.pressure()["untouched_reserved_bytes"].getBiggestInt == 0
+      # Control: the same unleased process, more memory available.
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      var granted = session.pollFor(275)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      lease.release()
+      child.endChild()
+
+    test "with placement on, current use is the placement leaf's memory.current":
+      # A `cap-` leaf holds one tree. Its tree's VmRSS says 12 GiB, the leaf
+      # says 1 GiB: the leaf decides, so 11 GiB is untouched.
+      # Fails when the leaf is not read (the VmRSS figure would admit the
+      # request).
+      let leaf = "/user.slice/user-1000.slice/user@1000.service/" &
+        "runquota.slice/group-memfit/cap-777-1"
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      var child = startChild()
+      var lease = runningLease(276, 12'u64 * GiB, child)
+      writeProcess(child.processID, 12'u64 * GiB, cgroup = leaf)
+      writeLeaf(leaf, 1'u64 * GiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      check session.offer(277, 12'u64 * GiB).queued
+      # Control: the leaf has used it all.
+      writeLeaf(leaf, 12'u64 * GiB)
+      var granted = session.pollFor(277)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      lease.release()
+      child.endChild()
+
+    test "leases in one shared leaf are judged together":
+      # Two 8 GiB leases of one group share its `shared` leaf, which holds
+      # 10 GiB: 6 GiB of their 16 is untouched. 24 GiB available less 6
+      # leaves 18, so a 12 GiB request (+2 floor) fits; at 19 available it
+      # does not. Fails when each lease is charged the whole leaf (no
+      # deduction at all), or when the leaf is not shared between them.
+      let leaf = "/user.slice/user-1000.slice/user@1000.service/" &
+        "runquota.slice/group-memfit/shared"
+      writeMeminfo(procRoot, 64'u64 * GiB, 40'u64 * GiB)
+      var first = startChild()
+      var second = startChild()
+      var a = runningLease(278, 8'u64 * GiB, first)
+      var b = runningLease(279, 8'u64 * GiB, second)
+      writeProcess(first.processID, 5'u64 * GiB, cgroup = leaf)
+      writeProcess(second.processID, 5'u64 * GiB, cgroup = leaf)
+      writeLeaf(leaf, 10'u64 * GiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 19'u64 * GiB)
+      let held = session.offer(280, 12'u64 * GiB)
+      checkpoint held.diagnostic.message & ": " & held.diagnostic.detail
+      check held.queued
+      check "6.00 GiB reserved but not yet used by 2 leases" in
+        held.diagnostic.detail
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      var granted = session.pollFor(280)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      a.release()
+      b.release()
+      first.endChild()
+      second.endChild()
+
+    test "a cgroup that is not a placement leaf is not read":
+      # With placement off the child sits in its launcher's cgroup, which
+      # also holds work outside the lease (here 30 GiB in memory.current).
+      # The tree's VmRSS (1 GiB) decides. Fails when any cgroup is read.
+      let scope = "/user.slice/user-1000.slice/user@1000.service/" &
+        "app.slice/run-agent.scope"
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      var child = startChild()
+      var lease = runningLease(281, 12'u64 * GiB, child)
+      writeProcess(child.processID, 1'u64 * GiB, cgroup = scope)
+      writeLeaf(scope, 30'u64 * GiB)
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      let held = session.offer(282, 12'u64 * GiB)
+      checkpoint held.diagnostic.message & ": " & held.diagnostic.detail
+      check held.queued
+      check "11.00 GiB reserved but not yet used by 1 lease" in
+        held.diagnostic.detail
+      lease.release()
+      child.endChild()
+      var granted = session.pollFor(282)
+      check granted.lease.active and not granted.queued
       granted.lease.release()
       writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
 

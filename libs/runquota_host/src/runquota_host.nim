@@ -23,6 +23,19 @@ proc procRootFromEnvironment*(): string =
   procRootFor(getEnv("RUNQUOTA_ENDPOINT_SCOPE", ""),
     getEnv("RUNQUOTA_PROC_ROOT", ""))
 
+proc cgroupFsRootFor*(scopeEnv, rootEnv: string): string =
+  ## The cgroup v2 filesystem the daemon reads a placement leaf's
+  ## `memory.current` from: `/sys/fs/cgroup`, unless the endpoint scope is
+  ## explicitly `private` and `RUNQUOTA_CGROUP_FS_ROOT` names another. The
+  ## same positive signal as `procRootFor`, for the same reason: a daemon
+  ## that serves the host reads the host's own figures.
+  if scopeEnv == "private" and rootEnv.len > 0: rootEnv else: "/sys/fs/cgroup"
+
+proc cgroupFsRootFromEnvironment*(): string =
+  ## `cgroupFsRootFor` of this process's environment, read once at start.
+  cgroupFsRootFor(getEnv("RUNQUOTA_ENDPOINT_SCOPE", ""),
+    getEnv("RUNQUOTA_CGROUP_FS_ROOT", ""))
+
 const libraryName* = "runquota_host"
 
 proc libraryInfo*(): LibraryInfo =

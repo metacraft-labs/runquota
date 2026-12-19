@@ -74,6 +74,7 @@ group does not reset them.
 | Variable | Meaning |
 |---|---|
 | `RUNQUOTA_PROC_ROOT` | The Linux host backend's `/proc` root. A test affordance; default `/proc`. |
+| `RUNQUOTA_CGROUP_FS_ROOT` | The cgroup v2 filesystem a daemon reads a placement leaf's `memory.current` from. A test affordance, honoured only with `RUNQUOTA_ENDPOINT_SCOPE=private`; default `/sys/fs/cgroup`. |
 | `USERNAME` | Windows only. Sanitised into the named-pipe path `\\.\pipe\runquota-<token>`, falling back to `default`. |
 
 ## What is deliberately *not* read

@@ -1101,6 +1101,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     result.memoryProcRoot =
       if effectiveConfig.procRoot.len > 0: effectiveConfig.procRoot
       else: "/proc"
+    result.memoryCgroupFs = memoryCgroupFsFromEnvironment()
     result.hostMemoryTotalBytes = hostPhysicalMemoryBytes(result.memoryProcRoot)
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
     # A cleared declaration is no declaration: a reset deletes its row, and
@@ -2431,6 +2432,25 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       unavailablePressureSample("deterministic-file",
           daemon.config.pressureRequired, "unknown level: " & raw)
 
+proc heldLeaseMemory(daemon: RunQuotaDaemon): seq[HeldLeaseMemory] =
+  ## The leases whose reservation may be partly untouched: resource-active
+  ## top-level host leases with memory (a sub-lease is carved from its
+  ## parent's charge). Inside a pass, the leases this pass granted are left
+  ## out: `grantedBytes` already takes them off the sample. A lease counts
+  ## its child once it has reported one (`LeaseRunning` records it); before
+  ## that it has used nothing.
+  let since =
+    if daemon.memoryPass.active: daemon.memoryPass.startGrantSeq
+    else: high(uint64)
+  for id, lease in daemon.leases.pairs:
+    if lease.state.isResourceActive and lease.parentLeaseId == 0'u64 and
+        lease.grantSeq > 0'u64 and lease.grantSeq <= since and
+        lease.resources.resolvedMachineId() == DefaultMachineId and
+        lease.resources.memory.value > 0'u64:
+      result.add(HeldLeaseMemory(leaseId: id,
+        reservedBytes: lease.resources.memory.value,
+        childPid: lease.childProcessId))
+
 proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   ## The sample a memory-heavy grant decision is judged by. Within an
   ## admission pass it is taken once, by the first decision that needs it,
@@ -2440,6 +2460,14 @@ proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   if daemon.memoryPass.active and daemon.memoryPass.sampled:
     return daemon.memoryPass.sample
   result = sampleHostMemory(daemon.memoryProcRoot)
+  # WITH THE SAMPLE, AND ONLY WITH IT: the held leases' reserved but not
+  # yet used memory, which the sample counts as free (`untouched_memory`).
+  # A pass that reads no sample reads no process tree either.
+  daemon.lastUntouched =
+    if result.ok:
+      untouchedMemory(daemon.heldLeaseMemory(), daemon.memoryProcRoot,
+        daemon.memoryCgroupFs)
+    else: UntouchedMemory()
   if result.ok and result.totalBytes > 0'u64:
     # The newest total: a VM's memory can be resized under the daemon. A
     # smaller one is re-checked against the queue at the end of the pass.
@@ -2527,11 +2555,12 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
     let light =
       if heldTooLong:
         judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
-          daemon.memoryPass.grantedBytes, 0'u64, "", heldTooLong = true)
+          daemon.memoryPass.grantedBytes, 0'u64, "", heldTooLong = true,
+          untouched = daemon.lastUntouched)
       else:
         judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
           daemon.memoryPass.grantedBytes, daemon.memoryPass.setAsideBytes,
-          daemon.setAsideText())
+          daemon.setAsideText(), untouched = daemon.lastUntouched)
     if light.allowed:
       return true
     if row.heldBySetAsideSinceMillis == 0'i64 and
@@ -2577,7 +2606,7 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
   let verdict = judgeMemoryFit(memory, resources.memory.value,
     daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
     daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
-    others)
+    others, untouched = daemon.lastUntouched)
   if verdict.allowed:
     # It is granted next (every caller grants on true): its share of the
     # set-aside becomes a grant of the pass instead.
@@ -4390,6 +4419,8 @@ proc hostMemoryPressureJson(daemon: RunQuotaDaemon): string =
     "\"warning_pct\":" & $daemon.config.memoryWarningPct & "," &
     "\"critical_pct\":" & $daemon.config.memoryCriticalPct & "," &
     "\"samples\":" & $daemon.memorySamples & "," &
+    "\"untouched_reserved_bytes\":" & $daemon.lastUntouched.bytes & "," &
+    "\"untouched_leases\":" & $daemon.lastUntouched.leases & "," &
     "\"last_sample\":" & lastSample & "}}"
 
 proc pressureJson(daemon: var RunQuotaDaemon): string =
@@ -7632,6 +7663,8 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
       if prefix[i] > high(uint64) - entry.memory: high(uint64)
       else: prefix[i] + entry.memory
   let floor = daemon.config.memoryFloorBytes
+  let fitBase = sample.availableBytes -
+    min(sample.availableBytes, daemon.lastUntouched.bytes)
   var plan = planAdmission(candidates, daemon.ownerLoads(), policy)
   var candidate: PendingRequest
   var shares = 0'u64
@@ -7647,14 +7680,22 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
       else: hi = mid
     let count = lo
     let cure = prefix[count]
+    # LEVEL from the sample (how full the host is now); FIT from the sample
+    # less the held leases' untouched memory, which is not free. A curing
+    # lease's release gives back its whole reservation either way: its
+    # used part returns to the sample, its untouched part leaves the
+    # deduction.
     let capacity =
       if sample.availableBytes > high(uint64) - cure: high(uint64)
       else: sample.availableBytes + cure
+    let fitCapacity =
+      if fitBase > high(uint64) - cure: high(uint64)
+      else: fitBase + cure
     let withShares =
       if shares > high(uint64) - memory: high(uint64) else: shares + memory
     let withFloor =
       if withShares > high(uint64) - floor: high(uint64) else: withShares + floor
-    if withFloor > capacity:
+    if withFloor > fitCapacity:
       continue
     var usedPct = 0.0
     if memoryLevel(sample.totalBytes, capacity - min(capacity, shares),
@@ -7676,7 +7717,7 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
     # (or continue) their one max-wait of cure. A request that fits both
     # rules on its own is set aside without drawing on any lease.
     var unaidedPct = 0.0
-    let needsCure = withFloor > sample.availableBytes or
+    let needsCure = withFloor > fitBase or
       memoryLevel(sample.totalBytes,
         sample.availableBytes - min(sample.availableBytes, earlierShares),
         daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
@@ -7816,7 +7857,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
   # request the ledger would grant takes it (`hostMemoryAllows`), the rest
   # of the pass reuses it, and each grant is taken off it.
-  daemon.memoryPass = HostMemoryPass(active: true)
+  daemon.memoryPass = HostMemoryPass(active: true,
+    startGrantSeq: daemon.totalGranted)
   inc daemon.passesRun
   defer: daemon.memoryPass.active = false
   # Before deciding what fits, stop counting what is no longer there.

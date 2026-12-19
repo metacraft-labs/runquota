@@ -9,6 +9,7 @@ import runquota_persistence/crash_recovery
 import runquota_protocol
 import runquota_stats_table/publisher
 import ./owners
+import ./untouched_memory
 import ./cpu_shape
 import ./capacity_metrics
 import ./admission_counters
@@ -851,6 +852,10 @@ type
       ## Leases this pass's plans yielded. A queued lease the pass did not
       ## reach (the decision limit) keeps the reason of the pass that last
       ## judged it.
+    startGrantSeq*: uint64
+      ## `totalGranted` when the pass began. A lease granted in this pass
+      ## (a higher `grantSeq`) is already in `grantedBytes`, so it is left
+      ## out of the untouched memory, which would count it twice.
 
   PressureFileCache* = object
     path*: string
@@ -1158,6 +1163,13 @@ type
     memoryProcRoot*: string
       ## Where the Linux sampler reads `meminfo` and `arcstats`:
       ## `host_memory.memoryProcRoot` of the daemon's environment, fixed at start.
+    memoryCgroupFs*: string
+      ## The cgroup v2 filesystem a placement leaf's `memory.current` is
+      ## read from (`/sys/fs/cgroup`; a test's own only in a private-scope
+      ## daemon), fixed at start.
+    lastUntouched*: UntouchedMemory
+      ## The untouched memory of the held leases, taken with the last host
+      ## memory sample (`untouched_memory`); reported by status.
     hostMemoryTotalBytes*: uint64
       ## The host's total memory: `MemTotal` at start, then each pass's
       ## sample's (0: unreadable). A memory-heavy request whose memory plus

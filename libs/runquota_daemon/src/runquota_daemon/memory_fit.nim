@@ -15,6 +15,8 @@
 import std/strutils
 
 import runquota_core
+import ./untouched_memory
+export untouched_memory
 when defined(linux):
   import runquota_host_linux
 elif defined(macosx):
@@ -98,10 +100,18 @@ proc sampleHostMemory*(procRoot: string): HostAvailableMemorySample =
 proc saturatingSub(a, b: uint64): uint64 =
   if a > b: a - b else: 0'u64
 
+proc untouchedClause(untouched: UntouchedMemory): string =
+  ## ", less 11.00 GiB reserved but not yet used by 1 lease", or "".
+  if untouched.bytes == 0'u64:
+    return ""
+  ", less " & gib(untouched.bytes) & " reserved but not yet used by " &
+    $untouched.leases & (if untouched.leases == 1: " lease" else: " leases")
+
 proc judgeMemoryFit*(sample: HostAvailableMemorySample;
                      requestBytes, grantedInPassBytes, floorBytes: uint64;
                      warningPct, criticalPct: float64;
-                     setAsideBytes = 0'u64): MemoryFitVerdict =
+                     setAsideBytes = 0'u64;
+                     untouched = UntouchedMemory()): MemoryFitVerdict =
   ## Both rules, from one sample. `grantedInPassBytes` is the memory of the
   ## leases this admission pass has already granted after (or with) the same
   ## sample: their trees have not started, so the sample still counts their
@@ -114,10 +124,18 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
   ## `setAsideBytes` is memory set aside in this pass for OTHER starved
   ## memory-heavy requests whose shortfall RunQuota can cure: it is taken
   ## off too.
+  ##
+  ## `untouched` is the memory held leases have reserved but not yet used
+  ## (`untouched_memory`): the sample counts it as free, and it is not. It
+  ## is taken off what fits (rule 1), not off the level (rule 2), which is
+  ## how full the host is now.
   doAssert sample.ok
   let granted = min(sample.availableBytes, grantedInPassBytes)
   let setAside = min(sample.availableBytes - granted, setAsideBytes)
-  result.availableBytes = sample.availableBytes - granted - setAside
+  let notYetUsed = min(sample.availableBytes - granted - setAside,
+    untouched.bytes)
+  result.availableBytes = sample.availableBytes - granted - setAside -
+    notYetUsed
   let needed = saturatingAdd(requestBytes, floorBytes)
   result.fits = result.availableBytes >= needed
   # THE LEVEL IS THE SAMPLE'S, before anything is set aside (less only what
@@ -138,6 +156,7 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
       "this admission pass" else: "") &
     (if setAside > 0'u64: ", less " & gib(setAside) & " set aside for " &
       "starved memory-heavy requests" else: "") &
+    untouchedClause(untouched) &
     "), request " & gib(requestBytes) & ", floor " & gib(floorBytes) &
     "; " & pctText(result.usedPct) & " of " & gib(sample.totalBytes) &
     " in use, level " & levelName(result.level) & " (warning from " &
@@ -146,7 +165,8 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
 
 proc judgeLightFit*(sample: HostAvailableMemorySample;
                     requestBytes, grantedInPassBytes, setAsideBytes: uint64;
-                    setAsideFor = ""; heldTooLong = false): MemoryFitVerdict =
+                    setAsideFor = ""; heldTooLong = false;
+                    untouched = UntouchedMemory()): MemoryFitVerdict =
   ## A request BELOW the memory-heavy threshold, in a pass where memory has
   ## been set aside for a starved memory-heavy request (`setAsideFor` names
   ## the leases and sizes, for the reason): it must fit
@@ -158,9 +178,12 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
   ## `heldTooLong`: it has been held by set-asides for a full max-wait
   ## already, and is judged against the sample alone (`setAsideBytes` 0);
   ## the reason says so rather than naming a set-aside of nothing.
+  ##
+  ## `untouched`: memory held leases have reserved but not yet used, taken
+  ## off as in `judgeMemoryFit`.
   doAssert sample.ok
-  let left = saturatingSub(saturatingSub(sample.availableBytes,
-    grantedInPassBytes), setAsideBytes)
+  let left = saturatingSub(saturatingSub(saturatingSub(sample.availableBytes,
+    grantedInPassBytes), setAsideBytes), untouched.bytes)
   result.availableBytes = left
   result.fits = left >= requestBytes
   result.allowed = result.fits
@@ -169,6 +192,7 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
     (if result.fits: "" else: "does not fit: ") &
     gib(left) & " left of available " & gib(sample.availableBytes) &
     " after " & gib(grantedInPassBytes) & " granted in this admission pass" &
+    untouchedClause(untouched) &
     (if heldTooLong:
       " (held by set-asides for a full max-wait already, so judged " &
         "against the sample alone)"
