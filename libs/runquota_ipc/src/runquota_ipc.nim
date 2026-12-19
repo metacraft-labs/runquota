@@ -2482,6 +2482,19 @@ proc attestEndpoint*(endpoint: Endpoint; policy: RendezvousPolicy;
         if socketFd < 0:
           refuse("runquota endpoint socket " & path &
             ": cannot be opened (errno " & $errno & ")")
+        if socketFd <= STDERR_FILENO:
+          # A caller that closed a standard stream gave the socket its
+          # number. The descriptor handed on is always 3 or more, so a
+          # client never reads a standard stream as the socket: move it
+          # (`F_DUPFD` leaves close-on-exec clear on the copy) and close the
+          # low one.
+          let moved = fcntl(socketFd, F_DUPFD, cint(3))
+          discard posix.close(socketFd)
+          socketFd = moved
+          if socketFd < 0:
+            refuse("runquota endpoint socket " & path &
+              ": cannot be moved above the standard streams (errno " &
+              $errno & ")")
         var opened: Stat
         if fstat(socketFd, opened) != 0 or not S_ISSOCK(opened.st_mode) or
             opened.st_dev != socketInfo.st_dev or

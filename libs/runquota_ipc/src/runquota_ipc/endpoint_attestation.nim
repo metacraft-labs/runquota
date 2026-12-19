@@ -66,7 +66,8 @@ type
   EndpointAttestation* = object
     ## A parsed attestation.
     hasFd*: bool
-      ## The descriptor form: `fd` names an inherited descriptor.
+      ## The descriptor form: `fd` names an inherited descriptor, always 3 or
+      ## more (a value naming a standard stream is malformed).
     fd*: int
     path*: string
       ## The socket's absolute path, decoded. Used only to match the
@@ -260,6 +261,10 @@ proc parseAttestation*(value: string): AttestationParse =
       var number: int64
       if not parseDecimal(text, maxDescriptor, number):
         refuse("fd " & text.escape & " is not a descriptor number")
+      # The attesting verb always hands on a descriptor above the standard
+      # streams, so 0, 1 or 2 here is not one it wrote.
+      if number <= 2:
+        refuse("fd " & text & " names a standard stream")
       attestation.hasFd = true
       attestation.fd = int(number)
     of "path":
