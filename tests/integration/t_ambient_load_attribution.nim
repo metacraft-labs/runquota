@@ -106,7 +106,7 @@
 
 import daemon_endpoint
 import private_broker_owner
-import std/[algorithm, atomics, cpuinfo, math, os, osproc, streams,
+import std/[algorithm, atomics, cpuinfo, math, monotimes, os, osproc, streams,
             strutils, sysrand, times, unittest]
 
 when defined(windows):
@@ -124,6 +124,7 @@ import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
 import reasoned_skip
+import clock_span
 
 # ---------------------------------------------------------------------------
 # The synthetic load
@@ -568,6 +569,13 @@ const
     ## measured loss on this platform is between one in eight on a quiet
     ## host and a little over one in four while the rest of this suite is
     ## running. The allowance is roughly twice the worse of those.
+  clockBandLow = 0.95
+  clockBandHigh = 1.05
+    ## The capacity identity's band. A wall/monotonic split wider than it
+    ## is a guest that was not running while the wall clock advanced, and
+    ## a tick budget taken from the wall clock is not a measurement. Inside
+    ## the band the floor and the ceiling come from the monotonic clock,
+    ## which is the clock the sampler's sleep keeps.
 
 suite "ambient_load_attribution":
 
@@ -1200,6 +1208,7 @@ suite "ambient_load_attribution":
     # derived from: a sampler cannot have ticked more often than its
     # configured cadence allows in the time it has been alive.
     let daemonStartedAt = epochTime()
+    let daemonStartedMono = getMonoTime()
     let daemon = startProcess(daemonBinary,
       args = @["--socket", socketPath, "--observation-db", dbPath,
                "--host-identity-file", dir / "host-id",
@@ -1213,6 +1222,9 @@ suite "ambient_load_attribution":
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
     var ticksPossible = 0
     var eligibleTicks = 0
+    var clockSkips: seq[string] = @[]
+    var eligibleWall = 0'i64
+    var eligibleMono = 0'i64
     # The in-flight figures this test's client declares about its own lease
     # (over the socket write path). Held as constants so the daemon's
     # `self_*` can be asserted to
@@ -1248,6 +1260,7 @@ suite "ambient_load_attribution":
       # Taken AFTER the grant returned, so the daemon granted it no later
       # than this: a budget measured from here can only be an undercount.
       let leaseGrantedAt = epochTime()
+      let leaseGrantedMono = getMonoTime()
 
       # THE SOCKET WRITE PATH CLOSES THE ATTRIBUTION DEFERRAL, AND THIS IS
       # WHERE IT SHOWS.
@@ -1283,6 +1296,14 @@ suite "ambient_load_attribution":
       # sampler's first tick. What is left is what the window really
       # offered: 39 for a window of exactly `cadenceWindowMillis`.
       #
+      # THE ELAPSED TIME IS THE MONOTONIC CLOCK. `epochTime` is the wall
+      # clock, and a paused guest advances it while the sampler sleeps:
+      # a 10 s sleep then has a wall window near 22 s and `eligibleTicks`
+      # near 100, against the ~39 rows the monotonic window can contain.
+      # When the two clocks disagree by more than `clockBandLow` ..
+      # `clockBandHigh`, the case skips and names both deltas. When they
+      # agree, the budget below is `eligibleMono`.
+      #
       # IT USED TO BE MEASURED FROM THE PROCESS'S CREATION, and that mixed
       # two origins: `4 * defaultAmbientFlushSamples` was the closed ticks
       # of the window that starts at the GRANT, and the time from
@@ -1292,8 +1313,16 @@ suite "ambient_load_attribution":
       # went negative -- `eligible=-22` after a twelve-second start on a
       # loaded host, a figure no sampler could be held to or measured by.
       let storeReadAt = epochTime()
-      eligibleTicks = int((storeReadAt - leaseGrantedAt) * 1000.0 /
-        float(cadenceMillis)) - defaultAmbientFlushSamples - 1
+      let storeReadMono = getMonoTime()
+      eligibleWall = int64((storeReadAt - leaseGrantedAt) * 1000.0)
+      eligibleMono = (storeReadMono - leaseGrantedMono).inMilliseconds
+      let eligibleSplit = clockDiscontinuityReason(eligibleWall, eligibleMono,
+        clockBandLow, clockBandHigh)
+      if eligibleSplit.len > 0:
+        clockSkips.add("eligible window " & eligibleSplit)
+      if eligibleMono > 0:
+        eligibleTicks = int(float(eligibleMono) / float(cadenceMillis)) -
+          defaultAmbientFlushSamples - 1
       let store = openObservationStore(dbPath)
       check store.captureEnabled
       rowsWhileRunning = store.readAmbientSamples()
@@ -1302,8 +1331,14 @@ suite "ambient_load_attribution":
       # cadence before it reads anything, so this is an upper bound and not
       # an estimate; it is read after the rows so that it can only be
       # generous.
-      ticksPossible = int((epochTime() - daemonStartedAt) * 1000.0 /
-        float(cadenceMillis))
+      let lifeWall = int64((epochTime() - daemonStartedAt) * 1000.0)
+      let lifeMono = (getMonoTime() - daemonStartedMono).inMilliseconds
+      let lifeSplit = clockDiscontinuityReason(lifeWall, lifeMono,
+        clockBandLow, clockBandHigh)
+      if lifeSplit.len > 0:
+        clockSkips.add("lifetime window " & lifeSplit)
+      if lifeMono > 0:
+        ticksPossible = int(float(lifeMono) / float(cadenceMillis))
       check store.readExecutions().len == 0
       # One `runs` row, written at session registration. It is the only
       # thing the spine learned in this window.
@@ -1319,7 +1354,9 @@ suite "ambient_load_attribution":
       closePooledConnections()
       daemon.close()
 
-    # EVERY BOUND HERE IS DERIVED, none is a guess about the wall clock.
+    # EVERY BOUND HERE IS DERIVED from the monotonic clock, once the wall
+    # clock has been shown to agree with it. A wider split skips these
+    # bounds, and only these, instead of judging them.
     #
     # The floor is a fraction of `eligibleTicks` -- the ticks whose batch
     # had certainly closed and which a live lease could have let write --
@@ -1340,11 +1377,22 @@ suite "ambient_load_attribution":
       " floor=", max(eligibleTicks div cadenceLossAllowance,
         defaultAmbientFlushSamples + 1),
       " ticksPossible=", ticksPossible,
-      " window=", cadenceWindowMillis, "ms"
-    check eligibleTicks > defaultAmbientFlushSamples
-    check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
+      " window=", cadenceWindowMillis, "ms",
+      " wallMs=", eligibleWall,
+      " monoMs=", eligibleMono
+    # A WIDER SPLIT JUDGES NO COUNT AGAINST A CLOCK. The floor and the
+    # ceiling are the only bounds in this case that are derived from elapsed
+    # time. Every other check below is about the rows themselves (their
+    # host, their attribution, their order, their spacing, and that they
+    # stop with the daemon), and those run whatever the clocks did. When the
+    # clocks disagreed the case then skips, naming both deltas, unless one
+    # of those checks has already failed.
+    let clocksAgree = clockSkips.len == 0
     check rowsWhileRunning.len > defaultAmbientFlushSamples
-    check rowsWhileRunning.len <= ticksPossible
+    if clocksAgree:
+      check eligibleTicks > defaultAmbientFlushSamples
+      check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
+      check rowsWhileRunning.len <= ticksPossible
     let hostIds = block:
       var ids: seq[string] = @[]
       for row in rowsWhileRunning:
@@ -1441,6 +1489,10 @@ suite "ambient_load_attribution":
     sleep(cadenceMillis * 4)
     check openObservationStore(dbPath).readAmbientSamples().len == settled.len
     closePooledConnections(dbPath)
+
+    if not clocksAgree and testStatusIMPL != TestStatus.FAILED:
+      echo "  CAPABILITY: ", clockDiscontinuityReport(clockSkips)
+      skip()
 
   test "an idle daemon writes NO ambient rows, a leased one writes rows":
     let privateOwner = bindPrivateBrokerOwnerToCaller()

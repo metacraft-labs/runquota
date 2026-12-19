@@ -86,6 +86,7 @@ else:
   import std/posix
 
 import runquota_observation_store
+import clock_span
 
 # ---------------------------------------------------------------------------
 # A load this process can be held responsible for
@@ -336,6 +337,29 @@ type CapacityEndpointEvidence = object
   polls: int
   rawAfter: JsonNode
 
+proc monoDeltaMillis(before, after: CapacityEndpointEvidence): int64 =
+  ## Monotonic milliseconds between the two readings being in hand.
+  ## `monoClosedNs` is taken immediately after `readHostLoad` returns,
+  ## which is when that reading's wall stamp is already filled in.
+  (after.monoClosedNs - before.monoClosedNs) div 1_000_000
+
+proc ownWallDeltaMillis(before, after: CapacityEndpointEvidence): int64 =
+  ## The test's own wall clock over the same interval as `monoDeltaMillis`,
+  ## read next to it. Whether the clocks diverged is decided from these two
+  ## and never from the reading's `atUnixMillis`: that stamp is what is under
+  ## test, and a reader that stamped it wrongly (in the wrong unit, or from a
+  ## stale clock) would otherwise look like a paused guest and be skipped.
+  after.wallClosedMs - before.wallClosedMs
+
+proc stampInBracket(reading: HostLoadReading;
+                    evidence: CapacityEndpointEvidence): bool =
+  ## The reader stamps its counters with the wall clock while the call is in
+  ## progress, so the stamp lies between the test's wall readings on either
+  ## side of the call. A guest pause moves the stamp and both readings
+  ## together and keeps this true.
+  reading.atUnixMillis >= evidence.wallOpenedMs and
+    reading.atUnixMillis <= evidence.wallClosedMs
+
 proc rawCapacityEvidence(): JsonNode =
   let openedMono = getMonoTime().ticks
   let openedWall = unixMillisNow()
@@ -472,9 +496,23 @@ suite "host_load_reading_invariants":
     # AN IDENTITY ABOUT TIME, NOT ABOUT LOAD, which is what lets it be
     # asserted at whatever the machine happens to be doing and lets it be
     # asserted tightly. `cpuTotalMillis` is busy + idle summed over every
-    # logical core, so between two readings it must advance by the
-    # elapsed wall time times the core count -- a core is always in one
-    # state or the other.
+    # logical core, so between two readings it must advance by one
+    # millisecond per logical core per millisecond the guest was running.
+    #
+    # THE DENOMINATOR IS THE MONOTONIC CLOCK. The counters advance only
+    # while the guest runs, and so does the monotonic clock. A paused
+    # macOS VM advances the wall clock alone: a span printed wall 15499 ms
+    # beside monotonic 3012 ms, with the counter at 0.998 of the monotonic
+    # delta and 0.19 of the wall delta. When wall/monotonic falls outside
+    # this band the span is not a measurement, and the case skips naming
+    # both deltas. When the clocks agree, the identity is judged on the
+    # monotonic delta, so a short counter on a healthy host still fails.
+    #
+    # BOTH CLOCKS ARE THE TEST'S OWN, read around each `readHostLoad`. The
+    # reading's `atUnixMillis` decides nothing: it is asserted to lie inside
+    # the test's wall bracket of its own call, whether or not the span skips,
+    # so a reader that stamps the wrong instant or the wrong unit fails here
+    # instead of passing for a guest pause.
     #
     # This and its twin inside the saturation test are the only
     # assertions in the file that pin the TOTAL side by itself: every
@@ -488,17 +526,23 @@ suite "host_load_reading_invariants":
     check cores >= 1
     var ratios: seq[float] = @[]
     var pinFailures = 0
+    var clockSkips: seq[string] = @[]
     for span in 0 ..< capacitySpans:
       var beforeEvidence, afterEvidence: CapacityEndpointEvidence
       let before = advancedReading(readHostLoad(), addr beforeEvidence)
       sleep(capacitySpanMillis)
       let after = advancedReading(readHostLoad(), addr afterEvidence)
-      # Emit original endpoints before any assertion/continue. No remeasurement,
-      # filtering or change to the denominator: failed spans stay failed.
+      let wallDelta = ownWallDeltaMillis(beforeEvidence, afterEvidence)
+      let monoDelta = monoDeltaMillis(beforeEvidence, afterEvidence)
+      # Evidence before the verdict. A discontinuity skips the case; an
+      # identity miss stays a failure. A span is not dropped to keep the
+      # ratio list inside the band.
       echo $(%*{"kind": "hostload-capacity-span-evidence", "span": span,
         "cores": cores, "before": capacityEndpointJson(before, beforeEvidence),
         "after": capacityEndpointJson(after, afterEvidence),
         "wallDeltaMillis": after.atUnixMillis - before.atUnixMillis,
+        "ownWallDeltaMillis": wallDelta,
+        "monoDeltaMillis": monoDelta,
         "totalDeltaMillis": after.cpuTotalMillis - before.cpuTotalMillis,
         "monoEndpointLowerNs": afterEvidence.monoOpenedNs -
             beforeEvidence.monoClosedNs,
@@ -510,20 +554,32 @@ suite "host_load_reading_invariants":
       if not before.available or not after.available:
         pinFailures += 1
         continue
-      let elapsedMillis = after.atUnixMillis - before.atUnixMillis
-      check elapsedMillis > 0
-      let capacity = float(elapsedMillis) * float(cores)
-      let totalDelta = float(after.cpuTotalMillis - before.cpuTotalMillis)
-      let ratio = totalDelta / capacity
-      ratios.add(ratio)
-      check ratio > capacityBandLow
-      check ratio < capacityBandHigh
+      check stampInBracket(before, beforeEvidence)
+      check stampInBracket(after, afterEvidence)
+      let verdict = judgeClockSpan(wallDelta, monoDelta,
+        after.cpuTotalMillis - before.cpuTotalMillis, cores,
+        capacityBandLow, capacityBandHigh)
+      case verdict.kind
+      of spanSkip:
+        clockSkips.add("span " & $span & " " & verdict.reason)
+      of spanPass, spanFail:
+        check wallDelta > 0
+        ratios.add(verdict.ratio)
+        check verdict.ratio > capacityBandLow
+        check verdict.ratio < capacityBandHigh
+    let ratioMedian = if ratios.len == 0: "n/a" else: f(median(ratios))
+    let ratioMin = if ratios.len == 0: "n/a" else: f(min(ratios))
+    let ratioMax = if ratios.len == 0: "n/a" else: f(max(ratios))
     echo "  hostload capacity: cores=", cores, " spans=", ratios.len,
-      " median=", f(median(ratios)),
-      " min=", f(min(ratios)), " max=", f(max(ratios)),
+      " median=", ratioMedian,
+      " min=", ratioMin, " max=", ratioMax,
       " pinFailures=", pinFailures
     check pinFailures == 0
-    check ratios.len == capacitySpans
+    if clockSkips.len > 0 and testStatusIMPL != TestStatus.FAILED:
+      echo "  CAPABILITY: ", clockDiscontinuityReport(clockSkips)
+      skip()
+    if testStatusIMPL != TestStatus.SKIPPED:
+      check ratios.len + clockSkips.len == capacitySpans
 
   test "a machine this process fills reads as busy, never busier than full":
     # THE ASSERTION THAT COVERS THE BUSY SIDE, in both directions, without
@@ -541,13 +597,14 @@ suite "host_load_reading_invariants":
     var busyOverTotal: seq[float] = @[]
     var busyOverOwn: seq[float] = @[]
     var capacityRatios: seq[float] = @[]
+    var clockSkips: seq[string] = @[]
     var load = startLoad(spinners)
     try:
       # The scheduler has to have placed the threads before the first
       # window opens, or that window measures the ramp rather than the
       # steady state. Not a settling tolerance: it is discarded time.
       sleep(400)
-      for _ in 0 ..< saturationWindows:
+      for window in 0 ..< saturationWindows:
         # PINNED TO COUNTER UPDATES AT BOTH ENDS, exactly as the capacity
         # test is, and for a reason that was measured rather than
         # anticipated: the first draft pinned only there, on the argument
@@ -571,11 +628,12 @@ suite "host_load_reading_invariants":
         # reports really did happen inside the interval the host counters
         # cover, and the inequality below is exact rather than
         # approximate.
-        let before = advancedReading(readHostLoad())
+        var beforeEvidence, afterEvidence: CapacityEndpointEvidence
+        let before = advancedReading(readHostLoad(), addr beforeEvidence)
         let ownBefore = selfCpuMillis()
         sleep(saturationBurnMillis)
         let ownAfter = selfCpuMillis()
-        let after = advancedReading(readHostLoad())
+        let after = advancedReading(readHostLoad(), addr afterEvidence)
 
         check before.available
         check after.available
@@ -607,15 +665,26 @@ suite "host_load_reading_invariants":
         # foreign load only reinforces.
         check busyDelta >= saturatedBusyFloor * totalDelta
 
-        # THE WALL-CLOCK IDENTITY AGAIN, asserted in both places on
-        # purpose: this one covers it while the counters are moving
-        # fastest, the other while they are moving slowest.
-        let elapsedMillis = float(after.atUnixMillis - before.atUnixMillis)
-        check elapsedMillis > 0.0
-        let capacityRatio = totalDelta / (elapsedMillis * float(cores))
-        capacityRatios.add(capacityRatio)
-        check capacityRatio > capacityBandLow
-        check capacityRatio < capacityBandHigh
+        # THE SAME IDENTITY AS THE AMBIENT SPANS, here while the counters
+        # move fastest. The denominator is the monotonic clock when it
+        # agrees with the wall clock; a wider split skips the case.
+        # Judged on the test's own clocks; the stamps are held to their
+        # brackets, as in the capacity case.
+        check stampInBracket(before, beforeEvidence)
+        check stampInBracket(after, afterEvidence)
+        let wallDelta = ownWallDeltaMillis(beforeEvidence, afterEvidence)
+        let monoDelta = monoDeltaMillis(beforeEvidence, afterEvidence)
+        let verdict = judgeClockSpan(wallDelta, monoDelta,
+          after.cpuTotalMillis - before.cpuTotalMillis, cores,
+          capacityBandLow, capacityBandHigh)
+        case verdict.kind
+        of spanSkip:
+          clockSkips.add("window " & $window & " " & verdict.reason)
+        of spanPass, spanFail:
+          check wallDelta > 0
+          capacityRatios.add(verdict.ratio)
+          check verdict.ratio > capacityBandLow
+          check verdict.ratio < capacityBandHigh
 
         busyOverTotal.add(busyDelta / totalDelta)
         busyOverOwn.add(busyDelta / ownMillis)
@@ -624,15 +693,23 @@ suite "host_load_reading_invariants":
     # Nothing after this line may run while a spinner is alive.
     check not load.running
 
+    let capacityMin =
+      if capacityRatios.len == 0: "n/a" else: f(min(capacityRatios))
+    let capacityMax =
+      if capacityRatios.len == 0: "n/a" else: f(max(capacityRatios))
     echo "  hostload saturated: spinners=", spinners,
       " windows=", busyOverTotal.len,
       " busy/total min=", f(min(busyOverTotal)),
       " median=", f(median(busyOverTotal)),
       " busy/own min=", f(min(busyOverOwn)),
       " median=", f(median(busyOverOwn)),
-      " capacity min=", f(min(capacityRatios)),
-      " max=", f(max(capacityRatios))
+      " capacity min=", capacityMin,
+      " max=", capacityMax
+    # Every window is measured for busy/total whatever the clocks did.
     check busyOverTotal.len == saturationWindows
+    if clockSkips.len > 0 and testStatusIMPL != TestStatus.FAILED:
+      echo "  CAPABILITY: ", clockDiscontinuityReport(clockSkips)
+      skip()
 
   when defined(macosx):
     test "the memory fields agree with an independent read of the kernel":
