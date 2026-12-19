@@ -887,6 +887,12 @@ type
       ## outright rather than read from `osError`, whose code for it
       ## (`ENAMETOOLONG`, or Windows' 206 for a pipe name) depends on which
       ## check refused it, not on the host.
+    recreated*: bool
+      ## `cfkUntrusted` only: the endpoint was attested from outside this
+      ## process's user namespace, and the attested socket has since been
+      ## recreated (a daemon restart). `detail` then says so, and that the
+      ## sandbox must be relaunched; under `RUNQUOTA_STRICT` it is the whole
+      ## refusal (`unleasedFallback`).
 
   UnleasedFallback* = object
     ## What a launcher does after `tryConnectDefault` failed.
@@ -1021,7 +1027,8 @@ proc tryConnectDefault*(client: var RunQuotaClient;
       errorName: "Hello refused", detail: oneLine(error.msg))
   except EndpointTrustError as error:
     failure = ConnectFailure(kind: cfkUntrusted, endpoint: endpoint,
-      errorName: "trust check", detail: oneLine(error.msg))
+      errorName: "trust check", detail: oneLine(error.msg),
+      recreated: error.recreated)
   except OSError as error:
     failure = osConnectFailure(endpoint, error.errorCode, error.msg,
       error of EndpointPathTooLongError)
@@ -1130,6 +1137,13 @@ proc unleasedFallback*(launcher: string; failure: ConnectFailure;
     # unleased would put it outside every budget instead.
     return UnleasedFallback(run: false, message: withHint(launcher & ": " &
       failureReason(failure) & "; not running the command.", failure))
+  if strict and failure.recreated:
+    # THE CAUSE IS NAMED, AND IT IS THE WHOLE LINE: the endpoint was
+    # attested from outside this user namespace and the daemon has since
+    # been restarted, so no retry inside the namespace can succeed; only a
+    # relaunch, whose launcher attests the new socket, can.
+    return UnleasedFallback(run: false,
+      message: launcher & ": " & failure.detail)
   if strict:
     return UnleasedFallback(run: false, message: withHint(launcher & ": " &
       StrictEnvVar & " is set and no lease can be had: " &
@@ -1139,6 +1153,17 @@ proc unleasedFallback*(launcher: string; failure: ConnectFailure;
   UnleasedFallback(run: true, message: withHint(launcher & ": warning: " &
     failureReason(failure) & "; running the command without a lease.",
     failure) & " Set " & StrictEnvVar & "=1 to refuse instead.")
+
+proc attestationNotice*(client: RunQuotaClient; launcher: string): string =
+  ## The line a launcher writes on standard error, under `--verbose` or
+  ## `RUNQUOTA_STRICT`, when its connection relied on an attestation made
+  ## outside this process's user namespace (`runquota_ipc`'s
+  ## `endpoint_attestation`); empty for every ordinary connection.
+  let attested = client.connection.attested
+  if not attested.used:
+    return ""
+  trustingNotice(launcher, attested.socketPath, attested.device,
+    attested.inode, attested.descriptor)
 
 const
   ProjectEnvVar* = "RUNQUOTA_PROJECT"

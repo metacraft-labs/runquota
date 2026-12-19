@@ -58,8 +58,23 @@ type
     else:
       discard
 
+  AttestedConnection* = object
+    ## How a client connection reached its endpoint when the endpoint's owner
+    ## or group could not be named from this process's user namespace and an
+    ## attestation made outside the namespace was relied on instead
+    ## (`runquota_ipc/endpoint_attestation`). `used` is false for every
+    ## ordinary connection.
+    used*: bool
+    socketPath*: string
+    device*: uint64
+    inode*: uint64
+    descriptor*: int
+      ## The inherited socket descriptor the connect went through, or -1
+      ## when the client opened the attested path itself.
+
   LocalConnection* = object
     endpoint*: Endpoint
+    attested*: AttestedConnection
     case kind*: EndpointKind
     of endpointUnixSocket:
       socket*: Socket

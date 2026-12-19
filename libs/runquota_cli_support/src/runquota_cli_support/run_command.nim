@@ -653,6 +653,11 @@ proc runRun*(args: seq[string];
         "answered, so there is no granted width to cap at")
     return runUnleased(options.command, @[StatsKeyEnvVar & "=" & statsKey])
   defer: client.close()
+  # AN ENDPOINT REACHED BY ITS ATTESTATION IS SAID SO, where the caller
+  # asked to hear how the connection was made (`attestationNotice`).
+  let attestedNotice = client.attestationNotice("runquota run")
+  if attestedNotice.len > 0 and (options.verbose or strictRequested()):
+    stderr.writeLine(attestedNotice)
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
