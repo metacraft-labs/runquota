@@ -617,6 +617,69 @@ else:
           checkpoint "descriptor form: " & report(viaFd)
           check trusted(viaFd, "inherited descriptor ")
 
+      test "a nested runquota run inside the namespace passes the descriptor on":
+        whenNamespaces:
+          # The outer launcher closes every inherited descriptor above 2 in
+          # its child except the attested socket's, so the inner client is
+          # still served through it.
+          let nested = @[cliPath(), "run", "--verbose", "--width", "1",
+            "--"] & client()
+          let ran = runSplit(attestFd(unmapped(nested)), env)
+          checkpoint report(ran)
+          check ran.code == 0
+          check ran.errors.count("runquota run: trusting " & socketPath &
+            " by the attestation from outside this user namespace") == 2
+
+      test "a launcher keeps the attested socket descriptor and no directory one":
+        # In the initial namespace: what is asserted is the launcher's
+        # descriptor hygiene, which does not depend on the namespace.
+        let (device, inode) = inodeOf(socketPath)
+        let socketFd = posix.open(socketPath.cstring, oPath)
+        let dirFd = posix.open(root.cstring, O_RDONLY or oDirectory)
+        prerequisite socketFd >= 0 and dirFd >= 0, "cannot open the probes"
+        var kept, notKept: Ran
+        try:
+          let launcher = @[cliPath(), "run", "--width", "1", "--",
+            getAppFilename()]
+          kept = runSplit(launcher, withEnv({ProbeEnvVar: "fds",
+            AttestedVar: "fd=" & $socketFd & ";path=" & socketPath &
+              ";sockid=" & $device & ":" & $inode}))
+          # Negative control: the variable names a DIRECTORY descriptor.
+          notKept = runSplit(launcher, withEnv({ProbeEnvVar: "fds",
+            AttestedVar: "fd=" & $dirFd & ";path=" & socketPath &
+              ";sockid=" & $device & ":" & $inode}))
+        finally:
+          discard posix.close(socketFd)
+          discard posix.close(dirFd)
+        checkpoint "socket named: " & report(kept)
+        check kept.code == 0
+        check ($socketFd & " socket inherited") in kept.output
+        check ($dirFd & " dir") notin kept.output
+        checkpoint "directory named: " & report(notKept)
+        check notKept.code == 0
+        check ($dirFd & " dir") notin notKept.output
+        check ($socketFd & " socket") notin notKept.output
+
+      test "a sandbox that exposes no socket path is served through the descriptor":
+        whenNamespaces:
+          # The scratch root, endpoint directory and all, hidden under an
+          # empty tmpfs: nothing is at the endpoint path.
+          let script = "set -e; " &
+            shQuote(mountExe) & " -t tmpfs tmpfs " & shQuote(root) & "; " &
+            "test ! -e " & shQuote(socketPath) & "; " &
+            "exec " & quoteShellCommand(unmapped(client()))
+          let hidden = @[unshareExe, "--user", "--map-root-user", "--mount",
+            "--", shExe, "-c", script]
+          let served = runSplit(attestFd(hidden), env)
+          checkpoint "with the descriptor: " & report(served)
+          check trusted(served, "inherited descriptor ")
+          # Without the attestation it is absent, as today.
+          let absent = runSplit(hidden, env)
+          checkpoint "without: " & report(absent)
+          check absent.code == 1
+          check "ENOENT" in absent.errors
+          check "trusting" notin absent.errors
+
       test "after a daemon restart the descriptor form is refused as recreated":
         whenNamespaces:
           let attested = inodeOf(socketPath)

@@ -213,6 +213,29 @@ suite "endpoint attestation decision":
     input.ordinaryRefusedIdentity = false
     check decideAttestation(input) == avOrdinaryNotIdentity
 
+  test "an absent path is served through an attested descriptor":
+    # A sandbox that exposes no socket path at all: the ordinary check found
+    # nothing to refuse, and the descriptor form never resolves the path.
+    var input = acceptedInput()
+    input.ordinaryRefusedIdentity = false
+    input.pathAbsent = true
+    check decideAttestation(input) == avAccepted
+
+  test "an absent path is not served in the path form":
+    var input = acceptedInput()
+    input.ordinaryRefusedIdentity = false
+    input.pathAbsent = true
+    input.attestation = parseAttestation("path=" & SocketPath &
+      ";sockid=26:2131")
+    check decideAttestation(input) == avOrdinaryNotIdentity
+
+  test "an absent path in the initial namespace is not served":
+    var input = acceptedInput()
+    input.ordinaryRefusedIdentity = false
+    input.pathAbsent = true
+    input.namespace.uidMap = ranges("0 0 4294967295\n")
+    check decideAttestation(input) == avInitialNamespace
+
   test "rule 4: no attestation, or a malformed one, is ignored":
     var input = acceptedInput()
     input.attestation = AttestationParse()

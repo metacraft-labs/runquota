@@ -125,7 +125,8 @@ type
     avNotLinux
     avOrdinaryNotIdentity
       ## The ordinary check refused for something other than the owner or
-      ## the group (a type, a mode, an unreadable path).
+      ## the group (a type, a mode, an unreadable path), or passed; or the
+      ## path is absent and the attestation has no descriptor.
     avNoAttestation
     avMalformed
     avOtherEndpoint
@@ -152,6 +153,11 @@ type
     linux*: bool
     ordinaryRefusedIdentity*: bool
       ## The ordinary check refused for the owner or the group.
+    pathAbsent*: bool
+      ## Nothing is at the endpoint's path here (its directory, or the
+      ## socket in it). In the descriptor form the path is never resolved,
+      ## so a sandbox that exposes no socket path is served through the
+      ## descriptor alone.
     configuredUid*: int64
     configuredGid*: int64
       ## -1 when the policy has no group.
@@ -334,9 +340,13 @@ proc attestationGate*(input: AttestationInput): AttestationVerdict =
   ## (`judgeAttestedSocket`); any other verdict means it is ignored and the
   ## ordinary check's refusal stands.
   if not input.linux: return avNotLinux
-  if not input.ordinaryRefusedIdentity: return avOrdinaryNotIdentity
   if not input.attestation.present: return avNoAttestation
   if not input.attestation.ok: return avMalformed
+  # The descriptor form also serves a path that is absent here: it never
+  # resolves the path. The path form needs something at the path.
+  if not input.ordinaryRefusedIdentity and
+      not (input.pathAbsent and input.attestation.attestation.hasFd):
+    return avOrdinaryNotIdentity
   if input.attestation.attestation.path != input.endpointPath:
     return avOtherEndpoint
   let ns = input.namespace

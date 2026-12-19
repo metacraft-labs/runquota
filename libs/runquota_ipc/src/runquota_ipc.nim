@@ -2292,6 +2292,14 @@ when defined(linux):
     statfsCall("/proc/self/fd", buffer) == 0 and
       int64(buffer.f_type) == procSuperMagic
 
+  proc endpointPathExists(path: string): bool =
+    ## Whether anything is at `path` (`lstat`: a link counts as something).
+    ## Only absence (`ENOENT`, `ENOTDIR`) answers false.
+    var info: Stat
+    if lstat(path.cstring, info) == 0:
+      return true
+    errno != ENOENT and errno != ENOTDIR
+
   proc observeDescriptor(fd: cint): ObservedSocket =
     var info: Stat
     if fd < 0 or fstat(fd, info) != 0:
@@ -2313,7 +2321,8 @@ when defined(linux):
       ## The refusal when not accepted.
 
   proc attestedTargetFor(endpoint: Endpoint; policy: RendezvousPolicy;
-                         ordinary: PathTrust): AttestedTarget =
+                         ordinary: PathTrust;
+                         pathAbsent: bool): AttestedTarget =
     ## Whether the attestation lets this client connect to an endpoint the
     ## ordinary check refused, and through which descriptor. Reads only what
     ## each rule needs, in the rules' order: nothing under `/proc/self/fd` is
@@ -2322,11 +2331,13 @@ when defined(linux):
     var input = AttestationInput(linux: true,
       ordinaryRefusedIdentity: ordinary.reason in
         {trustForeignOwner, trustForeignGroup},
+      pathAbsent: pathAbsent,
       configuredUid: policy.ownerUid, configuredGid: policy.groupGid,
       endpointPath: endpoint.path,
       attestation: parseAttestation(getEnv(AttestationEnvVar)),
       requiredSocketMode: policy.socketMode)
-    if input.ordinaryRefusedIdentity and input.attestation.ok:
+    if input.attestation.ok and (input.ordinaryRefusedIdentity or
+        (pathAbsent and input.attestation.attestation.hasFd)):
       input.namespace = readNamespaceView()
     var fd = cint(-1)
     var owned = false
@@ -2564,17 +2575,35 @@ proc connectEndpoint*(endpoint: Endpoint;
       var connectPath = endpoint.path
       var attested = AttestedConnection(descriptor: -1)
       var ownedFd = cint(-1)
-      if directoryTrust.reason notin {trustOk, trustMissing}:
+      # AN ABSENT PATH, WITH A DESCRIPTOR ATTESTED, is served through the
+      # descriptor too: in that form the path is never resolved, so a
+      # sandbox that exposes no socket path still reaches the daemon.
+      # Without one, an absent path stays what it is today: no daemon.
+      when defined(linux):
+        let pathAbsent = directoryTrust.reason == trustMissing or
+          (directoryTrust.reason == trustOk and
+            getEnv(AttestationEnvVar).len > 0 and
+            not endpointPathExists(endpoint.path))
+      else:
+        let pathAbsent = false
+      if directoryTrust.reason notin {trustOk, trustMissing} or pathAbsent:
         when defined(linux):
-          let target = attestedTargetFor(endpoint, policy, directoryTrust)
-          if target.verdict != avAccepted:
+          let target = attestedTargetFor(endpoint, policy, directoryTrust,
+            pathAbsent)
+          if target.verdict == avAccepted:
+            connectPath = target.connectPath
+            attested = target.connection
+            ownedFd = target.ownedFd
+          elif directoryTrust.reason in {trustOk, trustMissing} and
+              not recreatedVerdict(target.verdict):
+            # Absent and not attested by descriptor: connect as today, and
+            # let the connect say there is nothing there.
+            discard
+          else:
             var error = newException(EndpointTrustError, target.message)
             error.attestation = target.verdict
             error.recreated = recreatedVerdict(target.verdict)
             raise error
-          connectPath = target.connectPath
-          attested = target.connection
-          ownedFd = target.ownedFd
         else:
           raise newException(EndpointTrustError, directoryTrust.message)
       defer:
