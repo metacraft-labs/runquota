@@ -376,9 +376,13 @@ when defined(posix):
     ## (`runquota_ipc/endpoint_attestation`). A client inside a user
     ## namespace that cannot name the daemon's account reaches the daemon
     ## only through it, so a launcher between it and that client must pass it
-    ## on. Kept only when it is open and is a SOCKET: a number that names a
-    ## directory, or anything else, is closed like every other descriptor.
-    ## -1 when nothing is kept. Runs in the parent, before the fork.
+    ## on. Kept only when ALL of these hold: the variable parses cleanly with
+    ## `fd=<n>`, `fstat(n)` succeeds, it is a SOCKET, and its
+    ## `st_dev:st_ino` are the variable's `sockid`. In every other case (a
+    ## number that names a directory, another socket, or nothing) it is
+    ## closed like every other descriptor. Never duplicated or renumbered:
+    ## the variable names `n`, and is passed on unchanged. -1 when nothing is
+    ## kept. Runs in the parent, before the fork.
     result = -1
     let prefix = AttestationEnvVar & "="
     var value = ""
@@ -392,7 +396,9 @@ when defined(posix):
     if fd <= STDERR_FILENO:
       return
     var info: Stat
-    if fstat(fd, info) != 0 or not S_ISSOCK(info.st_mode):
+    if fstat(fd, info) != 0 or not S_ISSOCK(info.st_mode) or
+        uint64(info.st_dev) != parsed.attestation.device or
+        uint64(info.st_ino) != parsed.attestation.inode:
       return
     result = fd
 
