@@ -194,10 +194,21 @@ else:
     line["var=".len .. ^1]
 
   proc trusted(ran: Ran; via: string): bool =
+    ## The client passed, and said it trusted the endpoint by the
+    ## attestation `via` its descriptor (`"inherited descriptor "`, a prefix,
+    ## since the number is the verb's) or its path (`"path)"`).
     let (device, inode) = inodeOf(socketPath)
     ran.code == 0 and ("runquota run: trusting " & socketPath &
       " by the attestation from outside this user namespace (socket " &
-      $device & ":" & $inode & ", via " & via & ")") in ran.errors
+      $device & ":" & $inode & ", via " & via) in ran.errors
+
+  proc addedDescriptors(direct, wrapped: string): seq[string] =
+    ## The inherited descriptors the wrapped run has and the direct one does
+    ## not: what the verb added. The caller's own (this process may itself
+    ## have inherited sockets from its session) are in both.
+    let before = fdSet(direct)
+    for line in fdSet(wrapped):
+      if line notin before: result.add line
 
   proc shQuote(s: string): string = quoteShell(s)
 
@@ -321,12 +332,15 @@ else:
         let absent = withEnv({AttestedVar: "fd=9;path=/stale",
           "RUNQUOTA_SOCKET": root / "absent" / "d.sock"})
         for (what, cases) in [("foreign-owned", foreign), ("absent", absent)]:
+          let probe = withEnvOf(cases, {ProbeEnvVar: "fds"})
+          let direct = runSplit(@[getAppFilename()], probe)
           let ran = runSplit(@[cliPath(), "endpoint", "attest", "--fd", "--",
-            getAppFilename()], withEnvOf(cases, {ProbeEnvVar: "fds"}))
+            getAppFilename()], probe)
           checkpoint what & ": " & report(ran)
           check ran.code == 0
           check "var=unset" in ran.output
-          check " socket inherited" notin ran.output
+          # No descriptor was added: the verb opened none.
+          check addedDescriptors(direct.output, ran.output).len == 0
           check "runquota endpoint attest: not attesting " in ran.errors
           check "; running the command without an attestation" in ran.errors
         let refusal = runSplit(@[cliPath(), "endpoint", "attest", "--", shExe,
@@ -368,17 +382,23 @@ else:
       test "no directory descriptor reaches the namespace's first process":
         whenNamespaces:
           let probe = withEnv({ProbeEnvVar: "fds"})
+          let direct = runSplit(unmapped(@[getAppFilename()]), probe)
           let ran = runSplit(attestFd(unmapped(@[getAppFilename()])), probe)
+          checkpoint "direct: " & report(direct)
           checkpoint report(ran)
           check ran.code == 0
-          var sockets, dirs = 0
+          # None is a directory, whatever else this process inherited.
+          var dirs = 0
           for line in ran.output.splitLines():
             let fields = line.splitWhitespace()
-            if fields.len == 3 and fields[2] == "inherited":
-              if fields[1] == "dir": inc dirs
-              if fields[1] == "socket": inc sockets
+            if fields.len == 3 and fields[2] == "inherited" and
+                fields[1] == "dir":
+              inc dirs
           check dirs == 0
-          check sockets == 1
+          # And the verb added exactly one descriptor: the socket's.
+          let added = addedDescriptors(direct.output, ran.output)
+          check added.len == 1
+          check added.len == 1 and added[0].endsWith(" socket inherited")
 
       test "negative control: a directory descriptor handed in is seen":
         whenNamespaces:
