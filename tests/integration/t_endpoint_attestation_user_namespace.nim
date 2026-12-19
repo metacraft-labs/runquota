@@ -637,7 +637,7 @@ else:
         let socketFd = posix.open(socketPath.cstring, oPath)
         let dirFd = posix.open(root.cstring, O_RDONLY or oDirectory)
         prerequisite socketFd >= 0 and dirFd >= 0, "cannot open the probes"
-        var kept, notKept: Ran
+        var kept, notKept, mismatched: Ran
         try:
           let launcher = @[cliPath(), "run", "--width", "1", "--",
             getAppFilename()]
@@ -648,6 +648,10 @@ else:
           notKept = runSplit(launcher, withEnv({ProbeEnvVar: "fds",
             AttestedVar: "fd=" & $dirFd & ";path=" & socketPath &
               ";sockid=" & $device & ":" & $inode}))
+          # The socket descriptor, with a sockid that is not its own.
+          mismatched = runSplit(launcher, withEnv({ProbeEnvVar: "fds",
+            AttestedVar: "fd=" & $socketFd & ";path=" & socketPath &
+              ";sockid=" & $device & ":" & $(inode + 1)}))
         finally:
           discard posix.close(socketFd)
           discard posix.close(dirFd)
@@ -659,6 +663,12 @@ else:
         check notKept.code == 0
         check ($dirFd & " dir") notin notKept.output
         check ($socketFd & " socket") notin notKept.output
+        checkpoint "sockid mismatch: " & report(mismatched)
+        check mismatched.code == 0
+        check ($socketFd & " socket") notin mismatched.output
+        # The variable reaches the command unchanged either way.
+        check ("var=fd=" & $socketFd & ";path=" & socketPath & ";sockid=" &
+          $device & ":" & $(inode + 1)) in mismatched.output
 
       test "a sandbox that exposes no socket path is served through the descriptor":
         whenNamespaces:
