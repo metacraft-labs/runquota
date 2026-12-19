@@ -33,6 +33,7 @@ else:
 
   import runquota_ipc
   import private_daemon_fixture
+  import daemon_binary
   import user_namespaces
 
   const ProbeEnvVar = "RQ_PRIVATE_SCOPE_PROBE"
@@ -53,14 +54,18 @@ else:
 
   let unshareExe = findExe("unshare")
 
-  proc decide(socket: string; inNamespace: bool): string =
+  proc decide(socket: string; inNamespace: bool; attested = false): string =
+    ## The probe's decision; `attested` runs it under
+    ## `runquota endpoint attest --fd`, made outside the namespace.
     let env = cleanEnvironment()
     env["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
     env["RUNQUOTA_SOCKET"] = socket
     env[ProbeEnvVar] = "connect"
-    let command =
+    var command =
       if inNamespace: @[unshareExe, "--user", "--", getAppFilename()]
       else: @[getAppFilename()]
+    if attested:
+      command = @[cliPath(), "endpoint", "attest", "--fd", "--"] & command
     let p = startProcess(command[0], args = command[1 .. ^1], env = env,
       options = {poStdErrToStdOut})
     defer: p.close()
@@ -131,3 +136,26 @@ else:
         # Which check refused: the owner check (the right reason) or a later
         # one (the mode, or a socket that could not be inspected).
         check "refusing a path owned by uid" in decision
+
+    test "this user's own private endpoint with no map: refused, unless attested":
+      if nsProblem.len > 0:
+        checkpoint "MISSING PREREQUISITE: " & nsProblem
+        fail()
+      else:
+        let dir = scratchDir("rqpa")
+        defer: removeDir(dir)
+        let socket = dir / "d.sock"
+        var listener = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+        listener.bindUnix(socket)
+        listener.listen()
+        defer: listener.close()
+        setFilePermissions(socket, {fpUserRead, fpUserWrite})
+        # Its own directory reads as the overflow uid too, like any other
+        # account's, so an owner match cannot tell them apart.
+        let bare = decide(socket, inNamespace = true)
+        echo "  without an attestation: ", bare
+        check bare.startsWith("UNTRUSTED ")
+        check "refusing a path owned by uid" in bare
+        let attested = decide(socket, inNamespace = true, attested = true)
+        echo "  attested: ", attested
+        check attested.startsWith("TRUSTED")
