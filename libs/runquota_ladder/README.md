@@ -3,7 +3,9 @@
 **Extension declarations as data.** A product that keeps its own extension
 table in RunQuota's observation store declares the table as a *ladder*: a
 list of steps, each a list of operations (create the table, add a column,
-create an index, release a column). A release (`releaseColumn`) marks a
+create an index, release a column; or, in place of the first, create a
+run-keyed table with `createRunTable`, keyed on the run rather than an
+execution). A release (`releaseColumn`) marks a
 column an earlier step declared *releasable* from its step's version on; it
 composes no SQL, and the store records it with the ladder. RunQuota alone turns a ladder into SQL, through the one
 composer here (`composeSteps`), so a declaration can never carry statements

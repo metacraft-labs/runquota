@@ -286,10 +286,18 @@ proc ensureExtensionJournalTriggers*(store: ObservationStore): bool =
   ## daemon runs it when it turns the journal on and after a declaration
   ## creates a table. A table created while the journal was off journals
   ## from when its trigger exists, like every other row.
+  # EXECUTION-KEYED TABLES ONLY. A run-keyed table (`createRunTable`) is
+  # not journaled, so it is not shipped: the fleet artifact and the hub key
+  # every extension row by its execution, and a run's rows have none. Its
+  # rows stay on the host until shipping them is specified.
+  # QUALIFIED, both names: inside the subquery an unqualified `name` binds
+  # to the pragma's own column, so the filter would match no table at all.
   let tables = runSqlite(store.path,
-    "select hex(name) from sqlite_master where type = 'table' and " &
-    "substr(name, 1, " & $extensionTablePrefix.len & ") = " &
-    encodeText(extensionTablePrefix) & ";")
+    "select hex(m.name) from sqlite_master m where m.type = 'table' and " &
+    "substr(m.name, 1, " & $extensionTablePrefix.len & ") = " &
+    encodeText(extensionTablePrefix) & " and exists (select 1 from " &
+    "pragma_table_info(m.name) c where c.name = " &
+    encodeText(keyExecutionColumn) & ");")
   if not tables.ok:
     return false
   var sql = ""
@@ -549,10 +557,14 @@ proc backfillJournal*(store: ObservationStore; sinceUnixMillis: int64;
   if not status.journalOn or status.journalHostId.len == 0:
     result.detail = "the ship journal is off: [fleet] is not configured"
     return
+  # Execution-keyed tables only, as the journal triggers
+  # (``ensureExtensionJournalTriggers``): a run-keyed table is not shipped.
   let tables = runSqlite(store.path,
-    "select hex(name) from sqlite_master where type = 'table' and " &
-    "substr(name, 1, " & $extensionTablePrefix.len & ") = " &
-    encodeText(extensionTablePrefix) & " order by name;")
+    "select hex(m.name) from sqlite_master m where m.type = 'table' and " &
+    "substr(m.name, 1, " & $extensionTablePrefix.len & ") = " &
+    encodeText(extensionTablePrefix) & " and exists (select 1 from " &
+    "pragma_table_info(m.name) c where c.name = " &
+    encodeText(keyExecutionColumn) & ") order by m.name;")
   if not tables.ok:
     result.detail = "could not list the extension tables: " & tables.error
     return

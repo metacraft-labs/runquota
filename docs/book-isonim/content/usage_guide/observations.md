@@ -168,6 +168,13 @@ marked where it is declared, or by a later version that releases it
 (`releaseColumn`), which changes no table and keeps every row already stored.
 Releasing needs a daemon at protocol minor 32 or later.
 
+An extension may instead be keyed on the *run* (`createRunTable`, protocol
+minor 35), for facts no execution carries, such as the cache hits of a build
+that executed nothing. Its rows name the run their session registered.
+
+A session may state the workspace, commit and branch its run was built from
+(protocol minor 34); the run's `runs` row then carries them instead of NULL.
+
 **RunQuota never interprets an extension column.** It creates, migrates, prunes
 and merges those tables; what is in them is the declaring product's business.
 That is structural rather than a matter of care: no concrete extension table

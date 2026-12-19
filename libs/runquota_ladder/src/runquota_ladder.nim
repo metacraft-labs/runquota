@@ -65,7 +65,8 @@ type
 
   LadderOpKind* = enum
     ## On the wire an operation's kind is its ordinal plus one (1 create the
-    ## table, 2 add a column, 3 create an index, 4 release a column); a case
+    ## table, 2 add a column, 3 create an index, 4 release a column, 5 create
+    ## a run-keyed table); a case
     ## discriminant must start at zero.
     lokCreateTable
     lokAddColumn
@@ -73,10 +74,17 @@ type
     lokReleaseColumn
       ## Marks a column an EARLIER step declared releasable, from this
       ## step's version on. Composes no DDL.
+    lokCreateRunTable
+      ## Creates a RUN-KEYED table: keyed on (``host_id``, ``run_id``,
+      ## ``row_index``) with a foreign key to ``runs``, for facts about a
+      ## run that no execution carries (a build whose every action was a
+      ## cache hit executes nothing). Like ``lokCreateTable``, exactly once,
+      ## as the first operation of step 0 (protocol minor
+      ## ``RunExtensionMinor``).
 
   LadderOp* = object
     case kind*: LadderOpKind
-    of lokCreateTable:
+    of lokCreateTable, lokCreateRunTable:
       columns*: seq[LadderColumn]
     of lokAddColumn:
       column*: LadderColumn
@@ -100,6 +108,22 @@ const
 
   LadderKeyHostColumn* = "host_id"
   LadderKeyExecutionColumn* = "execution_id"
+  LadderKeyRunColumn* = "run_id"
+  LadderKeyRowIndexColumn* = "row_index"
+    ## The key of a run-keyed table (``lokCreateRunTable``) after
+    ## ``host_id``: the run, and the row's index within it, which the
+    ## client numbers. An integer and not a client-chosen text, so no
+    ## key column of a run-keyed table can carry a path past an export
+    ## policy that redacts extension text.
+  LadderRunKeyColumns* = [LadderKeyHostColumn, LadderKeyRunColumn,
+    LadderKeyRowIndexColumn]
+  LadderRunReservedColumns* = [LadderKeyHostColumn, LadderKeyExecutionColumn,
+    LadderKeyRunColumn, LadderKeyRowIndexColumn]
+    ## The names no payload column of a run-keyed table may take: its own
+    ## key, and ``execution_id``, so a table that has an ``execution_id``
+    ## column is always execution-keyed and its shape is told from its
+    ## columns. An execution-keyed table reserves only its own key, as it
+    ## always has: a payload ``run_id`` there stays a payload column.
 
   ColumnFlagRequired* = 1'u8
   ColumnFlagHasDefault* = 2'u8
@@ -191,10 +215,12 @@ proc sqlLiteral*(cell: LadderValue): string =
       text.add(".0")
     text
 
-proc columnRefusal(column: LadderColumn; added: bool): string =
+proc columnRefusal(column: LadderColumn; added: bool;
+                   runKeyed = false): string =
   if not isLadderIdentifier(column.name):
     return "column name " & column.name.escape & " is not an identifier"
-  if column.name in [LadderKeyHostColumn, LadderKeyExecutionColumn]:
+  if column.name in [LadderKeyHostColumn, LadderKeyExecutionColumn] or
+      (runKeyed and column.name in LadderRunReservedColumns):
     return "column name " & column.name & " is a key column"
   if isReservedName(column.name):
     return "column name " & column.name & " is an SQLite keyword or a row id"
@@ -222,6 +248,17 @@ proc columnRefusal(column: LadderColumn; added: bool): string =
       ": an added required column needs a default"
   ""
 
+proc isRunKeyed*(steps: openArray[LadderStep]): bool =
+  ## Whether this ladder creates a run-keyed table (``lokCreateRunTable``).
+  ## A table's shape is fixed by the operation that creates it.
+  steps.len > 0 and steps[0].len > 0 and
+    steps[0][0].kind == lokCreateRunTable
+
+proc keyColumnsOf*(runKeyed: bool): seq[string] =
+  ## The key columns RunQuota composes for a table of this shape, in order.
+  if runKeyed: @LadderRunKeyColumns
+  else: @[LadderKeyHostColumn, LadderKeyExecutionColumn]
+
 proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
   ## Why the first ``upTo`` steps of this ladder must be refused, or "" if
   ## they may be composed: every rule of the steps themselves, without the
@@ -234,9 +271,10 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
   if upTo > steps.len:
     return "version " & $upTo & " needs " & $upTo & " steps, the ladder has " &
       $steps.len
+  let runKeyed = isRunKeyed(steps)
   var columns = initHashSet[string]()
-  columns.incl(LadderKeyHostColumn)
-  columns.incl(LadderKeyExecutionColumn)
+  for key in keyColumnsOf(runKeyed):
+    columns.incl(key)
   var indexes = initHashSet[string]()
   var releasable = initHashSet[string]()
     # Every column marked releasable so far, where it was declared or by a
@@ -255,14 +293,14 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
     for opIndex, op in step:
       let first = stepIndex == 0 and opIndex == 0
       case op.kind
-      of lokCreateTable:
+      of lokCreateTable, lokCreateRunTable:
         if not first:
           return "the table is created by the first operation of step 0 " &
             "and nowhere else"
         if op.columns.len < 1 or op.columns.len > MaxCreateColumns:
           return "the table needs 1 to " & $MaxCreateColumns & " columns"
         for column in op.columns:
-          let why = columnRefusal(column, added = false)
+          let why = columnRefusal(column, added = false, runKeyed)
           if why.len > 0: return why
           if column.name in columns:
             return "column " & column.name & " is declared twice"
@@ -271,7 +309,7 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
       of lokAddColumn:
         if first:
           return "step 0 must begin by creating the table"
-        let why = columnRefusal(op.column, added = true)
+        let why = columnRefusal(op.column, added = true, runKeyed)
         if why.len > 0: return why
         if op.column.name in columns:
           return "column " & op.column.name & " is declared twice"
@@ -297,7 +335,7 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
         if first:
           return "step 0 must begin by creating the table"
         let name = op.releasedName
-        if name in [LadderKeyHostColumn, LadderKeyExecutionColumn]:
+        if name in keyColumnsOf(runKeyed):
           return "release names " & name & ", a key column"
         if not isLadderIdentifier(name) or name notin earlier:
           return "release names column " & name.escape &
@@ -319,12 +357,12 @@ proc ladderRefusal*(extensionId: string; steps: openArray[LadderStep];
 
 proc ladderColumnNames*(steps: openArray[LadderStep]; upTo: int): seq[string] =
   ## Every column the table has after the first ``upTo`` steps, in the order
-  ## the composer writes them: the two key columns, then each payload column.
-  result = @[LadderKeyHostColumn, LadderKeyExecutionColumn]
+  ## the composer writes them: the key columns, then each payload column.
+  result = keyColumnsOf(isRunKeyed(steps))
   for stepIndex in 0 ..< min(upTo, steps.len):
     for op in steps[stepIndex]:
       case op.kind
-      of lokCreateTable:
+      of lokCreateTable, lokCreateRunTable:
         for column in op.columns: result.add(column.name)
       of lokAddColumn: result.add(op.column.name)
       of lokCreateIndex, lokReleaseColumn: discard
@@ -357,6 +395,20 @@ proc composeOp(extensionId: string; op: LadderOp): string =
       LadderKeyExecutionColumn & ") references executions(" &
       LadderKeyHostColumn & ", " & LadderKeyExecutionColumn & ")")
     "create table " & table & " (" & parts.join(", ") & ");"
+  of lokCreateRunTable:
+    # THE RUN'S KEY, AND A FOREIGN KEY TO ``runs``: a row names a run the
+    # store holds, as an execution-keyed row names an execution.
+    var parts = @[LadderKeyHostColumn & " text not null",
+                  LadderKeyRunColumn & " text not null",
+                  LadderKeyRowIndexColumn & " integer not null check (" &
+                    LadderKeyRowIndexColumn & " >= 0)"]
+    for column in op.columns:
+      parts.add(columnDefinition(column))
+    parts.add("primary key (" & LadderRunKeyColumns.join(", ") & ")")
+    parts.add("foreign key (" & LadderKeyHostColumn & ", " &
+      LadderKeyRunColumn & ") references runs(" & LadderKeyHostColumn & ", " &
+      LadderKeyRunColumn & ")")
+    "create table " & table & " (" & parts.join(", ") & ");"
   of lokAddColumn:
     "alter table " & table & " add column " & columnDefinition(op.column) & ";"
   of lokCreateIndex:
@@ -386,7 +438,7 @@ proc releasableColumns*(steps: openArray[LadderStep]; upTo: int): seq[string] =
   for stepIndex in 0 ..< min(upTo, steps.len):
     for op in steps[stepIndex]:
       case op.kind
-      of lokCreateTable:
+      of lokCreateTable, lokCreateRunTable:
         for column in op.columns:
           if column.releasable: result.add(column.name)
       of lokAddColumn:
@@ -425,6 +477,21 @@ proc withAllowed*(column: LadderColumn;
 proc createTable*(columns: openArray[LadderColumn]): LadderOp =
   LadderOp(kind: lokCreateTable, columns: @columns)
 
+proc createRunTable*(columns: openArray[LadderColumn]): LadderOp =
+  ## A run-keyed table (``lokCreateRunTable``).
+  LadderOp(kind: lokCreateRunTable, columns: @columns)
+
+proc ladderIsRunKeyed*(encoded: string): bool =
+  ## Whether a ladder in ``encodeLadder``'s form creates a run-keyed table,
+  ## read from its first operation's kind byte (after the u32 step count
+  ## and the first step's u32 operation count) without decoding the rest.
+  encoded.len > 8 and ord(encoded[8]) == 5
+
+proc hasRunTable*(steps: openArray[LadderStep]; upTo: int): bool =
+  ## Whether the first ``upTo`` steps create a run-keyed table, which only
+  ## a daemon at ``RunExtensionMinor`` or above can be told.
+  upTo > 0 and isRunKeyed(steps)
+
 proc addColumn*(column: LadderColumn): LadderOp =
   LadderOp(kind: lokAddColumn, column: column)
 
@@ -459,7 +526,7 @@ proc `==`*(a, b: LadderColumn): bool =
 proc `==`*(a, b: LadderOp): bool =
   if a.kind != b.kind: return false
   case a.kind
-  of lokCreateTable: a.columns == b.columns
+  of lokCreateTable, lokCreateRunTable: a.columns == b.columns
   of lokAddColumn: a.column == b.column
   of lokCreateIndex:
     a.indexName == b.indexName and a.unique == b.unique and
@@ -528,14 +595,15 @@ proc putColumn(output: var string; column: LadderColumn) =
 proc encodeLadder*(steps: openArray[LadderStep]): string =
   ## A u32 count of steps; per step a u32 count of operations; per
   ## operation a u8 kind (1 create the table, 2 add a column, 3 create an
-  ## index, 4 release a column) and its payload.
+  ## index, 4 release a column, 5 create a run-keyed table) and its payload
+  ## (kind 5's is kind 1's).
   result.putU32(uint32(steps.len))
   for step in steps:
     result.putU32(uint32(step.len))
     for op in step:
       result.putU8(uint8(ord(op.kind) + 1))
       case op.kind
-      of lokCreateTable:
+      of lokCreateTable, lokCreateRunTable:
         result.putU32(uint32(op.columns.len))
         for column in op.columns:
           result.putColumn(column)
@@ -636,13 +704,15 @@ proc takeColumn(c: var LadderCursor; column: var LadderColumn): bool =
 
 proc decodeLadder*(data: string; pos: var int;
                    steps: var seq[LadderStep];
-                   releases = true): bool =
+                   releases = true; runTables = true): bool =
   ## Reads ``encodeLadder``'s form from ``data`` at ``pos`` and advances
   ## ``pos`` past it. Every count is bounded before anything is allocated,
   ## and an operation kind this form does not define is refused. Leaves
   ## ``pos`` and ``steps`` unchanged on a refusal. ``releases`` false reads
   ## the form as it was before kind 4 (a release) existed, which refuses
   ## it: the wire form from a client below ``LadderReleaseMinor``.
+  ## ``runTables`` false likewise refuses kind 5 (a run-keyed table), the
+  ## form from a client below ``RunExtensionMinor``.
   var c = LadderCursor(data: data, pos: pos)
   var stepCount: uint32
   if not c.takeU32(stepCount): return false
@@ -657,7 +727,8 @@ proc decodeLadder*(data: string; pos: var int;
       var kindRaw: uint8
       if not c.takeU8(kindRaw): return false
       case kindRaw
-      of 1:
+      of 1, 5:
+        if kindRaw == 5 and not runTables: return false
         var columnCount: uint32
         if not c.takeU32(columnCount): return false
         if columnCount > uint32(MaxCreateColumns): return false
@@ -666,7 +737,8 @@ proc decodeLadder*(data: string; pos: var int;
           var column: LadderColumn
           if not c.takeColumn(column): return false
           columns.add(column)
-        step.add(LadderOp(kind: lokCreateTable, columns: columns))
+        step.add(if kindRaw == 5: createRunTable(columns)
+          else: createTable(columns))
       of 2:
         var column: LadderColumn
         if not c.takeColumn(column): return false

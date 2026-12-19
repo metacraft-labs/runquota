@@ -811,15 +811,29 @@ proc mergeObservationStore*(destination: ObservationStore;
   for table in extensionTables:
     let extensionId = table[extensionTablePrefix.len .. ^1]
     let sourceColumns = sourceColumnsByTable.getOrDefault(table)
+    let runKeyed = keyExecutionColumn notin sourceColumns and
+      keyHostColumn in sourceColumns and keyRunColumn in sourceColumns and
+      keyRowIndexColumn in sourceColumns
     if keyHostColumn notin sourceColumns or
-        keyExecutionColumn notin sourceColumns:
+        (keyExecutionColumn notin sourceColumns and not runKeyed):
       # Not joinable to the spine, so there is nothing to attach it to.
       # This is the shape the registration path already refuses.
       continue
     let version = sourceExtensionVersion(sourcePath, extensionId)
     let known = destination.extensionRegistryEntry(extensionId)
     let receiverKnows = known.isSome and known.get.schemaVersion >= version and
-      destination.extensionTableExists(table)
+      destination.extensionTableExists(table) and
+      known.get.isRunKeyed == runKeyed
+    if runKeyed and not receiverKnows:
+      # A RUN-KEYED TABLE THIS STORE CANNOT HOLD IS REFUSED, NOT DROPPED:
+      # the quarantine is keyed by execution and has nowhere to carry a
+      # run's rows, and a merge never drops a row. Nothing has been
+      # written yet.
+      result.outcome = moFailed
+      result.detail = "the source holds run-keyed extension " & extensionId &
+        " at schema version " & $version & ", which this store does not " &
+        "have; declare it here first"
+      return
     if receiverKnows:
       let columns = sharedColumns(destinationColumnsByTable.getOrDefault(table),
                                   sourceColumns)

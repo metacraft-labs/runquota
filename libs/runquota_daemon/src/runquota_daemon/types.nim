@@ -416,6 +416,10 @@ type
     entryPoint*: string
       ## Sizing declarations from `RegisterSession` (`SizingMinor`); empty
       ## when none was made. Written into the session's `runs` row.
+    attribution*: RunAttribution
+      ## What the session stated its run was built from
+      ## (`RunAttributionMinor`); each field empty when not stated.
+      ## Written into the session's `runs` row, NULL for an empty field.
 
   SessionGroupRow* = object
     ## A session group: every session that named it (or, for the per-user

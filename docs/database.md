@@ -59,8 +59,8 @@ the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
 
 **A declaration is data, never SQL.** A ladder is a list of steps, and each
-step is a list of four kinds of operation: create the table, add a column,
-create an index, release a column. A column has a name, one of four types (`text`, `integer`,
+step is a list of five kinds of operation: create the table, add a column,
+create an index, release a column, and create a *run-keyed* table. A column has a name, one of four types (`text`, `integer`,
 `real`, `blob`), whether it is required, an optional default, an optional
 list of allowed values, and whether it is *releasable*. RunQuota writes every
 statement itself: the two key columns, the primary key on them and the
@@ -108,6 +108,23 @@ store's schema does not change. A RunQuota that predates releases cannot
 decode a recorded ladder holding one, and reads it as it reads any ladder
 it cannot decode: nothing in it is releasable, and every declaration of
 that extension conflicts with it.
+**Run-keyed extensions.** A fact about a run that no execution carries -- a
+build whose every action was a cache hit executes nothing -- goes in a
+run-keyed table. `createRunTable(columns)` (operation kind 5, protocol minor
+35, `RunExtensionMinor`) creates it as the first operation of step 0, in
+place of `createTable`: RunQuota keys it on (`host_id`, `run_id`,
+`row_index`) with a foreign key to `runs`, and reserves those names and
+`execution_id` from its payload. A client records a row with
+`recordRunExtensionRow(session, rowIndex, ...)` (one-way `RunExtensionRow`,
+kind 71): the daemon writes it under the run its session registered, never
+one the client names, and a second row at the same index is ignored. Reads
+(`queryStats` of the extension's rows) answer `run_id` and `row_index`
+first, scoped by the run's owner. Retention does not cascade into it, since
+runs are never pruned; a merge carries it when the receiver has it and
+refuses the merge, writing nothing, when it does not; and it is not
+journaled for the fleet store yet, so its rows stay on the host. A client
+sends neither the kind nor the row to an older daemon, and answers such a
+declaration `refused-unstorable-version` itself.
 An extension registered while ladders were SQL text has no recorded ladder,
 and conflicts with nothing, until a data-form declaration records one: the
 first declaration of its registered version, or the first that migrates it.
