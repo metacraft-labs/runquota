@@ -257,6 +257,33 @@ else:
             $device & ":" & $inode) in wrapped.output
         check "/stale" notin wrapped.output
 
+      test "the verb's descriptor is above the standard streams when they are closed":
+        # Standard input and output closed, so the lowest free numbers are 0
+        # and 1: the verb must still hand on a descriptor numbered 3 or more.
+        let inner = "exec 1>&2; exec " & quoteShellCommand(@[getAppFilename()])
+        let outer = "exec 0<&- 1>&-; exec " & quoteShellCommand(@[cliPath(),
+          "endpoint", "attest", "--fd", "--", shExe, "-c", inner])
+        let ran = runSplit(@[shExe, "-c", outer], withEnv({ProbeEnvVar: "fds"}))
+        checkpoint report(ran)
+        check ran.code == 0
+        var fd = -1
+        for line in ran.errors.splitLines():
+          if line.startsWith("var=fd="):
+            fd = try: parseInt(line["var=fd=".len ..< line.find(';')])
+                 except ValueError: -1
+        check fd >= 3
+        check ($fd & " socket inherited") in ran.errors
+
+      test "an attestation naming a standard stream is refused":
+        whenNamespaces:
+          let value = pathAttestation()
+          check value.len > 0
+          let ran = runSplit(unmapped(client()),
+            withEnv({AttestedVar: "fd=1;" & value}))
+          checkpoint report(ran)
+          check ran.code == 1
+          check "trusting" notin ran.errors
+
       test "the exec form passes the command's exit status through":
         let ran = runSplit(@[cliPath(), "endpoint", "attest", "--fd", "--",
           shExe, "-c", "exit 42"], env)

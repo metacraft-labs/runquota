@@ -81,9 +81,9 @@ suite "endpoint attestation grammar":
     check not parsed.attestation.hasFd
 
   test "the keys may come in any order":
-    let parsed = parseAttestation("sockid=1:2;path=/a/b.sock;fd=0")
+    let parsed = parseAttestation("sockid=1:2;path=/a/b.sock;fd=3")
     check parsed.ok
-    check parsed.attestation.fd == 0
+    check parsed.attestation.fd == 3
     check parsed.attestation.path == "/a/b.sock"
 
   test "a path is percent-encoded outside A-Z a-z 0-9 . _ - / and decodes back":
@@ -137,6 +137,9 @@ suite "endpoint attestation grammar":
       "path=/a/d.sock;sockid=1:99999999999999999999999",
       "fd=;path=/a/d.sock;sockid=1:2",                      # an empty descriptor
       "fd=-1;path=/a/d.sock;sockid=1:2",
+      "fd=0;path=/a/d.sock;sockid=1:2",                     # a standard stream
+      "fd=1;path=/a/d.sock;sockid=1:2",
+      "fd=2;path=/a/d.sock;sockid=1:2",
       "fd=x;path=/a/d.sock;sockid=1:2",
       "fd=99999999999;path=/a/d.sock;sockid=1:2",
       "path=/a/d.sock;;sockid=1:2",                         # an empty field
