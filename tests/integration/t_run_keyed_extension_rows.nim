@@ -14,11 +14,24 @@
 ##   (`refused-unstorable-version`) and sends nothing.
 ## * A run-keyed row naming another connection's session is refused and
 ##   counted, never written.
+## * A run's rows are CAPPED, per run and per run per extension
+##   (`MaxRunExtensionRowsPerRun`, `MaxRunExtensionRowsPerRunExtension`,
+##   lowered for the test by the apps' `RUNQUOTA_TEST_RUN_EXTENSION_ROW_CAPS`
+##   knob): a row past either cap is refused, counted in both
+##   `extension_rows_refused` and `run_extension_rows_capped`, and never
+##   written, while the next run starts from nothing. Mutations: dropping
+##   the per-extension check writes the third row of the first extension;
+##   dropping the per-run check writes the second row of the other; keying
+##   the tally on the extension alone (or never forgetting it) refuses the
+##   second run's row; not counting a capped refusal leaves
+##   `run_extension_rows_capped` at 0; not charging it to the run leaves the
+##   first run's end record (`run_ends.dropped_observations`, read with the
+##   `sqlite3` tool after the daemon wrote it) at 0.
 ##
 ## NO MOCKS: the real `runquotad`, the real client library, a real store.
 
 when defined(linux) or defined(macosx):
-  import std/[json, os, osproc, sets, strutils, unittest]
+  import std/[json, os, osproc, sets, strtabs, strutils, unittest]
 
   import runquota_client
   import runquota_core
@@ -37,7 +50,7 @@ when defined(linux) or defined(macosx):
       ladderColumn("compatibility_key", lctText, required = true),
       ladderColumn("hits", lctInteger, required = true)])]]
 
-  proc startDaemon(root, socket: string): Process =
+  proc startDaemon(root, socket: string; rowCaps = ""): Process =
     var args = @["--socket", socket,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
@@ -49,7 +62,10 @@ when defined(linux) or defined(macosx):
       "--ambient-sample-interval-millis", "0",
       "--measurement", "capture=on"]
     args.add(pinnedCpuPressureArgs(root))
-    startProcess(daemonPath(), env = privateEnv(socket), args = args,
+    let env = privateEnv(socket)
+    if rowCaps.len > 0:
+      env["RUNQUOTA_TEST_RUN_EXTENSION_ROW_CAPS"] = rowCaps
+    startProcess(daemonPath(), env = env, args = args,
       options = {poStdErrToStdOut})
 
   proc awaitCapture(socket: string): bool =
@@ -65,10 +81,36 @@ when defined(linux) or defined(macosx):
     parseJson(client.inspectionJson("observations"))["observations"]{
       "extension_rows_refused"}.getBiggestInt(-1)
 
+  proc cappedRows(client: var RunQuotaClient): int64 =
+    parseJson(client.inspectionJson("observations"))["observations"]{
+      "run_extension_rows_capped"}.getBiggestInt(-1)
+
   proc row(session: var RunQuotaSession; index: uint32; key: string;
-           hits: int64) =
-    session.recordRunExtensionRow(index, ExtensionId, 1,
+           hits: int64; extension = ExtensionId) =
+    session.recordRunExtensionRow(index, extension, 1,
       ["compatibility_key", "hits"], [wireText(key), wireInt(hits)])
+
+  proc sqliteScalar(db, sql: string): string =
+    ## A committed-state read through the sqlite3 tool, as
+    ## `t_daemon_run_losses_reach_the_run` reads `run_ends`.
+    let (text, code) = execCmdEx(quoteShell(findExe("sqlite3")) & " " &
+      quoteShell(db) & " " & quoteShell(sql))
+    if code != 0: "" else: text.strip()
+
+  proc awaitScalar(db, sql, expected: string): bool =
+    for _ in 0 ..< 1200:
+      if sqliteScalar(db, sql) == expected:
+        return true
+      sleep(50)
+
+  proc rowsOf(reader: var RunQuotaClient; extension: string): seq[string] =
+    ## `run|index|key` of every row of ``extension``.
+    let answer = reader.queryStats(statsSubjectExtensionRows,
+      extensionId = extension,
+      extensionColumns = ["compatibility_key", "hits"])
+    for entry in answer.extensionRows:
+      result.add(entry.values[0] & "|" & entry.values[1] & "|" &
+        entry.values[2])
 
   suite "run-keyed extension rows over the socket":
     test "a session that ran nothing records rows keyed by its run":
@@ -136,6 +178,80 @@ when defined(linux) or defined(macosx):
         # Nothing executed: the export has no row.
         check reader.queryStats(statsSubjectExport).extensionRows.len == 0
         reader.close()
+      finally:
+        if daemon != nil: stopOwned(daemon)
+        try: removeDir(root)
+        except CatchableError: discard
+
+    test "a run's rows are capped per run and per run per extension":
+      const OtherExtension = "rk_wire_other"
+      let root = scratchDir("rqrunkeyedcap")
+      let socket = root / "ep" / "d.sock"
+      var daemon: Process = nil
+      try:
+        # At most 3 rows a run, and 2 of any one extension.
+        daemon = startDaemon(root, socket, rowCaps = "3,2")
+        prerequisite awaitSocket(daemon, socket),
+          daemon.startupContext("the daemon did not bind " & socket)
+        prerequisite awaitCapture(socket), "capture never came on"
+        putEnv("RUNQUOTA_SOCKET", socket)
+        putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+
+        var client = connectDefault()
+        prerequisite client.supportsRunExtensions(),
+          "the daemon does not take run-keyed rows"
+        var first = client.registerSession("rq-runkeyed-cap", "1")
+        check first.declareExtension(ExtensionId, Owner, 1, steps()) == ""
+        check first.declareExtension(OtherExtension, Owner, 1, steps()) == ""
+        first.row(0, "a0", 1)
+        first.row(1, "a1", 1)
+        check client.refusedRows() == 0
+        check client.cappedRows() == 0
+        # The third row of one extension: past its per-extension cap.
+        first.row(2, "a2", 1)
+        check client.refusedRows() == 1
+        check client.cappedRows() == 1
+        # The other extension's first row is the run's third: admitted.
+        first.row(0, "b0", 1, OtherExtension)
+        check client.refusedRows() == 1
+        # Its second is the run's fourth: past the per-run cap.
+        first.row(1, "b1", 1, OtherExtension)
+        check client.refusedRows() == 2
+        check client.cappedRows() == 2
+        first.closeSession()
+
+        # A new run starts from nothing.
+        var second = client.registerSession("rq-runkeyed-cap", "1")
+        check second.declareExtension(ExtensionId, Owner, 1, steps()) == ""
+        second.row(0, "c0", 1)
+        check client.refusedRows() == 2
+        check client.cappedRows() == 2
+        second.closeSession()
+        client.close()
+
+        var reader = connectDefault()
+        let rows = reader.rowsOf(ExtensionId)
+        let others = reader.rowsOf(OtherExtension)
+        reader.close()
+        var keys: seq[string] = @[]
+        var runs = initHashSet[string]()
+        for entry in rows:
+          let parts = entry.split('|')
+          keys.add(parts[^1])
+          runs.incl(parts[0])
+        check rows.len == 3
+        check "a0" in keys
+        check "a1" in keys
+        check "c0" in keys
+        check "a2" notin keys
+        check runs.len == 2
+        check others.len == 1 and others[0].endsWith("|0|b0")
+        # The first run's two capped rows are in its end record; the
+        # second's is clean.
+        check awaitScalar(root / "observations.sqlite3",
+          "select group_concat(dropped_observations, ',') from " &
+          "(select dropped_observations from run_ends " &
+          "order by dropped_observations);", "0,2")
       finally:
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)

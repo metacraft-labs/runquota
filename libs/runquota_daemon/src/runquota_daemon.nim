@@ -1026,6 +1026,38 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # uncontended duration (`t_lease_live_before_capture_is_sampled`).
   setAmbientLiveLeaseCount(int(daemon.activeLeaseCount))
 
+when defined(runquotaTestKnobs):
+  const RunExtensionRowCapsTestVar = "RUNQUOTA_TEST_RUN_EXTENSION_ROW_CAPS"
+    ## Test-only, and compiled only into a test build (`-d:runquotaTestKnobs`,
+    ## which `scripts/run_tests.sh` asks `scripts/build_apps.sh` for):
+    ## `PER_RUN,PER_RUN_PER_EXTENSION`, caps on a run's run-keyed rows the
+    ## daemon takes instead of `MaxRunExtensionRowsPerRun` and
+    ## `MaxRunExtensionRowsPerRunExtension` when they are lower, so a test
+    ## can reach them without writing a million rows. Said on stderr when
+    ## applied; a shipped binary ignores it.
+
+  proc applyRunExtensionRowCapsTestKnob(daemon: var RunQuotaDaemon) =
+    let text = getEnv(RunExtensionRowCapsTestVar).strip()
+    if text.len == 0:
+      return
+    try:
+      let parts = text.split(',')
+      if parts.len != 2:
+        raise newException(ValueError, "not two caps")
+      let perRun = parseInt(parts[0].strip())
+      let perExtension = parseInt(parts[1].strip())
+      if perRun < 1 or perExtension < 1:
+        raise newException(ValueError, "out of range")
+      daemon.runExtensionRowCapPerRun =
+        min(perRun, MaxRunExtensionRowsPerRun)
+      daemon.runExtensionRowCapPerExtension =
+        min(perExtension, MaxRunExtensionRowsPerRunExtension)
+      stderr.writeLine("runquotad: test knob " & RunExtensionRowCapsTestVar &
+        "=" & text & " applied")
+    except ValueError:
+      stderr.writeLine("runquotad: test knob " & RunExtensionRowCapsTestVar &
+        "=" & text & " ignored: not two positive row counts")
+
 proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   ## ``deferCapture`` leaves the observation store UNOPENED (``ssVerifying``,
   ## capture off) for the caller to open with ``openCapture`` and hand over
@@ -1080,6 +1112,10 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationRunsOwed: initTable[string, string](),
     observationRunOwners: initTable[string, Option[int64]](),
     observationRunLosses: initTable[uint64, int64](),
+    observationRunExtensionRowTally:
+      initTable[uint64, RunExtensionRowTally](),
+    runExtensionRowCapPerRun: MaxRunExtensionRowsPerRun,
+    runExtensionRowCapPerExtension: MaxRunExtensionRowsPerRunExtension,
     observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
     observationsRejected: 0'u64,
@@ -1094,6 +1130,8 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     runId: newRunId(),
     leaseFile: LeaseFile(state: lfsOff)
   )
+  when defined(runquotaTestKnobs):
+    result.applyRunExtensionRowCapsTestKnob()
   # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
   # a private-scope daemon), and the total, read once.
   block:
@@ -4858,6 +4896,10 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"extension_rows\":" & $daemon.observationExtensionRows & "," &
     "\"extension_rows_refused\":" &
       $daemon.observationExtensionRowsRefused & "," &
+    # Of those, the run-keyed rows refused for their run's caps
+    # (`MaxRunExtensionRowsPerRun`, `MaxRunExtensionRowsPerRunExtension`).
+    "\"run_extension_rows_capped\":" &
+      $daemon.observationRunExtensionRowsCapped & "," &
     # THE COUNT THAT MAKES THE ROW PATH'S RULE TESTABLE, for the same
     # reason `synchronous_drains` exists below. Reading the extension
     # registry out of the database once per declaration is the design;
@@ -6216,6 +6258,7 @@ proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
   let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
   daemon.observationRunIds.del(sessionId)
   daemon.observationRunLosses.del(sessionId)
+  daemon.observationRunExtensionRowTally.del(sessionId)
   discard enqueueRunEnd(daemon.observationHostId, runId, unixMillisNow(),
     losses)
 
@@ -6804,6 +6847,17 @@ proc recordClientRunExtensionRow(daemon: var RunQuotaDaemon;
   if runId.len == 0:
     # Registered while capture was off: the session has no run to key on.
     return false
+  # THE RUN'S CAPS. A run is never pruned, so without them one session
+  # could grow the store by 2^32 rows. Refused, counted and charged to the
+  # run as a loss, so its end record says its rows are incomplete.
+  let tally = daemon.observationRunExtensionRowTally.getOrDefault(
+    msg.sessionId.value)
+  if tally.total >= daemon.runExtensionRowCapPerRun or
+      tally.perExtension.getOrDefault(msg.extensionId, 0) >=
+        daemon.runExtensionRowCapPerExtension:
+    inc daemon.observationRunExtensionRowsCapped
+    daemon.noteRunLoss(msg.sessionId.value)
+    return false
   var cells: seq[ExtensionValue] = @[]
   for cell in msg.values:
     cells.add(
@@ -6835,6 +6889,11 @@ proc recordClientRunExtensionRow(daemon: var RunQuotaDaemon;
   result = enqueueExtensionInsert(admitted.statement, runId)
   if not result:
     daemon.noteRunLoss(msg.sessionId.value)
+    return
+  let counted = addr daemon.observationRunExtensionRowTally.mgetOrPut(
+    msg.sessionId.value, RunExtensionRowTally())
+  inc counted.total
+  inc counted.perExtension.mgetOrPut(msg.extensionId, 0)
 
 proc captureDeferredBatch(daemon: var RunQuotaDaemon;
                           context: ConnectionContext;

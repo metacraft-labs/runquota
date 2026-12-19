@@ -117,7 +117,13 @@ place of `createTable`: RunQuota keys it on (`host_id`, `run_id`,
 `execution_id` from its payload. A client records a row with
 `recordRunExtensionRow(session, rowIndex, ...)` (one-way `RunExtensionRow`,
 kind 71): the daemon writes it under the run its session registered, never
-one the client names, and a second row at the same index is ignored. Reads
+one the client names, and a second row at the same index is ignored. The
+daemon queues at most 1,048,576 rows a run (`MaxRunExtensionRowsPerRun`) and
+262,144 of any one extension (`MaxRunExtensionRowsPerRunExtension`), a
+repeated index counted again; a row past either is refused, counted in
+`extension_rows_refused` and `run_extension_rows_capped` (`runquota
+observations`), and counted among the run's dropped observations in its
+end record (`run_ends`). Reads
 (`queryStats` of the extension's rows) answer `run_id` and `row_index`
 first, scoped by the run's owner. Retention does not cascade into it, since
 runs are never pruned; a merge carries it when the receiver has it and
