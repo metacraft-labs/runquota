@@ -32,6 +32,7 @@ usage:
   runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]
+  runquota endpoint attest [--fd] -- COMMAND [ARG...]
 ```
 
 `runquota --help` prints this usage on stdout and exits **0**. Any other
@@ -1004,6 +1005,88 @@ keeps the reservation exactly as long as the VM process lives, because that
 process is the lease's watched child -- across a restart of the daemon too,
 through its lease file. Neither RunQuota nor this command ever
 stops the VM.
+
+## `runquota endpoint attest`
+
+```text
+runquota endpoint attest [--fd] -- COMMAND [ARG...]
+```
+
+For whatever creates a Linux **user namespace** (a sandbox, a container)
+whose clients must reach the host daemon. Inside a user namespace that maps
+neither the daemon's account nor its group, every account the namespace does
+not map reads as the kernel's overflow id (65534 by default;
+[user_namespaces(7)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html)),
+the endpoint's owner included, so a client's ordinary owner check refuses
+the endpoint. Put the verb in front of the command that creates the
+namespace, outside it:
+
+```sh
+runquota endpoint attest --fd -- unshare --user -- runquota run -- make
+```
+
+It checks the endpoint as a client would, sets
+`RUNQUOTA_ENDPOINT_ATTESTED` (the socket's path and its `st_dev:st_ino`) and
+executes COMMAND in its place, the way `systemd-socket-activate(1)` does.
+With `--fd` it also opens the socket file itself (`O_PATH`, numbered 3 or
+more) and leaves it open for COMMAND, adding `fd=<n>` to the variable. It
+never passes on a descriptor of a directory. Every other descriptor and
+variable reaches COMMAND unchanged, except a `RUNQUOTA_ENDPOINT_ATTESTED`
+already set, which is replaced, or removed when the endpoint is refused.
+
+- **A refused endpoint still runs COMMAND.** The verb writes one line,
+  `runquota endpoint attest: not attesting <path>: <reason>; running the
+  command without an attestation`, opens nothing, sets nothing, and runs
+  COMMAND. Its clients then warn and run unleased, or refuse under
+  `RUNQUOTA_STRICT`, as without the verb.
+- **Exit status:** COMMAND's own; otherwise **127** when COMMAND is not
+  found, **126** when it cannot run, **2** for a usage error (no `--` or no
+  command).
+- **Without `--fd`**, for a creator that cannot keep a descriptor open
+  across its launch, the variable carries the path and the inode only.
+
+A client inside the namespace accepts an endpoint its ordinary check
+refused for the owner or the group only when all of these hold; anywhere
+else the variable is ignored and the ordinary check decides:
+
+- it runs in a user namespace other than the initial one (a namespace with
+  no map written counts), and the namespace maps neither the configured
+  owner nor the configured group;
+- the variable is well formed and names this client's own endpoint, byte
+  for byte;
+- `/proc/self/fd` is procfs;
+- the socket it can reach (the inherited descriptor, or the path opened
+  without following links) is a socket with the endpoint's mode, owned by
+  an owner and a group the namespace does not map, still linked, and has
+  the attested `st_dev:st_ino`. The connect goes through that descriptor
+  (`/proc/self/fd/<n>`), so the object checked is the object connected to.
+
+With a descriptor, the path is never resolved, so a namespace that exposes
+no socket path at all is served too. Under `--verbose` or
+`RUNQUOTA_STRICT` a launcher says when it relied on an attestation:
+`trusting <socket> by the attestation from outside this user namespace
+(socket <dev>:<ino>, via inherited descriptor <n> | via path)`.
+
+**After a daemon restart** the daemon has a new socket, so every client
+attested before it is refused, with
+`the RunQuota socket <path> was recreated after this sandbox was attested
+(attested inode <i>, now <j> | now unlinked); relaunch the sandbox so its
+launcher attests the new socket.` It keeps refusing (or, without
+`RUNQUOTA_STRICT`, warning and running unleased) until the namespace is
+created again under the verb. Schedule a daemon restart on a host with such
+namespaces as a restart of them.
+
+**Launchers pass the descriptor on.** `runquota run`, `acquire -- CMD` and
+`jobserver` close every descriptor above 2 in the command they start except
+the attested one: kept only when it is open, is a socket, and has the
+attested `st_dev:st_ino`.
+
+**A private endpoint in such a namespace.** Under
+`RUNQUOTA_ENDPOINT_SCOPE=private` the owner is the process's own uid. A
+client whose own uid is unmapped (the overflow uid, in a namespace that does
+not map it) does not trust an endpoint by an owner match, since every
+account the namespace does not map reads as that uid; such an endpoint is
+accepted only through an attestation.
 
 ## Resource profiles and sizing
 
