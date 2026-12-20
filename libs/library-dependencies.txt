@@ -1,0 +1,33 @@
+# The path set of every library: the other RunQuota libraries, and after `|`
+# the third-party packages, that must be on --path to compile ANY module of
+# the library on Linux, macOS or Windows. One row per library in
+# libraries.txt, in its order. A row is the full set, not the direct
+# imports, and it is closed: it names everything in the rows it names.
+#
+# Downstream consumers copy these rows into their own --path lists, so a new
+# library edge here is a change to theirs. See README.md, "Library
+# dependencies"; tests/unit/t_library_dependency_closure.nim enforces it.
+#
+# <library> [<runquota library> ...] [| <third-party package> ...]
+runquota_core
+runquota_ladder
+runquota_codec runquota_core
+runquota_protocol runquota_core runquota_ladder runquota_codec
+runquota_ipc runquota_core runquota_ladder runquota_codec runquota_protocol runquota_host runquota_host_windows
+runquota_client runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_host runquota_host_windows
+runquota_c runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_client runquota_host runquota_host_windows
+runquota_process runquota_core runquota_host runquota_host_linux runquota_host_macos runquota_host_windows
+runquota_exec runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_client runquota_process runquota_host runquota_host_linux runquota_host_macos runquota_host_windows
+runquota_admission runquota_core
+runquota_host runquota_core
+runquota_host_linux runquota_core runquota_host
+runquota_host_macos runquota_core runquota_host
+runquota_host_windows runquota_core runquota_host
+runquota_persistence runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_host runquota_host_windows | shm_lease
+runquota_observation_store runquota_core runquota_ladder runquota_codec runquota_host runquota_host_windows
+runquota_daemon runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_admission runquota_host runquota_host_linux runquota_host_macos runquota_host_windows runquota_persistence runquota_observation_store runquota_stats_table | shm_lease
+runquota_cli_support runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_client runquota_process runquota_exec runquota_admission runquota_host runquota_host_linux runquota_host_macos runquota_host_windows runquota_persistence runquota_observation_store runquota_daemon runquota_stats_table runquota_zstd | shm_lease
+runquota_partition runquota_core
+runquota_stats_table runquota_core runquota_ladder runquota_codec runquota_protocol runquota_ipc runquota_host runquota_host_windows | shm_lease
+runquota_zstd
+runquota_fleet_hub runquota_core runquota_ladder runquota_codec runquota_protocol runquota_host runquota_host_windows runquota_observation_store runquota_zstd

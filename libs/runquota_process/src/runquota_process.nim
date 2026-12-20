@@ -14,7 +14,7 @@ when defined(windows):
 
 import runquota_core
 import runquota_core/cpu_profile
-import runquota_ipc/endpoint_attestation
+import runquota_core/endpoint_attestation
 import runquota_core/measurement
 import runquota_host
 when defined(linux):
@@ -373,7 +373,7 @@ when defined(posix):
     ## The descriptor a leased command must inherit although every other one
     ## above 2 is closed: the socket descriptor named by the
     ## `RUNQUOTA_ENDPOINT_ATTESTED` the command is given
-    ## (`runquota_ipc/endpoint_attestation`). A client inside a user
+    ## (`runquota_core/endpoint_attestation`). A client inside a user
     ## namespace that cannot name the daemon's account reaches the daemon
     ## only through it, so a launcher between it and that client must pass it
     ## on. Kept only when ALL of these hold: the variable parses cleanly with
