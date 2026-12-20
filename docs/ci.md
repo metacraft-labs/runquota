@@ -47,6 +47,7 @@ Classes:
 | `check-static-helpers` | within | `test` | `bash scripts/static_helper_gate.sh` | |
 | `test-dev-shell` | ci | `ci.yml` | | Job `test`, on every leg. The test enters `nix develop` itself, from a scratch repository and from a copy of this one. |
 | `test-flake-lint-check` | ci | `ci.yml` | | Job `lint`, on every leg. The test runs `nix build` of `checks.<system>.pre-commit-check` itself, on a scratch copy of this tree and on one that `just lint` refuses, so it cannot be part of `just lint`, which that check runs. |
+| `test-secret-scan` | manual | | | Run it after changing `.pre-commit-config.yaml`, `.secrets.baseline` or `scripts/detect_secrets_github_pat.py`. No workflow runs it yet. It fetches the pinned detect-secrets hook repository, so it cannot be part of `just lint`, which the flake's sandboxed `pre-commit-check` runs. The secret scan itself runs on every commit. |
 | `dev-docs` | tool | | | Serves the documentation site locally. |
 | `build-docs` | tool | | | Builds the documentation site; `docs-pages.yml` builds and deploys it, after running the book's own `test` recipe (`docs/book-isonim/Justfile`) in the book's flake shell. |
 | `serve-docs` | tool | | | Serves the documentation site locally. |

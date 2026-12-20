@@ -32,3 +32,6 @@ bench-results/
 # Release output and pinned shared tooling checkout.
 /dist/
 /.release-tools/
+
+# detect-secrets imports scripts/detect_secrets_github_pat.py on every commit.
+__pycache__/

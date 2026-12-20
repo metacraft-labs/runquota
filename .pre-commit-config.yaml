@@ -57,6 +57,52 @@ repos:
     hooks:
       - id: ban-added-ct-recordings
 
+  # --- The secret scan. -----------------------------------------------------
+  # Every remote hook below is pinned to a commit sha (the tag is kept in a
+  # comment), and no hook needs the network when it runs; the hook runner
+  # fetches it once, at install time.
+  #   tests/test_secret_scan_refuses_a_token.sh   (`just test-secret-scan`)
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: 01886c8a910c64595c47f186ca1ffc0b77fa5458 # v1.5.0
+    hooks:
+      # .secrets.baseline holds the detector configuration (every default
+      # detector, plus scripts/detect_secrets_github_pat.py for github_pat_
+      # tokens, without the inline-allowlist filter) and the audited false
+      # positives. --no-verify: never send a candidate to a vendor API, and
+      # never drop one the vendor calls invalid.
+      - id: detect-secrets
+        args: ["--no-verify", "--baseline", ".secrets.baseline"]
+        exclude: ^\.pre-commit-config\.yaml$
+      # This file only: its `rev:` lines are 40-hex commit ids, which the
+      # hex-entropy detector flags. Exclude exactly such a line whose comment,
+      # if any, is a short version tag; any other comment is still scanned.
+      # No baseline here, so this entry can never write its line exclusion
+      # into .secrets.baseline; the plugin and the allowlist setting are
+      # passed on the command line instead.
+      - id: detect-secrets
+        alias: detect-secrets-pins
+        name: Detect secrets (.pre-commit-config.yaml)
+        files: ^\.pre-commit-config\.yaml$
+        args:
+          - --no-verify
+          - --plugin
+          - scripts/detect_secrets_github_pat.py
+          - --disable-filter
+          - detect_secrets.filters.allowlist.is_line_allowlisted
+          - --exclude-lines
+          - '^\s*rev:\s*["'']?[0-9a-f]{40}["'']?(\s*#\s*v?[0-9]{1,4}(\.[0-9A-Za-z+-]{1,12}){0,4})?\s*$'
+
+  - repo: local
+    hooks:
+      # Refuses a commit that weakens or silently disables the secret scan
+      # (a missing plugin file disables every detector and exits 0).
+      - id: secret-scan-config
+        name: Secret scan configuration is intact
+        entry: python scripts/check_secret_scan_config.py
+        language: python
+        pass_filenames: false
+        always_run: true
+
   # --- This repository's own gate. ------------------------------------------
   # `just lint`, in the dev shell flake.nix pins. The script enters that
   # shell itself, so a commit made outside it is graded with the same tools,
