@@ -177,6 +177,14 @@ test-dev-shell:
 test-flake-lint-check:
     bash tests/test_flake_lint_check_passes.sh
 
+# The commit hooks' secret scan refuses a staged token and passes the same
+# file without it. Runs pre-commit on a scratch repository, which fetches the
+# pinned detect-secrets hook repository on first use, so it cannot be part of
+# `just lint`: the flake's `pre-commit-check` runs that lint in a sandbox with
+# no network.
+test-secret-scan:
+    bash tests/test_secret_scan_refuses_a_token.sh
+
 # Documentation-site recipes (delegating to docs/book-isonim)
 dev-docs *args:
     just -f docs/book-isonim/Justfile --working-directory docs/book-isonim dev-docs {{args}}
