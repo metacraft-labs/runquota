@@ -54,7 +54,7 @@ when defined(posix):
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
     "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
-    "RUNQUOTA_RUN_WIDTH", "RUNQUOTA_STRICT"]
+    "RUNQUOTA_RUN_WIDTH", "RUNQUOTA_STRICT", "RUNQUOTA_ENDPOINT_ATTESTED"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
@@ -75,6 +75,9 @@ when defined(posix):
     ## default warns and runs the command unleased, so a case about that
     ## default would judge the caller's session instead. A case about
     ## strict behaviour sets it itself, after this.
+    ## `RUNQUOTA_ENDPOINT_ATTESTED` is what a sandbox's creator hands the
+    ## clients inside it: inherited, it would point a test's client at an
+    ## endpoint the test did not start. A case about it sets it itself.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s

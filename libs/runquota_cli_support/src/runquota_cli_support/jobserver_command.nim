@@ -2754,6 +2754,10 @@ proc runJobserverVerb(args: seq[string];
         return StrictRefusalExitCode
       return runUnbridged(command)
     defer: client.close()
+    block:
+      let attestedNotice = client.attestationNotice("runquota jobserver")
+      if attestedNotice.len > 0 and (options.verbose or strictRequested()):
+        say(attestedNotice)
 
     var session: RunQuotaSession
     var lease: RunQuotaLease
@@ -3052,6 +3056,10 @@ proc runJobserverVerb(args: seq[string];
         return StrictRefusalExitCode
       return runUnbridged(command)
     defer: client.close()
+    block:
+      let attestedNotice = client.attestationNotice("runquota jobserver")
+      if attestedNotice.len > 0 and (options.verbose or strictRequested()):
+        say(attestedNotice)
 
     var session: RunQuotaSession
     var lease: RunQuotaLease

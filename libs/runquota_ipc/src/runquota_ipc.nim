@@ -103,6 +103,7 @@ when defined(windows):
 import runquota_ipc/types as ipcTypes
 import runquota_ipc/segment_mode
 import runquota_ipc/owner_identity as ownerIdentity
+import runquota_ipc/endpoint_attestation
 import runquota_core
 import runquota_protocol
 when defined(windows):
@@ -112,6 +113,7 @@ when defined(windows):
 export ipcTypes
 export segment_mode
 export ownerIdentity
+export endpoint_attestation
 
 const libraryName* = "runquota_ipc"
 
@@ -331,6 +333,14 @@ type
   EndpointTrustError* = object of OSError
     ## Raised instead of falling back. A rendezvous directory that fails
     ## these checks is not a degraded mode to carry on in.
+    attestation*: AttestationVerdict
+      ## What an endpoint attestation decided when one was consulted
+      ## (`avNotConsulted` otherwise). The message is the ordinary refusal
+      ## for every verdict but the two `recreatedVerdict` names.
+    recreated*: bool
+      ## The attested socket was recreated (a daemon restart) after the
+      ## attestation: the message says so, and that the sandbox must be
+      ## relaunched.
 
   EndpointBusyError* = object of OSError
     ## Something is bound at the endpoint but did not take the connection
@@ -1000,47 +1010,15 @@ proc endpointDirectoryPermissions*(policy = rendezvousPolicy()):
   if (mode and 0o001) != 0: result.incl fpOthersExec
 
 when defined(posix):
-  proc inspectPath*(path: string; wantDirectory: bool; requiredMode: int;
-                    expectedOwnerUid: int64; label: string;
-                    expectedGroupGid = -1'i64; wantSocket = false): PathTrust =
-    ## The single implementation of "is this path trustworthy", shared by
-    ## the rendezvous directory and by segment files.
-    ##
-    ## CHECK ORDER IS LOAD-BEARING. Ownership is checked before mode, so a
-    ## directory owned by another user is reported as an ownership problem
-    ## even when its mode is also wrong. Were the mode checked first, a
-    ## build with the ownership check removed would still refuse most
-    ## foreign directories -- for the wrong reason -- and the ownership
-    ## check would be untestable. Every real foreign-owned directory on
-    ## Unix is ``0755``, which is what makes mode-first fatal here. The
-    ## group check sits BETWEEN the two, with ownership and group -- the
-    ## two identity facts -- ahead of the mode.
-    ##
-    ## ``requiredMode < 0`` means "no exact mode is specified": the path
-    ## must still not be group- or other-writable, which is the invariant,
-    ## but the caller has not committed to a single legal mode. Used for
-    ## a state directory an operator named explicitly, where the exact mode
-    ## is their decision and "somebody else can replace what lives there"
-    ## is still not.
+  proc judgePathStat*(path: string; info: Stat; wantDirectory: bool;
+                      requiredMode: int; expectedOwnerUid: int64;
+                      label: string; expectedGroupGid = -1'i64;
+                      wantSocket = false): PathTrust =
+    ## The judgement of ``inspectPath`` over a ``Stat`` already read: by
+    ## ``lstat`` there, and by ``fstat`` / ``fstatat`` through a directory
+    ## descriptor in ``attestEndpoint``, so both apply one rule.
     result = PathTrust(reason: trustOk, path: path, mode: -1, ownerUid: -1,
                        groupGid: -1, message: "")
-    if path.len == 0:
-      result.reason = trustMissing
-      result.message = "runquota " & label & ": no path was given"
-      return
-    var info: Stat
-    # `lstat`, not `stat`: following a symlink would check the mode of
-    # whatever it points at while the daemon binds through the link.
-    if lstat(path.cstring, info) != 0:
-      let code = errno
-      if code == ENOENT or code == ENOTDIR:
-        result.reason = trustMissing
-        result.message = "runquota " & label & " " & path & ": does not exist"
-      else:
-        result.reason = trustUnreadable
-        result.message = "runquota " & label & " " & path &
-          ": cannot be inspected (errno " & $code & ")"
-      return
     result.mode = int(info.st_mode) and 0o7777
     result.ownerUid = int64(info.st_uid)
     result.groupGid = int64(info.st_gid)
@@ -1099,6 +1077,50 @@ when defined(posix):
         else:
           "; the mode was not verified as created and MUST NOT be assumed")
       return
+
+  proc inspectPath*(path: string; wantDirectory: bool; requiredMode: int;
+                    expectedOwnerUid: int64; label: string;
+                    expectedGroupGid = -1'i64; wantSocket = false): PathTrust =
+    ## The single implementation of "is this path trustworthy", shared by
+    ## the rendezvous directory and by segment files.
+    ##
+    ## CHECK ORDER IS LOAD-BEARING. Ownership is checked before mode, so a
+    ## directory owned by another user is reported as an ownership problem
+    ## even when its mode is also wrong. Were the mode checked first, a
+    ## build with the ownership check removed would still refuse most
+    ## foreign directories -- for the wrong reason -- and the ownership
+    ## check would be untestable. Every real foreign-owned directory on
+    ## Unix is ``0755``, which is what makes mode-first fatal here. The
+    ## group check sits BETWEEN the two, with ownership and group -- the
+    ## two identity facts -- ahead of the mode.
+    ##
+    ## ``requiredMode < 0`` means "no exact mode is specified": the path
+    ## must still not be group- or other-writable, which is the invariant,
+    ## but the caller has not committed to a single legal mode. Used for
+    ## a state directory an operator named explicitly, where the exact mode
+    ## is their decision and "somebody else can replace what lives there"
+    ## is still not.
+    result = PathTrust(reason: trustOk, path: path, mode: -1, ownerUid: -1,
+                       groupGid: -1, message: "")
+    if path.len == 0:
+      result.reason = trustMissing
+      result.message = "runquota " & label & ": no path was given"
+      return
+    var info: Stat
+    # `lstat`, not `stat`: following a symlink would check the mode of
+    # whatever it points at while the daemon binds through the link.
+    if lstat(path.cstring, info) != 0:
+      let code = errno
+      if code == ENOENT or code == ENOTDIR:
+        result.reason = trustMissing
+        result.message = "runquota " & label & " " & path & ": does not exist"
+      else:
+        result.reason = trustUnreadable
+        result.message = "runquota " & label & " " & path &
+          ": cannot be inspected (errno " & $code & ")"
+      return
+    result = judgePathStat(path, info, wantDirectory, requiredMode,
+      expectedOwnerUid, label, expectedGroupGid, wantSocket)
 
 when defined(windows):
   const
@@ -1364,6 +1386,39 @@ when defined(posix):
       if within(denied.resolvedParent): true
       else: raise
 
+when defined(linux):
+  proc ownUidIsUnmappedOverflow*(uid: int64): bool =
+    ## Whether `uid` is the kernel's overflow uid and no inside range of
+    ## `/proc/self/uid_map` covers it (false when `/proc` cannot be read).
+    try:
+      let overflow = int64(parseBiggestInt(
+        readFile("/proc/sys/kernel/overflowuid").strip()))
+      var map: seq[IdRange]
+      if not parseIdMap(readFile("/proc/self/uid_map"), map):
+        return false
+      unmappedId(uid, overflow, map)
+    except CatchableError:
+      false
+
+proc withoutUnmappedOwnerMatch(trust: PathTrust; policy: RendezvousPolicy;
+                               label: string): PathTrust =
+  ## Owner trust requires a mapped own uid: with an unmapped one
+  ## (`ownUidIsUnmappedOverflow`) an owner match is refused unless attested.
+  result = trust
+  when defined(linux):
+    if policy.scope == rendezvousPrivate and
+        trust.reason notin {trustMissing, trustUnreadable, trustWrongType} and
+        trust.ownerUid == policy.ownerUid and
+        ownUidIsUnmappedOverflow(policy.ownerUid):
+      result.reason = trustForeignOwner
+      result.message = "runquota " & label & " " & trust.path &
+        ": refusing a path owned by uid " & $trust.ownerUid & " with mode " &
+        modeText(trust.mode) & "; this process's own uid " &
+        $policy.ownerUid & " is the overflow uid of a user namespace that " &
+        "does not map it, so an owner match names no account"
+  else:
+    discard (policy, label)
+
 proc endpointDirectoryTrust*(endpoint: Endpoint;
                              policy = rendezvousPolicy()): PathTrust =
   ## Whether the directory the endpoint's socket lives in may be used.
@@ -1408,11 +1463,11 @@ proc endpointDirectoryTrust*(endpoint: Endpoint;
           return PathTrust(reason: trustUnreadable, path: endpoint.path,
             message: "runquota private endpoint directory cannot be resolved: " &
               error.msg)
-      inspectPath(directory, wantDirectory = true,
+      withoutUnmappedOwnerMatch(inspectPath(directory, wantDirectory = true,
         requiredMode = policy.directoryMode,
         expectedOwnerUid = policy.ownerUid,
         label = "endpoint directory",
-        expectedGroupGid = policy.groupGid)
+        expectedGroupGid = policy.groupGid), policy, "endpoint directory")
     else:
       PathTrust(reason: trustOk, path: "", mode: -1, ownerUid: -1,
                 groupGid: -1, message: "")
@@ -2186,6 +2241,280 @@ proc requireFitsPipeName(path: string) =
     error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
     raise error
 
+# ---------------------------------------------------------------------------
+# An endpoint attested from outside a user namespace.
+#
+# A client in a Linux user namespace that maps neither the daemon's account
+# nor its group reads the endpoint as owned by the kernel's overflow ids, so
+# the ordinary check above refuses it. `attestEndpoint` is the half that runs
+# OUTSIDE the namespace, where the ordinary check can be made: it checks the
+# endpoint through a directory descriptor, and returns the attestation and,
+# when asked, an inheritable `O_PATH` descriptor of the socket file. It never
+# returns or leaks a descriptor of the directory: that one is opened
+# close-on-exec and closed before it returns. `attestedTargetFor` is the half
+# that runs INSIDE: when the ordinary check refused the owner or the group,
+# it reads the namespace, the attestation and the socket descriptor, and the
+# pure decision (`runquota_ipc/endpoint_attestation`) says whether the
+# connect may go through that descriptor. The rules and their reasons are in
+# that module.
+# ---------------------------------------------------------------------------
+
+type
+  EndpointAttestResult* = object
+    ## What `attestEndpoint` found.
+    ok*: bool
+    value*: string
+      ## The value of `RUNQUOTA_ENDPOINT_ATTESTED` (`renderAttestation`).
+    descriptor*: int
+      ## The socket's `O_PATH` descriptor, NOT close-on-exec, so a command
+      ## this process executes inherits it; -1 when none was asked for or on
+      ## a refusal. The caller owns it.
+    refusal*: string
+      ## The ordinary check's refusal, when `ok` is false.
+
+when defined(linux):
+  type
+    StatFsBuffer {.importc: "struct statfs", header: "<sys/vfs.h>", final,
+        pure.} = object
+      f_type {.importc: "f_type".}: clong
+
+  proc statfsCall(path: cstring; buffer: var StatFsBuffer): cint {.
+    importc: "statfs", header: "<sys/vfs.h>".}
+  proc openatCall(dirfd: cint; path: cstring; flags: cint): cint {.
+    importc: "openat", header: "<fcntl.h>", varargs.}
+  proc fstatatCall(dirfd: cint; path: cstring; buffer: var Stat;
+                   flags: cint): cint {.importc: "fstatat",
+                   header: "<sys/stat.h>".}
+
+  var
+    oPath {.importc: "O_PATH", header: "<fcntl.h>".}: cint
+    atSymlinkNoFollow {.importc: "AT_SYMLINK_NOFOLLOW",
+      header: "<fcntl.h>".}: cint
+
+  const procSuperMagic = 0x9fa0'i64
+    ## `PROC_SUPER_MAGIC` (`<linux/magic.h>`; statfs(2)).
+
+  proc readProcText(path: string; ok: var bool): string =
+    try:
+      result = readFile(path)
+    except IOError, OSError:
+      ok = false
+
+  proc readNamespaceView*(): NamespaceView =
+    ## This process's `uid_map`, `gid_map` and the kernel's overflow ids.
+    ## `readable` is false when any of them cannot be read or parsed.
+    var ok = true
+    let uidText = readProcText("/proc/self/uid_map", ok)
+    let gidText = readProcText("/proc/self/gid_map", ok)
+    let overflowUid = readProcText("/proc/sys/kernel/overflowuid", ok)
+    let overflowGid = readProcText("/proc/sys/kernel/overflowgid", ok)
+    if not ok:
+      return NamespaceView(readable: false)
+    result.readable = parseIdMap(uidText, result.uidMap) and
+      parseIdMap(gidText, result.gidMap)
+    try:
+      result.overflowUid = int64(parseBiggestInt(overflowUid.strip()))
+      result.overflowGid = int64(parseBiggestInt(overflowGid.strip()))
+    except ValueError:
+      result.readable = false
+
+  proc procFdIsProcfs(): bool =
+    ## Rule 5: `/proc/self/fd` is procfs, so `/proc/self/fd/<n>` names this
+    ## process's descriptor `n` and not a file somebody put there.
+    var buffer: StatFsBuffer
+    statfsCall("/proc/self/fd", buffer) == 0 and
+      int64(buffer.f_type) == procSuperMagic
+
+  proc endpointPathExists(path: string): bool =
+    ## Whether anything is at `path` (`lstat`: a link counts as something).
+    ## Only absence (`ENOENT`, `ENOTDIR`) answers false.
+    var info: Stat
+    if lstat(path.cstring, info) == 0:
+      return true
+    errno != ENOENT and errno != ENOTDIR
+
+  proc observeDescriptor(fd: cint): ObservedSocket =
+    var info: Stat
+    if fd < 0 or fstat(fd, info) != 0:
+      return ObservedSocket(open: false)
+    ObservedSocket(open: true, isSocket: S_ISSOCK(info.st_mode),
+      mode: int(info.st_mode) and 0o7777, ownerUid: int64(info.st_uid),
+      groupGid: int64(info.st_gid), linkCount: uint64(info.st_nlink),
+      device: uint64(info.st_dev), inode: uint64(info.st_ino))
+
+  type AttestedTarget = object
+    verdict: AttestationVerdict
+    connectPath: string
+      ## `/proc/self/fd/<n>` when accepted.
+    ownedFd: cint
+      ## A descriptor this client opened itself and closes after the
+      ## connect; -1 for an inherited one, which is kept for later connects.
+    connection: AttestedConnection
+    message: string
+      ## The refusal when not accepted.
+
+  proc attestedTargetFor(endpoint: Endpoint; policy: RendezvousPolicy;
+                         ordinary: PathTrust;
+                         pathAbsent: bool): AttestedTarget =
+    ## Whether the attestation lets this client connect to an endpoint the
+    ## ordinary check refused, and through which descriptor. Reads only what
+    ## each rule needs, in the rules' order: nothing under `/proc/self/fd` is
+    ## used before `statfs` has shown it is procfs.
+    result = AttestedTarget(ownedFd: -1, message: ordinary.message)
+    var input = AttestationInput(linux: true,
+      ordinaryRefusedIdentity: ordinary.reason in
+        {trustForeignOwner, trustForeignGroup},
+      pathAbsent: pathAbsent,
+      configuredUid: policy.ownerUid, configuredGid: policy.groupGid,
+      endpointPath: endpoint.path,
+      attestation: parseAttestation(getEnv(AttestationEnvVar)),
+      requiredSocketMode: policy.socketMode)
+    if input.attestation.ok and (input.ordinaryRefusedIdentity or
+        (pathAbsent and input.attestation.attestation.hasFd)):
+      input.namespace = readNamespaceView()
+    var fd = cint(-1)
+    var owned = false
+    if attestationGate(input) == avAccepted:
+      input.procIsProcfs = procFdIsProcfs()
+      if input.procIsProcfs:
+        let attestation = input.attestation.attestation
+        if attestation.hasFd:
+          fd = cint(attestation.fd)
+        else:
+          # The path is opened as an object, never followed: a symbolic
+          # link opens as the link, and `fstat` then says it is no socket.
+          fd = posix.open(endpoint.path.cstring,
+            oPath or oNoFollow or O_CLOEXEC)
+          owned = fd >= 0
+        input.socket = observeDescriptor(fd)
+    result.verdict = decideAttestation(input)
+    if result.verdict != avAccepted:
+      if owned:
+        discard posix.close(fd)
+      if recreatedVerdict(result.verdict):
+        result.message = recreatedRefusal(endpoint.path,
+          input.attestation.attestation.inode, input.socket)
+      return
+    result.connectPath = "/proc/self/fd/" & $fd
+    result.ownedFd = if owned: fd else: cint(-1)
+    result.connection = AttestedConnection(used: true,
+      socketPath: endpoint.path, device: input.socket.device,
+      inode: input.socket.inode,
+      descriptor: (if owned: -1 else: int(fd)))
+
+proc attestEndpoint*(endpoint: Endpoint; policy: RendezvousPolicy;
+                     keepDescriptor: bool): EndpointAttestResult =
+  ## The attesting half, run OUTSIDE the namespace: the ordinary check of
+  ## the endpoint's directory and socket, made through a directory
+  ## descriptor opened `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+  ## (`fstat` of it, and `fstatat(dir, <name>, AT_SYMLINK_NOFOLLOW)` of the
+  ## socket), against the policy's owner, group and modes. With
+  ## `keepDescriptor`, the socket is then opened `openat(dir, <name>,
+  ## O_PATH | O_NOFOLLOW)` WITHOUT close-on-exec, and kept only when its
+  ## `fstat` is the inode the check saw. The directory descriptor is closed
+  ## before this returns, on every path. Linux only: elsewhere no client
+  ## reads an endpoint through overflow ids, and this refuses.
+  result = EndpointAttestResult(descriptor: -1)
+  when defined(linux):
+    template refuse(why: string) =
+      return EndpointAttestResult(descriptor: -1, refusal: why)
+    if endpoint.kind != endpointUnixSocket:
+      refuse("runquota endpoint " & endpoint.path &
+        ": only a Unix-socket endpoint can be attested")
+    let path = endpoint.path
+    if not path.startsWith('/') or '\0' in path:
+      refuse("runquota endpoint " & path.escape &
+        ": an attested endpoint must be an absolute path")
+    let slash = path.rfind('/')
+    let name = path[slash + 1 .. ^1]
+    if name.len == 0 or name == "." or name == "..":
+      refuse("runquota endpoint " & path &
+        ": the path does not end in a socket name")
+    let directory = if slash == 0: "/" else: path[0 ..< slash]
+    if policy.scope == rendezvousPrivate:
+      # The private policy's own constraints (an explicit path outside the
+      # host rendezvous, the fixed owner-only modes), checked as a client
+      # checks them.
+      let trust = endpointDirectoryTrust(endpoint, policy)
+      if trust.reason != trustOk:
+        refuse(trust.message)
+    let dirFd = posix.open(directory.cstring,
+      oPath or oDirectory or oNoFollow or O_CLOEXEC)
+    if dirFd < 0:
+      let code = errno
+      if code == ENOENT or code == ENOTDIR:
+        refuse("runquota endpoint directory " & directory &
+          ": does not exist")
+      if code == ELOOP:
+        refuse("runquota endpoint directory " & directory &
+          ": is a symbolic link; refusing to use it as a rendezvous path")
+      refuse("runquota endpoint directory " & directory &
+        ": cannot be inspected (errno " & $code & ")")
+    var socketFd = cint(-1)
+    try:
+      var info: Stat
+      if fstat(dirFd, info) != 0:
+        refuse("runquota endpoint directory " & directory &
+          ": cannot be inspected (errno " & $errno & ")")
+      let dirTrust = judgePathStat(directory, info, wantDirectory = true,
+        requiredMode = policy.directoryMode,
+        expectedOwnerUid = policy.ownerUid, label = "endpoint directory",
+        expectedGroupGid = policy.groupGid)
+      if dirTrust.reason != trustOk:
+        refuse(dirTrust.message)
+      var socketInfo: Stat
+      if fstatatCall(dirFd, name.cstring, socketInfo, atSymlinkNoFollow) != 0:
+        let code = errno
+        if code == ENOENT:
+          refuse("runquota endpoint socket " & path & ": does not exist")
+        refuse("runquota endpoint socket " & path &
+          ": cannot be inspected (errno " & $code & ")")
+      let socketTrust = judgePathStat(path, socketInfo, wantDirectory = false,
+        requiredMode = policy.socketMode, expectedOwnerUid = policy.ownerUid,
+        label = "endpoint socket", expectedGroupGid = policy.groupGid,
+        wantSocket = true)
+      if socketTrust.reason != trustOk:
+        refuse(socketTrust.message)
+      if keepDescriptor:
+        # Inheritable on purpose: this is the descriptor the namespace's
+        # first process is handed. It names the socket file alone.
+        socketFd = openatCall(dirFd, name.cstring, oPath or oNoFollow)
+        if socketFd < 0:
+          refuse("runquota endpoint socket " & path &
+            ": cannot be opened (errno " & $errno & ")")
+        if socketFd <= STDERR_FILENO:
+          # A caller that closed a standard stream gave the socket its
+          # number. The descriptor handed on is always 3 or more, so a
+          # client never reads a standard stream as the socket: move it
+          # (`F_DUPFD` leaves close-on-exec clear on the copy) and close the
+          # low one.
+          let moved = fcntl(socketFd, F_DUPFD, cint(3))
+          discard posix.close(socketFd)
+          socketFd = moved
+          if socketFd < 0:
+            refuse("runquota endpoint socket " & path &
+              ": cannot be moved above the standard streams (errno " &
+              $errno & ")")
+        var opened: Stat
+        if fstat(socketFd, opened) != 0 or not S_ISSOCK(opened.st_mode) or
+            opened.st_dev != socketInfo.st_dev or
+            opened.st_ino != socketInfo.st_ino:
+          discard posix.close(socketFd)
+          socketFd = -1
+          refuse("runquota endpoint socket " & path &
+            ": changed while it was being attested")
+      result = EndpointAttestResult(ok: true, descriptor: int(socketFd),
+        value: renderAttestation(EndpointAttestation(hasFd: keepDescriptor,
+          fd: int(socketFd), path: path, device: uint64(socketInfo.st_dev),
+          inode: uint64(socketInfo.st_ino))))
+    finally:
+      discard posix.close(dirFd)
+  else:
+    discard (endpoint, policy, keepDescriptor)
+    result.refusal = "runquota endpoint attest: attesting an endpoint is " &
+      "Linux-only; only a Linux user namespace reads the endpoint's owner " &
+      "as an overflow id"
+
 when defined(posix):
   proc requireFitsSunPath(path: string) =
     ## Raises `EndpointPathTooLongError` when `path` cannot be put in a
@@ -2281,12 +2610,59 @@ proc connectEndpoint*(endpoint: Endpoint;
       # validates who CONNECTS; this validates the path they connect
       # through, and a client that skipped it would happily hand its
       # requests to a socket another user planted.
-      requireTrustedEndpointDir(endpoint, policy)
+      #
+      # A REFUSAL FOR THE OWNER OR THE GROUP MAY BE ANSWERED BY AN
+      # ATTESTATION (`attestedTargetFor`, Linux only): inside a user
+      # namespace that cannot name the daemon's account, the connect then
+      # goes through the descriptor of the very socket object the
+      # attestation names, and nothing at the path is checked or connected
+      # to. Any other outcome refuses exactly as without an attestation.
+      let directoryTrust = endpointDirectoryTrust(endpoint, policy)
+      var connectPath = endpoint.path
+      var attested = AttestedConnection(descriptor: -1)
+      var ownedFd = cint(-1)
+      # AN ABSENT PATH, WITH A DESCRIPTOR ATTESTED, is served through the
+      # descriptor too: in that form the path is never resolved, so a
+      # sandbox that exposes no socket path still reaches the daemon.
+      # Without one, an absent path stays what it is today: no daemon.
+      when defined(linux):
+        let pathAbsent = directoryTrust.reason == trustMissing or
+          (directoryTrust.reason == trustOk and
+            getEnv(AttestationEnvVar).len > 0 and
+            not endpointPathExists(endpoint.path))
+      else:
+        let pathAbsent = false
+      if directoryTrust.reason notin {trustOk, trustMissing} or pathAbsent:
+        when defined(linux):
+          let target = attestedTargetFor(endpoint, policy, directoryTrust,
+            pathAbsent)
+          if target.verdict == avAccepted:
+            connectPath = target.connectPath
+            attested = target.connection
+            ownedFd = target.ownedFd
+          elif directoryTrust.reason in {trustOk, trustMissing} and
+              not recreatedVerdict(target.verdict):
+            # Absent and not attested by descriptor: connect as today, and
+            # let the connect say there is nothing there.
+            discard
+          else:
+            var error = newException(EndpointTrustError, target.message)
+            error.attestation = target.verdict
+            error.recreated = recreatedVerdict(target.verdict)
+            raise error
+        else:
+          raise newException(EndpointTrustError, directoryTrust.message)
+      defer:
+        when defined(posix):
+          if ownedFd >= 0:
+            discard posix.close(ownedFd)
       when defined(posix):
-        if policy.scope == rendezvousPrivate:
-          let trust = inspectPath(endpoint.path, wantDirectory = false,
-            wantSocket = true, requiredMode = policy.socketMode,
-            expectedOwnerUid = policy.ownerUid, label = "private socket")
+        if policy.scope == rendezvousPrivate and not attested.used:
+          let trust = withoutUnmappedOwnerMatch(inspectPath(endpoint.path,
+            wantDirectory = false, wantSocket = true,
+            requiredMode = policy.socketMode,
+            expectedOwnerUid = policy.ownerUid, label = "private socket"),
+            policy, "private socket")
           if trust.reason notin {trustOk, trustMissing}:
             raise newException(EndpointTrustError, trust.message)
       var socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
@@ -2298,22 +2674,22 @@ proc connectEndpoint*(endpoint: Endpoint;
       setCloseOnExec(cint(socket.getFd()))
       when defined(posix):
         try:
-          requireFitsSunPath(endpoint.path)
+          requireFitsSunPath(connectPath)
         except EndpointPathTooLongError:
           socket.close()
           raise
         if busyBudgetMillis >= 0:
           try:
-            socket.connectUnixWithin(endpoint.path, busyBudgetMillis)
+            socket.connectUnixWithin(connectPath, busyBudgetMillis)
           except CatchableError:
             socket.close()
             raise
         else:
-          socket.connectUnix(endpoint.path)
+          socket.connectUnix(connectPath)
       else:
-        socket.connectUnix(endpoint.path)
-      LocalConnection(kind: endpointUnixSocket, socket: socket,
-          endpoint: endpoint)
+        socket.connectUnix(connectPath)
+      return LocalConnection(kind: endpointUnixSocket, socket: socket,
+          endpoint: endpoint, attested: attested)
   of endpointNamedPipe:
     requireFitsPipeName(endpoint.path)
     when defined(windows):

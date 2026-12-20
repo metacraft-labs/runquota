@@ -25,6 +25,7 @@ import runquota_cli_support/bridge_join
 import runquota_cli_support/sizing_command
 import runquota_cli_support/vm_command
 import runquota_cli_support/expect_growth_command
+import runquota_cli_support/endpoint_command
 import runquota_process/memory_cap_unit
 import runquota_process/cgroup_placement
 import runquota_core/memory_cap
@@ -74,6 +75,7 @@ proc renderUsage*(programName: string): string =
     "    process runs: prints 'granted LEASE', reads '<pid> [<vsock-cid>]' on\n" &
     "    stdin, prints 'started', releases when that process exits\n" &
     ExpectGrowthUsage.replace("  runquota ", "  " & programName & " ") &
+    EndpointUsage.replace("  runquota ", "  " & programName & " ") &
     "  " & programName & " pressure [--group GROUP] [--json]\n" &
     "    build-wait pressure per host, session group, open session and class\n" &
     "    (exit 1 when the daemon cannot be reached or predates it, 2 on bad\n" &
@@ -1261,6 +1263,10 @@ proc runDebugAcquire(args: seq[string]): int =
       return StrictRefusalExitCode
     return runStandaloneAcquire(label, statsKey, command)
   defer: client.close()
+  # `acquire` has no --verbose: the attestation is said under strict mode.
+  let attestedNotice = client.attestationNotice("runquota acquire")
+  if attestedNotice.len > 0 and strictRequested():
+    stderr.writeLine(attestedNotice)
   var session = client.registerSession("runquota acquire", versionString(),
     project, entryPoint)
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
@@ -1947,6 +1953,10 @@ proc runThinApp*(programName: string): int =
         # THE HOST BUDGET FILE: who writes it, and how a running daemon
         # learns it changed.
         return runConfig(args[1 .. ^1])
+      of "endpoint":
+        # An endpoint attested for a user namespace that cannot name the
+        # daemon's account (`runquota_cli_support/endpoint_command`).
+        return runEndpoint(args[1 .. ^1])
       else:
         discard
     except CatchableError as error:

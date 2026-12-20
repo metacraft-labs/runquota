@@ -14,6 +14,7 @@ when defined(windows):
 
 import runquota_core
 import runquota_core/cpu_profile
+import runquota_ipc/endpoint_attestation
 import runquota_core/measurement
 import runquota_host
 when defined(linux):
@@ -170,10 +171,20 @@ when defined(posix):
     proc linuxPipe2(fds: array[0..1, cint]; flags: cint): cint {.
       importc: "pipe2", header: "<unistd.h>".}
 
-    proc closeInheritedRange(): bool =
-      ## One syscall for every descriptor from 3 upwards. Fails with ENOSYS on
-      ## kernels older than 5.9, in which case the caller falls back.
-      rawSyscall(SYS_close_range, cuint(3), cuint(0xFFFF_FFFF'u32), cint(0)) == 0
+    proc closeInheritedRange(keep: cint): bool =
+      ## One syscall for every descriptor from 3 upwards (two around `keep`
+      ## when it is above 2). Fails with ENOSYS on kernels older than 5.9, in
+      ## which case the caller falls back.
+      if keep <= STDERR_FILENO:
+        return rawSyscall(SYS_close_range, cuint(3), cuint(0xFFFF_FFFF'u32),
+          cint(0)) == 0
+      if keep > 3 and rawSyscall(SYS_close_range, cuint(3), cuint(keep - 1),
+          cint(0)) != 0:
+        return false
+      if keep == high(cint):
+        return true
+      rawSyscall(SYS_close_range, cuint(keep + 1), cuint(0xFFFF_FFFF'u32),
+        cint(0)) == 0
 
     # Pre-5.9 kernels need the descriptors enumerated instead, and the numeric
     # scan cannot do that: it is capped, so a launcher holding a descriptor
@@ -209,7 +220,7 @@ when defined(posix):
       # architecture this is being built for, rather than assumed.
       doAssert offsetOf(LinuxDirent64, name) == LinuxDirentNameOffset
 
-    proc closeInheritedByEnumeration(): bool =
+    proc closeInheritedByEnumeration(keep: cint): bool =
       ## Close every descriptor `/proc/self/fd` reports except 0, 1, 2 and the
       ## directory handle used to do the reading. Returns false when `/proc` is
       ## not mounted, so the caller can fall back to the capped numeric scan.
@@ -257,7 +268,8 @@ when defined(posix):
             value = value * 10 + (ord(ch) - ord('0'))
             inc digits
             inc index
-          if digits > 0 and value > STDERR_FILENO and cint(value) != dirFd:
+          if digits > 0 and value > STDERR_FILENO and cint(value) != dirFd and
+              cint(value) != keep:
             discard close(cint(value))
           offset += recordLen
       discard close(dirFd)
@@ -280,7 +292,7 @@ when defined(posix):
         d_namlen {.importc: "d_namlen".}: uint16
         d_name {.importc: "d_name".}: array[1024, char]
 
-    proc closeInheritedByEnumeration(): bool =
+    proc closeInheritedByEnumeration(keep: cint): bool =
       ## Close every descriptor `/dev/fd` reports except 0, 1, 2 and the
       ## directory handle used to do the reading. Returns false if `/dev/fd`
       ## could not be opened at all, so the caller can fall back.
@@ -320,7 +332,8 @@ when defined(posix):
             value = value * 10 + (ord(ch) - ord('0'))
             inc digits
             inc index
-          if digits > 0 and value > STDERR_FILENO and cint(value) != dirFd:
+          if digits > 0 and value > STDERR_FILENO and cint(value) != dirFd and
+              cint(value) != keep:
             discard close(cint(value))
           offset += recordLen
       discard close(dirFd)
@@ -333,11 +346,17 @@ when defined(posix):
     # prototype is the one that is used, and treated as total either way.
     proc closefrom(lowfd: cint) {.importc: "closefrom", header: "<unistd.h>".}
 
-    proc closeInheritedRange(): bool =
-      closefrom(cint(3))
+    proc closeInheritedRange(keep: cint): bool =
+      if keep <= STDERR_FILENO:
+        closefrom(cint(3))
+      else:
+        for fd in 3 ..< int(keep):
+          discard close(cint(fd))
+        if keep < high(cint):
+          closefrom(keep + 1)
       true
 
-  proc closeInheritedByNumber() =
+  proc closeInheritedByNumber(keep: cint) =
     ## Last resort when no enumeration primitive is available. Bounded by
     ## `RLIMIT_NOFILE.rlim_cur` AND by a hard cap, never by `_SC_OPEN_MAX`.
     var maxFd = 1024
@@ -347,27 +366,65 @@ when defined(posix):
     if maxFd > MaxNumericFdScan:
       maxFd = MaxNumericFdScan
     for fd in 3 ..< maxFd:
-      discard close(cint(fd))
+      if cint(fd) != keep:
+        discard close(cint(fd))
 
-  proc closeInheritedChildFds() =
+  proc attestedDescriptorToKeep(childEnv: openArray[string]): cint =
+    ## The descriptor a leased command must inherit although every other one
+    ## above 2 is closed: the socket descriptor named by the
+    ## `RUNQUOTA_ENDPOINT_ATTESTED` the command is given
+    ## (`runquota_ipc/endpoint_attestation`). A client inside a user
+    ## namespace that cannot name the daemon's account reaches the daemon
+    ## only through it, so a launcher between it and that client must pass it
+    ## on. Kept only when ALL of these hold: the variable parses cleanly with
+    ## `fd=<n>`, `fstat(n)` succeeds, it is a SOCKET, and its
+    ## `st_dev:st_ino` are the variable's `sockid`. In every other case (a
+    ## number that names a directory, another socket, or nothing) it is
+    ## closed like every other descriptor. Never duplicated or renumbered:
+    ## the variable names `n`, and is passed on unchanged. -1 when nothing is
+    ## kept. Runs in the parent, before the fork.
+    result = -1
+    let prefix = AttestationEnvVar & "="
+    var value = ""
+    for entry in childEnv:
+      if entry.startsWith(prefix):
+        value = entry[prefix.len .. ^1]
+    let parsed = parseAttestation(value)
+    if not parsed.ok or not parsed.attestation.hasFd:
+      return
+    let fd = cint(parsed.attestation.fd)
+    if fd <= STDERR_FILENO:
+      return
+    var info: Stat
+    if fstat(fd, info) != 0 or not S_ISSOCK(info.st_mode) or
+        uint64(info.st_dev) != parsed.attestation.device or
+        uint64(info.st_ino) != parsed.attestation.inode:
+      return
+    result = fd
+
+  proc closeInheritedChildFds(keep = cint(-1)) =
     ## Backstop, between fork and exec: async-signal-safe calls only.
+    ##
+    ## `keep`, when above 2, is the one inherited descriptor left open: the
+    ## socket descriptor an endpoint attestation names
+    ## (`attestedDescriptorToKeep`), decided in the parent before the fork.
     when defined(linux):
       # One syscall on 5.9 and newer; `/proc/self/fd` on anything older. The
       # capped numeric scan below is reached only when neither is available --
       # a pre-5.9 kernel with no `/proc` mounted -- because it is the only one
       # of the three that can silently miss a descriptor.
-      if closeInheritedRange():
+      if closeInheritedRange(keep):
         return
-      if closeInheritedByEnumeration():
+      if closeInheritedByEnumeration(keep):
         return
     elif defined(freebsd) or defined(netbsd) or defined(openbsd) or
          defined(dragonfly) or defined(solaris):
-      if closeInheritedRange():
+      if closeInheritedRange(keep):
         return
     elif defined(macosx):
-      if closeInheritedByEnumeration():
+      if closeInheritedByEnumeration(keep):
         return
-    closeInheritedByNumber()
+    closeInheritedByNumber(keep)
 
   proc createControlPipe(fds: var array[0..1, cint]): bool =
     ## Create a pipe whose ends are close-on-exec from birth, so neither end
@@ -2177,6 +2234,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     let execFailureText = execFailurePrefix(program, spec.argv, childEnv)
     let ignoreInterrupt = inheritedIgnored(SIGINT)
     let ignoreQuit = inheritedIgnored(SIGQUIT)
+    let keepAttested = attestedDescriptorToKeep(childEnv)
 
     var stdoutPipe = [cint(-1), cint(-1)]
     var stderrPipe = [cint(-1), cint(-1)]
@@ -2491,7 +2549,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         discard dup2(stderrPipe[1], STDERR_FILENO)
         discard close(stdoutPipe[1])
         discard close(stderrPipe[1])
-      closeInheritedChildFds()
+      closeInheritedChildFds(keepAttested)
       discard execve(cstring(program), argv, envp)
       if errno == ENOEXEC:
         discard execve(cstring(ExecShellPath), shellArgvC, envp)
