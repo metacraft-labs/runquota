@@ -1386,6 +1386,39 @@ when defined(posix):
       if within(denied.resolvedParent): true
       else: raise
 
+when defined(linux):
+  proc ownUidIsUnmappedOverflow*(uid: int64): bool =
+    ## Whether `uid` is the kernel's overflow uid and no inside range of
+    ## `/proc/self/uid_map` covers it (false when `/proc` cannot be read).
+    try:
+      let overflow = int64(parseBiggestInt(
+        readFile("/proc/sys/kernel/overflowuid").strip()))
+      var map: seq[IdRange]
+      if not parseIdMap(readFile("/proc/self/uid_map"), map):
+        return false
+      unmappedId(uid, overflow, map)
+    except CatchableError:
+      false
+
+proc withoutUnmappedOwnerMatch(trust: PathTrust; policy: RendezvousPolicy;
+                               label: string): PathTrust =
+  ## Owner trust requires a mapped own uid: with an unmapped one
+  ## (`ownUidIsUnmappedOverflow`) an owner match is refused unless attested.
+  result = trust
+  when defined(linux):
+    if policy.scope == rendezvousPrivate and
+        trust.reason notin {trustMissing, trustUnreadable, trustWrongType} and
+        trust.ownerUid == policy.ownerUid and
+        ownUidIsUnmappedOverflow(policy.ownerUid):
+      result.reason = trustForeignOwner
+      result.message = "runquota " & label & " " & trust.path &
+        ": refusing a path owned by uid " & $trust.ownerUid & " with mode " &
+        modeText(trust.mode) & "; this process's own uid " &
+        $policy.ownerUid & " is the overflow uid of a user namespace that " &
+        "does not map it, so an owner match names no account"
+  else:
+    discard (policy, label)
+
 proc endpointDirectoryTrust*(endpoint: Endpoint;
                              policy = rendezvousPolicy()): PathTrust =
   ## Whether the directory the endpoint's socket lives in may be used.
@@ -1430,11 +1463,11 @@ proc endpointDirectoryTrust*(endpoint: Endpoint;
           return PathTrust(reason: trustUnreadable, path: endpoint.path,
             message: "runquota private endpoint directory cannot be resolved: " &
               error.msg)
-      inspectPath(directory, wantDirectory = true,
+      withoutUnmappedOwnerMatch(inspectPath(directory, wantDirectory = true,
         requiredMode = policy.directoryMode,
         expectedOwnerUid = policy.ownerUid,
         label = "endpoint directory",
-        expectedGroupGid = policy.groupGid)
+        expectedGroupGid = policy.groupGid), policy, "endpoint directory")
     else:
       PathTrust(reason: trustOk, path: "", mode: -1, ownerUid: -1,
                 groupGid: -1, message: "")
@@ -2612,9 +2645,11 @@ proc connectEndpoint*(endpoint: Endpoint;
             discard posix.close(ownedFd)
       when defined(posix):
         if policy.scope == rendezvousPrivate and not attested.used:
-          let trust = inspectPath(endpoint.path, wantDirectory = false,
-            wantSocket = true, requiredMode = policy.socketMode,
-            expectedOwnerUid = policy.ownerUid, label = "private socket")
+          let trust = withoutUnmappedOwnerMatch(inspectPath(endpoint.path,
+            wantDirectory = false, wantSocket = true,
+            requiredMode = policy.socketMode,
+            expectedOwnerUid = policy.ownerUid, label = "private socket"),
+            policy, "private socket")
           if trust.reason notin {trustOk, trustMissing}:
             raise newException(EndpointTrustError, trust.message)
       var socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
