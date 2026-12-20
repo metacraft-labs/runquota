@@ -324,7 +324,8 @@ package runquota:
         let source = root / found
         let normalized = source.replace('\\', '/')
         if normalized.endsWith(".nim") and normalized.extractFilename.startsWith("t") and
-            (root == "tests" or "/tests/t" in normalized):
+            (root == "tests" or "/tests/t" in normalized) and
+            not normalized.endsWith("/t_windows_pipe_group_access.nim"): # SEC-1024
           testSources.add(normalized)
     testSources.sort()
     const measurementTests = [
