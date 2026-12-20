@@ -43,7 +43,7 @@ repos:
   # retroactively fail anything here. `--enforce-all` is deliberately not
   # passed to the first, and must not be added to "tighten" it.
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
     hooks:
       # 1024 KB passed explicitly because UPSTREAM'S DEFAULT IS 500 KB;
       # dropping the argument silently halves the ceiling.
@@ -73,6 +73,16 @@ repos:
       - id: detect-secrets
         args: ["--no-verify", "--baseline", ".secrets.baseline"]
         exclude: ^\.pre-commit-config\.yaml$
+        # detect-secrets' own PyPI dependencies, pinned exactly so the hook's
+        # environment does not change between installs. Both entries carry the
+        # same list (keep the two identical), so they share one environment.
+        additional_dependencies:
+          - PyYAML==6.0.5
+          - requests==2.34.2
+          - certifi==2026.11.20
+          - charset-normalizer==3.5.3
+          - idna==3.22
+          - urllib3==2.8.1
       # This file only: its `rev:` lines are 40-hex commit ids, which the
       # hex-entropy detector flags. Exclude exactly such a line whose comment,
       # if any, is a short version tag; any other comment is still scanned.
@@ -83,6 +93,13 @@ repos:
         alias: detect-secrets-pins
         name: Detect secrets (.pre-commit-config.yaml)
         files: ^\.pre-commit-config\.yaml$
+        additional_dependencies:
+          - PyYAML==6.0.5
+          - requests==2.34.2
+          - certifi==2026.11.20
+          - charset-normalizer==3.5.3
+          - idna==3.22
+          - urllib3==2.8.1
         args:
           - --no-verify
           - --plugin
