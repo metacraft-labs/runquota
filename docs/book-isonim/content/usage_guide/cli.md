@@ -1078,8 +1078,11 @@ namespaces as a restart of them.
 
 **Launchers pass the descriptor on.** `runquota run`, `acquire -- CMD` and
 `jobserver` close every descriptor above 2 in the command they start except
-the attested one: kept only when it is open, is a socket, and has the
-attested `st_dev:st_ino`.
+the attested one: kept only when it is open, is a socket, was opened
+`O_PATH` (as the verb opens it, so it can name the socket but neither accept
+nor carry traffic), and has the attested `st_dev:st_ino`. Anything else,
+including a listening or connected socket, is closed, and on a platform
+without `O_PATH` nothing is kept.
 
 **A private endpoint in such a namespace.** Under
 `RUNQUOTA_ENDPOINT_SCOPE=private` the owner is the process's own uid. A

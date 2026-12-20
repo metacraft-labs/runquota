@@ -369,6 +369,9 @@ when defined(posix):
       if cint(fd) != keep:
         discard close(cint(fd))
 
+  when defined(linux):
+    var oPathFlag {.importc: "O_PATH", header: "<fcntl.h>".}: cint
+
   proc attestedDescriptorToKeep(childEnv: openArray[string]): cint =
     ## The descriptor a leased command must inherit although every other one
     ## above 2 is closed: the socket descriptor named by the
@@ -377,12 +380,17 @@ when defined(posix):
     ## namespace that cannot name the daemon's account reaches the daemon
     ## only through it, so a launcher between it and that client must pass it
     ## on. Kept only when ALL of these hold: the variable parses cleanly with
-    ## `fd=<n>`, `fstat(n)` succeeds, it is a SOCKET, and its
-    ## `st_dev:st_ino` are the variable's `sockid`. In every other case (a
-    ## number that names a directory, another socket, or nothing) it is
-    ## closed like every other descriptor. Never duplicated or renumbered:
-    ## the variable names `n`, and is passed on unchanged. -1 when nothing is
-    ## kept. Runs in the parent, before the fork.
+    ## `fd=<n>`, `n` is above 2, `fstat(n)` succeeds, it is a SOCKET, its
+    ## `st_dev:st_ino` are the variable's `sockid`, and it was opened
+    ## `O_PATH` (`fcntl(n, F_GETFL)`), which is how `runquota endpoint attest
+    ## --fd` opens it: such a descriptor names the socket and can neither
+    ## accept nor carry traffic, where a listening or connected socket with a
+    ## matching `sockid` (its own) could. `O_PATH` is Linux's, so elsewhere
+    ## nothing is kept. In every other case (a number that names a directory,
+    ## another socket, a socket not opened `O_PATH`, or nothing) it is closed
+    ## like every other descriptor: the check fails closed. Never duplicated
+    ## or renumbered: the variable names `n`, and is passed on unchanged. -1
+    ## when nothing is kept. Runs in the parent, before the fork.
     result = -1
     let prefix = AttestationEnvVar & "="
     var value = ""
@@ -399,6 +407,12 @@ when defined(posix):
     if fstat(fd, info) != 0 or not S_ISSOCK(info.st_mode) or
         uint64(info.st_dev) != parsed.attestation.device or
         uint64(info.st_ino) != parsed.attestation.inode:
+      return
+    when defined(linux):
+      let flags = fcntl(fd, F_GETFL)
+      if flags == -1 or (flags and oPathFlag) != oPathFlag:
+        return
+    else:
       return
     result = fd
 

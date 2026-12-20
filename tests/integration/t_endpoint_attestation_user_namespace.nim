@@ -717,6 +717,62 @@ else:
         check ("var=fd=" & $socketFd & ";path=" & socketPath & ";sockid=" &
           $device & ":" & $(inode + 1)) in mismatched.output
 
+      test "a launcher keeps no attested socket descriptor that is not O_PATH":
+        # Every other check passes: the descriptor is a socket, above 2, and
+        # the variable's sockid is that descriptor's own `st_dev:st_ino`.
+        # What `runquota endpoint attest --fd` hands on is an O_PATH
+        # descriptor of the socket file, which can name the socket and do
+        # nothing else with it; a listening or a connected socket can accept
+        # or carry traffic, so neither may pass through the launcher.
+        let launcher = @[cliPath(), "run", "--width", "1", "--",
+          getAppFilename()]
+        let listenPath = root / "l.sock"
+        var listener = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+        listener.bindUnix(listenPath)
+        listener.listen()
+        var connected = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+        connected.connectUnix(listenPath)
+        var cases: seq[tuple[label: string; fd: cint; direct, ran: Ran]]
+        var viaVerb: Ran
+        try:
+          for (label, fd) in [("listening", cint(listener.getFd)),
+                              ("connected", cint(connected.getFd))]:
+            # Nim opens sockets close-on-exec; clear it, so the descriptor
+            # reaches the launcher and only the launcher can drop it.
+            discard fcntl(fd, F_SETFD, 0)
+            var info: Stat
+            discard fstat(fd, info)
+            let probe = withEnv({ProbeEnvVar: "fds",
+              AttestedVar: "fd=" & $fd & ";path=" & socketPath & ";sockid=" &
+                $uint64(info.st_dev) & ":" & $uint64(info.st_ino)})
+            cases.add (label, fd, runSplit(@[getAppFilename()], probe),
+              runSplit(launcher, probe))
+          # Negative control: the O_PATH descriptor the verb hands on IS kept.
+          viaVerb = runSplit(attestFd(launcher), withEnv({ProbeEnvVar: "fds"}))
+        finally:
+          connected.close()
+          listener.close()
+          removeFile(listenPath)
+        check cases.len == 2
+        for c in cases:
+          checkpoint c.label & ", without a launcher: " & report(c.direct)
+          checkpoint c.label & ", through the launcher: " & report(c.ran)
+          # The descriptor is inheritable: without a launcher the probe has it.
+          check ($c.fd & " socket inherited") in c.direct.output
+          check c.ran.code == 0
+          check ($c.fd & " socket") notin c.ran.output
+          # The variable reaches the command unchanged.
+          check ("var=fd=" & $c.fd & ";path=" & socketPath & ";") in
+            c.ran.output
+        checkpoint "through the verb: " & report(viaVerb)
+        check viaVerb.code == 0
+        var verbFd = ""
+        for line in viaVerb.output.splitLines():
+          if line.startsWith("var=fd="):
+            verbFd = line["var=fd=".len .. ^1].split(';')[0]
+        check verbFd.len > 0
+        check (verbFd & " socket inherited") in viaVerb.output
+
       test "a sandbox that exposes no socket path is served through the descriptor":
         whenNamespaces:
           # The scratch root, endpoint directory and all, hidden under an
