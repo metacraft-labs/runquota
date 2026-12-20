@@ -1329,9 +1329,15 @@ proc sessionGroupFromEnvironment*(): SessionGroupDeclaration =
     except ValueError:
       discard
 
+proc supportsRunAttribution*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a session's attribution block
+  ## (`RunAttributionMinor`).
+  client.capabilities.protocolMinor >= RunAttributionMinor
+
 proc registerSession*(client: var RunQuotaClient; name, version: string;
                       group: SessionGroupDeclaration;
-                      project = ""; entryPoint = ""): RunQuotaSession =
+                      project = ""; entryPoint = "";
+                      attribution = RunAttribution()): RunQuotaSession =
   ## Register a session in `group` (`sessionGroupFromEnvironment` for the one
   ## the launcher exported; a declaration with an empty name for the user's
   ## interactive group).
@@ -1354,8 +1360,19 @@ proc registerSession*(client: var RunQuotaClient; name, version: string;
       client.lastDiagnostic = diagnostic(diagInvalidArgument,
         "invalid class " & ClassEnvVar & ": " & problem)
       raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  # AN ATTRIBUTION THE DAEMON WOULD REFUSE IS REFUSED HERE, as a group name
+  # is: the daemon would refuse the whole registration over it.
+  let attributionRefusal = attributionProblem(attribution)
+  if attributionRefusal.len > 0:
+    client.lastDiagnostic = diagnostic(diagInvalidArgument,
+      "invalid run attribution: " & attributionRefusal)
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
   var msg = RegisterSessionMessage(name: name, version: version,
       metadata: metadataNone())
+  # A DAEMON THAT PREDATES ATTRIBUTION IS SENT NONE (it would refuse the
+  # block); its run's workspace, commit and branch stay NULL, as they were.
+  if client.supportsRunAttribution():
+    msg.attribution = attribution
   if client.supportsSessionGroups():
     msg.group = group
     # A DAEMON THAT PREDATES CLASSES IS SENT NONE (it would refuse the
@@ -1398,13 +1415,14 @@ proc registerSession*(client: var RunQuotaClient; name, version: string;
     groupName: groupName, declaredGroupPriority: declared)
 
 proc registerSession*(client: var RunQuotaClient; name,
-    version: string; project = ""; entryPoint = ""): RunQuotaSession =
+    version: string; project = ""; entryPoint = "";
+    attribution = RunAttribution()): RunQuotaSession =
   ## Register a session in the group the launcher exported
   ## (`RUNQUOTA_SESSION`), or the user's interactive group when it exported
   ## none. ``project`` / ``entryPoint`` override `RUNQUOTA_PROJECT` /
   ## `RUNQUOTA_ENTRY_POINT`.
   client.registerSession(name, version, sessionGroupFromEnvironment(),
-    project, entryPoint)
+    project, entryPoint, attribution)
 
 proc updateSessionGroup*(client: var RunQuotaClient;
                          update: UpdateSessionGroupMessage):
@@ -2483,6 +2501,14 @@ proc declareExtension*(session: var RunQuotaSession;
   if ladderRefusal(extensionId, steps, version).len > 0:
     return "refused-format"
   let daemonMinor = session.client[].capabilities.protocolMinor
+  if hasRunTable(steps, version) and daemonMinor < RunExtensionMinor:
+    # A RUN-KEYED TABLE IS NOTHING AN OLDER DAEMON CAN STORE: it would
+    # refuse kind 5, and the DDL composed for it names no execution, which
+    # an older store's shape gate refuses. Nothing is sent.
+    session.client[].lastDiagnostic = diagnostic(diagProtocol,
+      "the ladder creates a run-keyed table, which the daemon's protocol " &
+      "minor " & $daemonMinor & " predates (" & $RunExtensionMinor & ")")
+    return "refused-unstorable-version"
   if hasReleases(steps, version) and daemonMinor < LadderReleaseMinor:
     session.client[].lastDiagnostic = diagnostic(diagProtocol,
       "the ladder releases a column, which the daemon's protocol minor " &
@@ -2549,6 +2575,41 @@ proc recordExtensionRow*(session: var RunQuotaSession; leaseId: uint64;
     session.client[].connection.sendFrame(
       encodeFrame(rqExtensionRow, FrameFlagRequest, requestId,
         encodeExtensionRow(msg)))
+  except CatchableError:
+    discard
+
+proc supportsRunExtensions*(client: RunQuotaClient): bool =
+  ## Whether the daemon understands run-keyed extensions
+  ## (`RunExtensionMinor`).
+  client.capabilities.protocolMinor >= RunExtensionMinor
+
+proc recordRunExtensionRow*(session: var RunQuotaSession; rowIndex: uint32;
+                            extensionId: string; schemaVersion: int64;
+                            columns: openArray[string];
+                            values: openArray[ExtensionCellWire]) =
+  ## Attach one row of a RUN-KEYED extension to the run this session
+  ## registered. ``rowIndex`` numbers the row within the run; with the run
+  ## it is the row's key, so a second row with the same index is the same
+  ## row and is ignored by the store.
+  ##
+  ## One buffered write and no round trip, silent on a dead connection,
+  ## exactly like ``recordExtensionRow``. Sent to no daemon below
+  ## `RunExtensionMinor`, which would not know the message.
+  if session.client.isNil or not session.client[].supportsRunExtensions():
+    return
+  let msg = RunExtensionRowMessage(
+    sessionId: session.id,
+    rowIndex: rowIndex,
+    extensionId: extensionId,
+    schemaVersion: uint32(max(0'i64, schemaVersion)),
+    columns: @columns,
+    values: @values)
+  inc session.client[].nextRequestId
+  let requestId = session.client[].nextRequestId
+  try:
+    session.client[].connection.sendFrame(
+      encodeFrame(rqRunExtensionRow, FrameFlagRequest, requestId,
+        encodeRunExtensionRow(msg)))
   except CatchableError:
     discard
 

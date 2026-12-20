@@ -32,6 +32,22 @@ export peer_namespaces
 export owners
 export crash_recovery
 
+const
+  MaxRunExtensionRowsPerRun* = 1_048_576
+    ## The most RUN-KEYED extension rows (`RunExtensionRow`) the daemon
+    ## queues for one run, over every extension. A run is never pruned
+    ## (Observation Store § Retention), so its rows live as long as the
+    ## store; without a cap one session could write 2^32 row indexes into
+    ## its run and grow the store without bound. A row past the cap is
+    ## refused and counted (`run_extension_rows_capped`), and charged to
+    ## the run as a loss. Sized well above one row per distinct action of
+    ## a large build.
+  MaxRunExtensionRowsPerRunExtension* = 262_144
+    ## The most rows of ONE run-keyed extension the daemon queues for one
+    ## run, so that one extension cannot take the whole run's allowance.
+    ## Refused and counted as the per-run cap is.
+
+
 type
   LibraryInfo* = object
     name*: string
@@ -416,6 +432,10 @@ type
     entryPoint*: string
       ## Sizing declarations from `RegisterSession` (`SizingMinor`); empty
       ## when none was made. Written into the session's `runs` row.
+    attribution*: RunAttribution
+      ## What the session stated its run was built from
+      ## (`RunAttributionMinor`); each field empty when not stated.
+      ## Written into the session's `runs` row, NULL for an empty field.
 
   SessionGroupRow* = object
     ## A session group: every session that named it (or, for the per-user
@@ -868,6 +888,14 @@ type
       ## (a higher `grantSeq`) is already in `grantedBytes`, so it is left
       ## out of the untouched memory, which would count it twice.
 
+  RunExtensionRowTally* = object
+    ## The run-keyed rows one run has had queued, in all and per extension
+    ## id (`MaxRunExtensionRowsPerRun`, `MaxRunExtensionRowsPerRunExtension`).
+    ## A repeated row index counts again: the daemon does not know whether
+    ## the store will ignore it.
+    total*: int
+    perExtension*: Table[string, int]
+
   PressureFileCache* = object
     path*: string
     mtimeUnix*: int64
@@ -1002,6 +1030,20 @@ type
       ## execution has been evicted, or a row the store would not admit.
       ## Counted rather than reported, because the message is one-way and
       ## a reply is the round trip it exists to avoid.
+    observationRunExtensionRowsCapped*: uint64
+      ## Run-keyed extension rows refused because their run already had
+      ## ``runExtensionRowCapPerRun`` of them, or
+      ## ``runExtensionRowCapPerExtension`` of that extension's. Also
+      ## counted in ``observationExtensionRowsRefused``.
+    observationRunExtensionRowTally*: Table[uint64, RunExtensionRowTally]
+      ## Session id to the run-keyed rows its run has had queued, for the
+      ## caps above. Forgotten when the run ends (``endObservationRun``):
+      ## nothing of the run can be recorded after it.
+    runExtensionRowCapPerRun*: int
+      ## ``MaxRunExtensionRowsPerRun``, or lower under the test knob.
+    runExtensionRowCapPerExtension*: int
+      ## ``MaxRunExtensionRowsPerRunExtension``, or lower under the test
+      ## knob.
     observationsAccepted*: uint64
       ## In-flight ``LeaseObservation`` reports folded into ``self_*``.
     pressureReportsRefused*: uint64

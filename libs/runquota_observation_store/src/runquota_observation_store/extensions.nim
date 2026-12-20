@@ -57,6 +57,11 @@ const
     ## The two columns an extension table MUST be keyed on, and the ONLY
     ## column names this module is allowed to write down. They are the
     ## join to the spine, not extension payload.
+  keyRunColumn* = "run_id"
+  keyRowIndexColumn* = "row_index"
+    ## The key of a RUN-KEYED extension table after ``host_id``
+    ## (``runquota_ladder.createRunTable``): its join to ``runs``, and the
+    ## row's index within the run.
 
   maxIdentifierLength* = 64
 
@@ -136,6 +141,15 @@ type
     columns*: seq[string]
     values*: seq[ExtensionValue]
 
+  RunExtensionRow* = object
+    ## One row of a RUN-KEYED extension table: the run's key, the row's
+    ## index within the run, and a payload the caller names.
+    hostId*: string
+    runId*: string
+    rowIndex*: int64
+    columns*: seq[string]
+    values*: seq[ExtensionValue]
+
   DoomedKind* = enum
     dkStartedBefore = "started-before"
     dkBeyondNewest = "beyond-newest"
@@ -209,6 +223,31 @@ proc isStorableIdentifier*(name: string): bool =
 # source that builds it.
 # ---------------------------------------------------------------------------
 
+proc isRunKeyed*(row: ExtensionRegistryRow): bool =
+  ## Whether the registered extension's table is keyed on the run. Only a
+  ## data-form ladder can create one, so it is read from the recorded
+  ## ladder; an extension with none is execution-keyed.
+  ladderIsRunKeyed(row.ladder)
+
+proc extensionKeyOf*(runKeyed: bool): seq[string] =
+  ## The key columns of a table of this shape, in key order.
+  if runKeyed: @[keyHostColumn, keyRunColumn, keyRowIndexColumn]
+  else: @[keyHostColumn, keyExecutionColumn]
+
+proc runExtensionShapeGate*(tableName: string): string =
+  ## ``extensionShapeGate`` for a run-keyed table: keyed on the run's key
+  ## and the row index, with a foreign key to ``runs``.
+  let quoted = encodeText(tableName)
+  "create temp table rq_extension_shape_gate (ok integer constraint " &
+    extensionShapeConstraint & " check (ok = 1));\n" &
+  "insert into rq_extension_shape_gate select case when (select count(*) " &
+    "from pragma_table_info(" & quoted & ") where name in (" &
+    encodeText(keyHostColumn) & ", " & encodeText(keyRunColumn) & ", " &
+    encodeText(keyRowIndexColumn) & ") and pk > 0) = 3 then 1 else 0 end;\n" &
+  "insert into rq_extension_shape_gate select case when (select " &
+    "count(distinct id) from pragma_foreign_key_list(" & quoted &
+    ") where \"table\" = 'runs') >= 1 then 1 else 0 end;\n"
+
 proc extensionShapeGate*(tableName: string): string =
   ## SQL that ABORTS unless ``tableName`` has the shape the specification
   ## requires: keyed on the two spine key columns, with a foreign key to
@@ -258,6 +297,22 @@ proc extensionInsertStatement*(tableName: string; row: ExtensionRow): string =
     marks.add("?")
   encodeBound(bound("insert into " & tableName & " (" & columns.join(", ") &
     ") values (" & marks.join(", ") & ")", values))
+
+proc runExtensionInsertStatement*(tableName: string;
+                                  row: RunExtensionRow): string =
+  ## ``extensionInsertStatement`` for a run-keyed table. ``or ignore``: the
+  ## run and the index are the row's key, so a row sent twice is the same
+  ## row, written once.
+  var columns = @[keyHostColumn, keyRunColumn, keyRowIndexColumn]
+  var values = @[sqlText(row.hostId), sqlText(row.runId),
+    sqlInt(row.rowIndex)]
+  var marks = @["?", "?", "?"]
+  for i, name in row.columns:
+    columns.add(name)
+    values.add(boundValue(row.values[i]))
+    marks.add("?")
+  encodeBound(bound("insert or ignore into " & tableName & " (" &
+    columns.join(", ") & ") values (" & marks.join(", ") & ")", values))
 
 proc startedBefore*(cutoffUnixMillis: int64): DoomedExecutions =
   DoomedExecutions(kind: dkStartedBefore, cutoffUnixMillis: cutoffUnixMillis)
@@ -553,7 +608,9 @@ proc declareExtension*(store: ObservationStore;
       return eoRefusedFormat
     let guarded = composeSteps(declaration.extensionId, declaration.steps, 0,
       int(declaration.schemaVersion)).join("\n")
-    var after = extensionShapeGate(tableName)
+    var after =
+      if isRunKeyed(declaration.steps): runExtensionShapeGate(tableName)
+      else: extensionShapeGate(tableName)
     let ladder = declaration.declaredLadder(declaration.schemaVersion)
     after.add("insert into extension_registry (extension_id, schema_version, " &
       "owner, table_name, registered_at_unix_millis, ladder, ladder_digest) " &
@@ -660,7 +717,8 @@ proc declareExtension*(store: ObservationStore;
     else: "ladder = x'" & registered.ladder.toHex() & "'") &
     ";\n")
   after.add(recordLadderStatement(declaration.extensionId, ladder))
-  after.add(extensionShapeGate(tableName))
+  after.add(if isRunKeyed(declaration.steps): runExtensionShapeGate(tableName)
+    else: extensionShapeGate(tableName))
   after.add("commit;\n")
   if not store.executeDeclaration(guarded, after, tableName):
     return store.declarationFailure()
@@ -727,10 +785,41 @@ proc admitExtensionRow*(store: ObservationStore;
   let existing = store.knownExtensionRegistryEntry(declaration.extensionId)
   if existing.isNone:
     return (ewNotRegistered, "")
+  # A ROW OF THE OTHER SHAPE: an execution's row has no run key to put in a
+  # run-keyed table.
+  if existing.get.isRunKeyed:
+    return (ewRefusedRow, "")
   if declaration.schemaVersion > existing.get.schemaVersion:
     return (ewRefusedUnstorableVersion, "")
   let tableName = extensionTableName(declaration.extensionId)
   (ewWritten, extensionInsertStatement(tableName, row))
+
+proc admitRunExtensionRow*(store: ObservationStore;
+                           declaration: ExtensionDeclaration;
+                           row: RunExtensionRow):
+    tuple[outcome: ExtensionWrite; statement: string] =
+  ## ``admitExtensionRow`` for a run-keyed extension: the same checks, in
+  ## the same order, and the table must be run-keyed.
+  if not store.captureEnabled:
+    return (ewUnavailable, "")
+  if not isStorableIdentifier(declaration.extensionId):
+    return (ewRefusedRow, "")
+  if row.columns.len != row.values.len or row.rowIndex < 0 or
+      row.runId.len == 0:
+    return (ewRefusedRow, "")
+  for name in row.columns:
+    if not isStorableIdentifier(name) or name in [keyHostColumn,
+        keyExecutionColumn, keyRunColumn, keyRowIndexColumn]:
+      return (ewRefusedRow, "")
+  let existing = store.knownExtensionRegistryEntry(declaration.extensionId)
+  if existing.isNone:
+    return (ewNotRegistered, "")
+  if not existing.get.isRunKeyed:
+    return (ewRefusedRow, "")
+  if declaration.schemaVersion > existing.get.schemaVersion:
+    return (ewRefusedUnstorableVersion, "")
+  (ewWritten, runExtensionInsertStatement(
+    extensionTableName(declaration.extensionId), row))
 
 proc insertExtensionRow*(store: ObservationStore;
                          declaration: ExtensionDeclaration;
@@ -763,9 +852,11 @@ proc readExtensionColumns*(store: ObservationStore; extensionId: string;
     selected.add(selectText(name))
   if selected.len == 0:
     return @[]
+  let entry = store.extensionRegistryEntry(extensionId)
+  let order = extensionKeyOf(entry.isSome and entry.get.isRunKeyed)
   for row in store.runQuery("select " & selected.join(" || '|' || ") &
       " from " & extensionTableName(extensionId) & " order by " &
-      keyHostColumn & ", " & keyExecutionColumn & ";"):
+      order.join(", ") & ";"):
     var decoded: seq[string] = @[]
     for field in row:
       decoded.add(if field.isNullField: nullMarker else: decodeText(field))
@@ -822,11 +913,17 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
   # Discover registered tables together. Missing extension tables remain
   # absent from the cascade, without a SQLite process per existence check.
   inc store.registryReads
+  # ONLY EXECUTION-KEYED TABLES: a run-keyed table has no execution to
+  # cascade from, and runs are never pruned (§ Retention), so its rows
+  # live as long as their run. Told by the table's columns, which is how
+  # the shape gate tells them too.
   let registry = runSqlite(store.path,
     "select " & selectText("r.extension_id") &
     " from extension_registry r join sqlite_master m on m.type = 'table' " &
     "and m.name = " & encodeText(extensionTablePrefix) &
-    " || r.extension_id order by r.extension_id;")
+    " || r.extension_id where exists (select 1 from pragma_table_info(m.name) " &
+    "where name = " & encodeText(keyExecutionColumn) & ") " &
+    "order by r.extension_id;")
   if not registry.ok:
     result.detail = "retention registry could not be read: " &
         registry.error.strip()

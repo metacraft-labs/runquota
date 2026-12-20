@@ -1026,6 +1026,38 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # uncontended duration (`t_lease_live_before_capture_is_sampled`).
   setAmbientLiveLeaseCount(int(daemon.activeLeaseCount))
 
+when defined(runquotaTestKnobs):
+  const RunExtensionRowCapsTestVar = "RUNQUOTA_TEST_RUN_EXTENSION_ROW_CAPS"
+    ## Test-only, and compiled only into a test build (`-d:runquotaTestKnobs`,
+    ## which `scripts/run_tests.sh` asks `scripts/build_apps.sh` for):
+    ## `PER_RUN,PER_RUN_PER_EXTENSION`, caps on a run's run-keyed rows the
+    ## daemon takes instead of `MaxRunExtensionRowsPerRun` and
+    ## `MaxRunExtensionRowsPerRunExtension` when they are lower, so a test
+    ## can reach them without writing a million rows. Said on stderr when
+    ## applied; a shipped binary ignores it.
+
+  proc applyRunExtensionRowCapsTestKnob(daemon: var RunQuotaDaemon) =
+    let text = getEnv(RunExtensionRowCapsTestVar).strip()
+    if text.len == 0:
+      return
+    try:
+      let parts = text.split(',')
+      if parts.len != 2:
+        raise newException(ValueError, "not two caps")
+      let perRun = parseInt(parts[0].strip())
+      let perExtension = parseInt(parts[1].strip())
+      if perRun < 1 or perExtension < 1:
+        raise newException(ValueError, "out of range")
+      daemon.runExtensionRowCapPerRun =
+        min(perRun, MaxRunExtensionRowsPerRun)
+      daemon.runExtensionRowCapPerExtension =
+        min(perExtension, MaxRunExtensionRowsPerRunExtension)
+      stderr.writeLine("runquotad: test knob " & RunExtensionRowCapsTestVar &
+        "=" & text & " applied")
+    except ValueError:
+      stderr.writeLine("runquotad: test knob " & RunExtensionRowCapsTestVar &
+        "=" & text & " ignored: not two positive row counts")
+
 proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   ## ``deferCapture`` leaves the observation store UNOPENED (``ssVerifying``,
   ## capture off) for the caller to open with ``openCapture`` and hand over
@@ -1080,6 +1112,10 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationRunsOwed: initTable[string, string](),
     observationRunOwners: initTable[string, Option[int64]](),
     observationRunLosses: initTable[uint64, int64](),
+    observationRunExtensionRowTally:
+      initTable[uint64, RunExtensionRowTally](),
+    runExtensionRowCapPerRun: MaxRunExtensionRowsPerRun,
+    runExtensionRowCapPerExtension: MaxRunExtensionRowsPerRunExtension,
     observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
     observationsRejected: 0'u64,
@@ -1094,6 +1130,8 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     runId: newRunId(),
     leaseFile: LeaseFile(state: lfsOff)
   )
+  when defined(runquotaTestKnobs):
+    result.applyRunExtensionRowCapsTestKnob()
   # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
   # a private-scope daemon), and the total, read once.
   block:
@@ -4858,6 +4896,10 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"extension_rows\":" & $daemon.observationExtensionRows & "," &
     "\"extension_rows_refused\":" &
       $daemon.observationExtensionRowsRefused & "," &
+    # Of those, the run-keyed rows refused for their run's caps
+    # (`MaxRunExtensionRowsPerRun`, `MaxRunExtensionRowsPerRunExtension`).
+    "\"run_extension_rows_capped\":" &
+      $daemon.observationRunExtensionRowsCapped & "," &
     # THE COUNT THAT MAKES THE ROW PATH'S RULE TESTABLE, for the same
     # reason `synchronous_drains` exists below. Reading the extension
     # registry out of the database once per declaration is the design;
@@ -5215,8 +5257,18 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       var columns: seq[string] = @[]
       for name in request.extensionColumns:
         columns.add(name)
-      for entry in daemon.observationStore.queryExtensionRows(
-          query, request.extensionId, columns):
+      # A RUN-KEYED EXTENSION'S ROWS are scoped by their run's owner and
+      # carry `run_id` and `row_index` first (`queryRunExtensionRows`).
+      let known = daemon.observationStore.knownExtensionRegistryEntry(
+        request.extensionId)
+      let rows =
+        if known.isSome and known.get.isRunKeyed:
+          daemon.observationStore.queryRunExtensionRows(query,
+            request.extensionId, columns)
+        else:
+          daemon.observationStore.queryExtensionRows(query,
+            request.extensionId, columns)
+      for entry in rows:
         result.extensionRows.add(ExtensionRowWire(
           hostId: entry.hostId,
           executionId: entry.executionId,
@@ -6091,6 +6143,10 @@ proc runRowQueued(daemon: var RunQuotaDaemon; runId: string): bool =
     return true
   false
 
+proc statedOrNone(value: string): Option[string] =
+  ## A declared value, or NULL when nothing was declared.
+  if value.len > 0: some(value) else: none(string)
+
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
   ## registration, and never updated: ``finished_at`` and ``exit_status``
@@ -6132,10 +6188,13 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     startedAtUnixMillis: unixMillisNow(),
     finishedAtUnixMillis: none(int64),
     exitStatus: none(int64),
-    workspaceId: none(string),
+    # WHAT THE SESSION STATED ITS RUN WAS BUILT FROM (`RunAttributionMinor`),
+      # never guessed from its working directory. NULL, not "", for a field
+      # it did not state, and for every field of an older client.
+    workspaceId: statedOrNone(session.attribution.workspaceId),
     profile: none(string),
-    gitCommit: none(string),
-    gitBranch: none(string),
+    gitCommit: statedOrNone(session.attribution.gitCommit),
+    gitBranch: statedOrNone(session.attribution.gitBranch),
     captureCompleteness: ccComplete,
     droppedObservations: 0,
     # SIZING DECLARATIONS (schema 8): what the session said it works for.
@@ -6199,6 +6258,7 @@ proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
   let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
   daemon.observationRunIds.del(sessionId)
   daemon.observationRunLosses.del(sessionId)
+  daemon.observationRunExtensionRowTally.del(sessionId)
   discard enqueueRunEnd(daemon.observationHostId, runId, unixMillisNow(),
     losses)
 
@@ -6557,6 +6617,12 @@ proc declaresReleases(context: ConnectionContext): bool =
   ## 4), which is what its client announced (`LadderReleaseMinor`).
   context.clientMinor >= LadderReleaseMinor
 
+proc declaresRunTables(context: ConnectionContext): bool =
+  ## Whether this connection's ladders may create a run-keyed table
+  ## (operation kind 5), which is what its client announced
+  ## (`RunExtensionMinor`).
+  context.clientMinor >= RunExtensionMinor
+
 var declarationLock: Lock
   ## Serializes the store half of every `DeclareExtension`, which runs
   ## OUTSIDE the daemon-wide lock (`prepareDeclaration`). The daemon-wide
@@ -6596,7 +6662,7 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
     return
   var msg: DeclareExtensionMessage
   if not decodeDeclareExtension(frame.payload, msg, context.declaresData(),
-      context.declaresReleases()):
+      context.declaresReleases(), context.declaresRunTables()):
     return
   if not context.ownsSession(msg.sessionId.value):
     return
@@ -6756,6 +6822,78 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
   result = enqueueExtensionInsert(admitted.statement, runId)
   if not result:
     daemon.noteRunLoss(recorded.sessionId)
+
+proc recordClientRunExtensionRow(daemon: var RunQuotaDaemon;
+                                 context: ConnectionContext;
+                                 msg: RunExtensionRowMessage): bool =
+  ## Attach one row of a RUN-KEYED extension to the run the named session
+  ## registered (`RunExtensionMinor`). The checks of
+  ## ``recordClientExtensionRow``, in its order: the session must be this
+  ## connection's, and the run is the daemon's record of it, never a run id
+  ## the client names, so a row can only describe its own session's run.
+  if not daemon.observationCaptureEnabled:
+    return false
+  if context.clientMinor < RunExtensionMinor:
+    return false
+  if extensionRowRefusal(ExtensionRowMessage(sessionId: msg.sessionId,
+      extensionId: msg.extensionId, schemaVersion: msg.schemaVersion,
+      columns: msg.columns, values: msg.values)).len > 0:
+    return false
+  if not daemon.sessions.hasKey(msg.sessionId.value):
+    return false
+  if not context.ownsSession(msg.sessionId.value):
+    return false
+  let runId = daemon.observationRunIds.getOrDefault(msg.sessionId.value, "")
+  if runId.len == 0:
+    # Registered while capture was off: the session has no run to key on.
+    return false
+  # THE RUN'S CAPS. A run is never pruned, so without them one session
+  # could grow the store by 2^32 rows. Refused, counted and charged to the
+  # run as a loss, so its end record says its rows are incomplete.
+  let tally = daemon.observationRunExtensionRowTally.getOrDefault(
+    msg.sessionId.value)
+  if tally.total >= daemon.runExtensionRowCapPerRun or
+      tally.perExtension.getOrDefault(msg.extensionId, 0) >=
+        daemon.runExtensionRowCapPerExtension:
+    inc daemon.observationRunExtensionRowsCapped
+    daemon.noteRunLoss(msg.sessionId.value)
+    return false
+  var cells: seq[ExtensionValue] = @[]
+  for cell in msg.values:
+    cells.add(
+      case cell.kind
+      of extCellNull: extNull()
+      of extCellText: extText(cell.text)
+      of extCellInt: extInt(cell.number)
+      of extCellReal: extReal(wireRealValue(cell)))
+  let admitted = daemon.observationStore.admitRunExtensionRow(
+    ExtensionDeclaration(
+      extensionId: msg.extensionId,
+      owner: "",
+      schemaVersion: int64(msg.schemaVersion),
+      steps: @[]),
+    RunExtensionRow(
+      hostId: daemon.observationHostId,
+      runId: runId,
+      rowIndex: int64(msg.rowIndex),
+      columns: msg.columns,
+      values: cells))
+  if admitted.outcome != ewWritten:
+    return false
+  # THE RUN'S ROW AHEAD OF THIS ONE, as for any row naming the run: a row
+  # whose run is still owed its row would be refused by the store and take
+  # its batch with it.
+  if not daemon.runRowQueued(runId):
+    daemon.noteRunLoss(msg.sessionId.value)
+    return false
+  result = enqueueExtensionInsert(admitted.statement, runId)
+  if not result:
+    daemon.noteRunLoss(msg.sessionId.value)
+    return
+  let counted = addr daemon.observationRunExtensionRowTally.mgetOrPut(
+    msg.sessionId.value, RunExtensionRowTally())
+  inc counted.total
+  inc counted.perExtension.mgetOrPut(msg.extensionId, 0)
 
 proc captureDeferredBatch(daemon: var RunQuotaDaemon;
                           context: ConnectionContext;
@@ -9332,7 +9470,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       groupKey: groupKey,
       registeredAtMillis: monoMillis(),
       project: msg.project,
-      entryPoint: msg.entryPoint
+      entryPoint: msg.entryPoint,
+      attribution: msg.attribution
     )
     context.sessionIds.add(id)
     daemon.openObservationRun(daemon.sessions[id.value])
@@ -10130,7 +10269,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
     if not decodeDeclareExtension(frame.payload, msg, context.declaresData(),
-      context.declaresReleases()):
+      context.declaresReleases(), context.declaresRunTables()):
       if context.declaresData():
         # A LADDER THAT BREAKS A WIRE RULE IS A REFUSED FORMAT, not a broken
         # peer: an unknown operation kind, a flag bit this minor does not
@@ -10160,6 +10299,16 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       inc daemon.observationExtensionRowsRefused
       return
     if daemon.recordClientExtensionRow(context, msg):
+      inc daemon.observationExtensionRows
+    else:
+      inc daemon.observationExtensionRowsRefused
+  of rqRunExtensionRow:
+    # ONE-WAY, like `rqExtensionRow`, and counted with it.
+    var msg: RunExtensionRowMessage
+    if not decodeRunExtensionRow(frame.payload, msg):
+      inc daemon.observationExtensionRowsRefused
+      return
+    if daemon.recordClientRunExtensionRow(context, msg):
       inc daemon.observationExtensionRows
     else:
       inc daemon.observationExtensionRowsRefused

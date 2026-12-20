@@ -1008,7 +1008,8 @@ proc expressionRefusal*(sql, table: string): string =
   ## rule is: outside string literals, every `(` opens one of the
   ## composer's own constructs -- the column list of `create table <table>`
   ## or of `on <table>`, `check (`, `in (`, `primary key (`,
-  ## `foreign key (` or `references executions(` -- and nothing else, and
+  ## `foreign key (`, `references executions(` or, for a run-keyed table,
+  ## `references runs(` -- and nothing else, and
   ## no `select` appears outside a literal. A function call or a subquery
   ## is something else.
   var i = 0
@@ -1038,7 +1039,7 @@ proc expressionRefusal*(sql, table: string): string =
         return "a subquery is not one the composer writes"
       i = j
     elif c == '(':
-      if previous notin ["check", "in", "key", "executions", table]:
+      if previous notin ["check", "in", "key", "executions", "runs", table]:
         return "an expression after " & previous.escape &
           " is not one the composer writes"
       previous = "("
