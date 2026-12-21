@@ -9,17 +9,10 @@
 ## * Checkpoints are read newest by sequence, not by time: after the clock
 ##   went back, the later row is still the one read. Mutations: the
 ##   `stopped` mark not written; rows ordered by their time.
-## * At start: the store's first start records nothing; a clean stop
-##   nothing; the same boot nothing; another boot, or a boot id that cannot
-##   be read (at either end), a window from the checkpoint to this start;
-##   no checkpoint beside recorded batches a window from the OLDEST batch;
-##   a clock that went back gives a window clamped to this start, saying
-##   so. Mutations: the boot ids not compared; two unreadable boot ids
-##   taken as the same boot; the stop not honoured; the no-checkpoint case
-##   dropped (a lost checkpoint would be silent); the window not recorded;
-##   no checkpoint at start; no clamp.
-## * The window is one `possibly-lost` row per registered host, with its
-##   end; the next start under the same boot records nothing more.
+## * What a start records, case by case, is `t_hub_durability_at_start`'s.
+##   It was a case of this file until a loaded host ran the file past the
+##   runner's per-file bound; why, and what it measured, is that file's
+##   header.
 ## * The binary: `serve` writes a checkpoint before it listens and one per
 ##   interval after; SIGTERM (and, last, SIGINT) stops it with exit 0 and a `stopped` one, and
 ##   a restart records nothing; SIGKILL after periodic checkpoints leaves a
@@ -49,28 +42,59 @@
 ## id: the boot id is the hub's one input about the host restarting, read
 ## from the file the kernel provides.
 
-import std/[os, osproc, posix, streams, strutils, tempfiles, unittest]
+import std/[monotimes, os, osproc, posix, streams, strutils, tempfiles, times,
+  unittest]
 
 import runquota_core/sqlite_inproc
 import runquota_fleet_hub
 import runquota_observation_store
-import support/[clickhouse_fixture, hub_fixture]
+import support/[clickhouse_fixture, durability_fixture, hub_fixture]
 
 const hubd = currentSourcePath().parentDir.parentDir / "build" / "bin" /
   "runquota-hubd"
 
-proc possiblyLost(db: ClickHouse): string =
-  db.execute("SELECT fleet_name, host_id, received_at_unix_millis, " &
-    "lost_until_unix_millis FROM ingest_batches WHERE outcome = '" &
-    possiblyLostOutcome & "' ORDER BY fleet_name FORMAT TSV")
-
-proc batch(db: ClickHouse; host: RegisteredHost; at: int64) =
-  db.recordBatch(IngestBatch(fleetName: host.fleetName, hostId: host.hostId,
-    receivedAtUnixMillis: at, digest: "d", artifactBytes: 100,
-    formatVersion: 1, outcome: acceptedOutcome))
-
-proc newest(db: ClickHouse): Checkpoint =
-  doAssert db.readCheckpoint(result)
+# HOW LONG THE BINARY CASE WAITS FOR A CHECKPOINT. Every checkpoint the
+# hub writes, at start, once per interval and at a stop, is a `sync()` of
+# the WHOLE host and then two ClickHouse round trips (`writeCheckpoint`).
+# On an idle host that takes milliseconds. On a loaded one the `sync()`
+# waits for every other tenant's dirty pages as well: measured on a shared
+# 32-thread Linux CI host on 2026-12-21, a bare `sync` took 8 s at load
+# average 17. So a fixed short wait fails on a slow host while the hub is
+# checkpointing correctly. Both did: in a full hub suite at load average
+# 38-55 on 32 threads (2026-12-18), the periodic wait of 10 s ran out; and
+# alone, at load average 48-86 with another process keeping 512 MiB of
+# dirty pages in flight (2026-12-21), none of the two periodic checkpoints
+# arrived within the 10 s, and the 30 s a stop was given ran out too (the
+# hub killed, 137).
+#
+# So each wait is what the hub needs on an idle host plus
+# `slowCheckpointMarginMillis`, 120 s: twelve times the wait that failed.
+# With it the same reproduction passed twice, the whole case in 104 s and
+# in 263 s. A host where one checkpoint takes longer than that cannot run
+# this suite anyway: its ten or so checkpoints would pass the runner's per-file
+# bound. Waiting longer costs nothing when the hub works, because each
+# wait ends as soon as what it waits for happens; it costs only when the
+# hub is broken, and then the case still fails. A wait also ends at once
+# if the hub exits. The clock is the monotonic one, not a count of
+# sleeps: the queries between sleeps are slow exactly when the host is.
+#
+# Each wait leaves a checkpoint saying what arrived in how long, and
+# whether the hub was still running, so a failure tells a slow host (some
+# arrived, late) from a hub that stopped checkpointing (none arrived, the
+# hub running) or one that died (it had ended).
+#
+# Only the serve that tests the periodic checkpoints runs with a short
+# interval (`periodicIntervalMillis`). The others run with the longest one
+# the hub takes, so they write no periodic checkpoint while the case
+# runs: on a loaded host a hub syncing back to back makes every stop wait
+# for a sync already in flight, as well as for its own.
+const
+  slowCheckpointMarginMillis = 120_000
+  periodicIntervalMillis = 1_000
+  periodicWanted = 2
+  periodicDeadline = initDuration(milliseconds =
+    periodicWanted * periodicIntervalMillis + slowCheckpointMarginMillis)
+  stopDeadline = initDuration(milliseconds = slowCheckpointMarginMillis)
 
 suite "the hub's durability record":
   var ch: ClickHouseFixture
@@ -134,49 +158,6 @@ suite "the hub's durability record":
       $Now & "\ntwo\thost-two\t" & $(Now - 9_000) & "\t" & $Now & "\n"
     check db.newest() == Checkpoint(atUnixMillis: Now, bootId: "boot-a")
 
-  test "what a start records, case by case":
-    let later = Now + 600_000
-    for (name, previous, previousAt, previousBoot, bootId, want) in [
-        ("first start", "", 0'i64, "", "boot-a", "none"),
-        ("clean stop", "stopped", Now, "boot-a", "boot-b", "none"),
-        ("same boot", "running", Now, "boot-a", "boot-a", "none"),
-        ("another boot", "running", Now, "boot-a", "boot-b", "checkpoint"),
-        ("boot id unreadable", "running", Now, "boot-a", "", "checkpoint"),
-        ("boot id unreadable both times", "running", Now, "", "",
-         "checkpoint"),
-        ("no checkpoint", "", 0'i64, "", "boot-a", "oldest"),
-        ("clock went back", "running", later + 5_000, "boot-a", "boot-b",
-         "clamped")]:
-      checkpoint name
-      let (db, one, two) = freshHub(ch.client)
-      if name != "first start":
-        db.batch(one, Now - 5_000)
-        db.batch(two, Now - 9_000)
-      if previous.len > 0:
-        db.writeCheckpoint(Checkpoint(atUnixMillis: previousAt,
-          bootId: previousBoot, stopped: previous == "stopped"))
-      let window = db.recoverDurability(bootId, later)
-      if want == "none":
-        check not window.found
-        check db.possiblyLost() == ""
-      else:
-        let start =
-          case want
-          of "checkpoint": Now
-          of "oldest": Now - 9_000
-          else: later
-        check window.found
-        check window.fromUnixMillis == start
-        check window.untilUnixMillis == later
-        check db.possiblyLost() == "one\thost-one\t" & $start & "\t" &
-          $later & "\ntwo\thost-two\t" & $start & "\t" & $later & "\n"
-        check ("clock went back" in window.reason) == (want == "clamped")
-      # This start's checkpoint: the next start under this boot records
-      # nothing more.
-      check db.newest() == Checkpoint(atUnixMillis: later, bootId: bootId)
-      if bootId.len > 0:
-        check not db.recoverDurability(bootId, later + 1).found
-
   test "the binary: its checkpoints, a stop, a kill, a reboot":
     check fileExists(hubd)
     writeFile(dir / "password", ch.client.password & "\n")
@@ -197,11 +178,13 @@ suite "the hub's durability record":
     let boot = currentBootId()
     check boot.len > 0
 
-    proc serve(): (Process, string) =
-      ## A started hub, and what it printed before it listened.
+    proc serve(intervalMillis = maxCheckpointIntervalMillis):
+        (Process, string) =
+      ## A started hub, and what it printed before it listened. See HOW
+      ## LONG THE BINARY CASE WAITS for the interval.
       let server = startProcess(hubd, args = @["serve", "--listen",
         "127.0.0.1:0", "--scratch", scratch,
-        "--checkpoint-interval-millis", "1000"] & connection,
+        "--checkpoint-interval-millis", $intervalMillis] & connection,
         options = {poStdErrToStdOut})
       var said = ""
       try:
@@ -215,15 +198,22 @@ suite "the hub's durability record":
       checkpoint said
       (server, said)
 
-    proc ends(server: Process): int =
-      var waited = 0
-      while server.running and waited < 30_000:
+    proc ends(server: Process; what: string): int =
+      ## How `server` exited after `what`. A stop writes a last checkpoint
+      ## first, so the wait is `stopDeadline` (HOW LONG THE BINARY CASE
+      ## WAITS); a hub still running then is killed, and reads 137.
+      let started = getMonoTime()
+      while server.running and getMonoTime() - started < stopDeadline:
         sleep(100)
-        waited += 100
-      if server.running:
+      let ranOut = server.running
+      if ranOut:
         server.kill()
       result = server.waitForExit()
       server.close()
+      checkpoint what & ": " & (if ranOut: "still running, killed, " else:
+        "exited " & $result & ", ") & "after " &
+        $(getMonoTime() - started).inMilliseconds & " ms (deadline " &
+        $stopDeadline.inMilliseconds & " ms)"
 
     proc checkpoints(): int =
       # By sequence: merges collapse the rows themselves.
@@ -249,20 +239,33 @@ suite "the hub's durability record":
     let first = db.newest()
     check first == Checkpoint(atUnixMillis: first.atUnixMillis, bootId: boot)
     server.terminate()
-    check server.ends() == 0
+    check server.ends("SIGTERM") == 0
     check db.newest().stopped
 
-    (server, said) = serve()
+    (server, said) = serve(periodicIntervalMillis)
     check "may be lost" notin said
-    # Periodic checkpoints: at least two more within 10 s.
+    # Periodic checkpoints: at least two more. See HOW LONG THE BINARY
+    # CASE WAITS for the deadline.
     let before = checkpoints()
-    var waited = 0
-    while checkpoints() < before + 2 and waited < 10_000:
+    let started = getMonoTime()
+    var arrived = 0
+    var ranThrough = true
+    while true:
+      arrived = checkpoints() - before
+      ranThrough = server.running
+      if arrived >= periodicWanted or not ranThrough or
+          getMonoTime() - started >= periodicDeadline:
+        break
       sleep(200)
-      waited += 200
-    check checkpoints() >= before + 2
+    let took = (getMonoTime() - started).inMilliseconds
+    checkpoint "periodic checkpoints: " & $arrived & " of " &
+      $periodicWanted & " arrived in " & $took & " ms (interval " &
+      $periodicIntervalMillis & " ms, deadline " &
+      $periodicDeadline.inMilliseconds & " ms); the hub " &
+      (if ranThrough: "was still running" else: "had ended")
+    check arrived >= periodicWanted
     server.kill()
-    discard server.ends()
+    discard server.ends("SIGKILL after periodic checkpoints")
     check db.newest().bootId == boot
     check not db.newest().stopped
 
@@ -270,7 +273,7 @@ suite "the hub's durability record":
     check "may be lost" notin said
     check db.possiblyLost() == ""
     server.kill()
-    discard server.ends()
+    discard server.ends("SIGKILL")
 
     let lastRun = db.newest()
     db.writeCheckpoint(Checkpoint(atUnixMillis: lastRun.atUnixMillis,
@@ -281,5 +284,5 @@ suite "the hub's durability record":
       $lastRun.atUnixMillis & "\t")
     # SIGINT stops it like SIGTERM.
     check posix.kill(Pid(server.processID), SIGINT) == 0
-    check server.ends() == 0
+    check server.ends("SIGINT") == 0
     check db.newest().stopped
