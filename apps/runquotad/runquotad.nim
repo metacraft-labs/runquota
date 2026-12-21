@@ -1,3 +1,8 @@
+# First, so that on Windows the library search is restricted before any
+# other module loads a library (SEC-1026); see the module. Its initialisation
+# does that; the call below asserts it again.
+import runquota_core/library_search
+
 import std/os
 import std/[options, sets, strutils, tables]
 
@@ -119,6 +124,7 @@ when isMainModule:
   # changes shape in that case: no redirection, no status reports, and
   # the argument parser is untouched either way, so a flag means the same
   # thing under the SCM as it does at a prompt.
+  discard hardenLibrarySearch()
   let runningAsService = beginWindowsServiceHost(windowsServiceName)
   if runningAsService:
     discard redirectStdioToFile(windowsServiceLogFile)

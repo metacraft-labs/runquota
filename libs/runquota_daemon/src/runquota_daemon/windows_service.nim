@@ -92,6 +92,8 @@
 when defined(windows):
   import std/os
 
+  import runquota_core/library_search
+
   type
     ServiceStatus = object
       dwServiceType: uint32
@@ -240,6 +242,22 @@ when defined(windows):
       discard setEventW(gStartedEvent)
     result = 0
 
+  proc enterServiceDirectory() =
+    ## A service's library search and current directory (SEC-1026).
+    ##
+    ## The search is restricted when `runquota_core/library_search` is
+    ## initialised, before any library is loaded; it is asserted again here,
+    ## where the process first knows it is a service. The SCM starts a
+    ## service in the system directory; it is set again explicitly, so a
+    ## relative path the service resolves can only reach that directory.
+    discard hardenLibrarySearch()
+    let system = systemDirectory()
+    if system.len > 0:
+      try:
+        setCurrentDir(system)
+      except OSError:
+        discard
+
   proc beginWindowsServiceHost*(serviceName: string): bool =
     ## Connect to the SCM and return whether this process is running AS
     ## a service.
@@ -265,6 +283,8 @@ when defined(windows):
       gDispatcherError = int32(getLastErrorW())
       return false
     discard waitForSingleObjectW(gStartedEvent, WaitInfinite)
+    if gIsService != 0:
+      enterServiceDirectory()
     gIsService != 0
 
   proc runningAsWindowsService*(): bool =
