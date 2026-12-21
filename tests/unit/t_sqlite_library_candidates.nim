@@ -36,10 +36,13 @@ const
   appDir = r"C:\Program Files\RunQuota\bin"
 
 proc windowsContext(overrideValue = ""; service = false; built = "";
-                    system = systemDir; app = appDir): SqliteLoadContext =
+                    system = systemDir; app = appDir;
+                    trusted = false): SqliteLoadContext =
   SqliteLoadContext(host: lhWindows, overrideValue: overrideValue,
     privileged: service, builtLibrary: built, systemDirectory: system,
-    applicationDirectory: app)
+    applicationDirectory: app, applicationDirectoryTrusted: trusted,
+    applicationDirectoryRefusal:
+    (if trusted: "" else: r"C:\: it lets S-1-5-11 change it"))
 
 const overrideSamples = ["", "sqlite3.dll", "winsqlite3.dll",
   r".\sqlite3.dll", r"lib\sqlite3.dll", "../sqlite3.dll",
@@ -57,23 +60,48 @@ suite "sqlite library candidates":
         for built in builtSamples:
           for system in directorySamples:
             for app in @directorySamples & appDir:
-              let plan = sqliteCandidatePlan(windowsContext(overrideValue,
-                service, built, system, app))
-              inc plans
-              for candidate in plan.candidates:
-                checkpoint "override=" & overrideValue & " service=" &
-                  $service & " built=" & built & " system=" & system &
-                  " app=" & app & " -> " & candidate
-                check isWindowsAbsolutePath(candidate)
+              for trusted in [false, true]:
+                let plan = sqliteCandidatePlan(windowsContext(overrideValue,
+                  service, built, system, app, trusted))
+                inc plans
+                for candidate in plan.candidates:
+                  checkpoint "override=" & overrideValue & " service=" &
+                    $service & " built=" & built & " system=" & system &
+                    " app=" & app & " trusted=" & $trusted & " -> " &
+                    candidate
+                  check isWindowsAbsolutePath(candidate)
     check plans == overrideSamples.len * 2 * builtSamples.len *
-      directorySamples.len * (directorySamples.len + 1)
+      directorySamples.len * (directorySamples.len + 1) * 2
 
-  test "the default Windows candidates are the application and system directories":
-    let plan = sqliteCandidatePlan(windowsContext())
-    check plan.candidates == @[appDir & r"\sqlite3.dll",
-      systemDir & r"\winsqlite3.dll"]
+  test "the system's library comes first, the executable's directory second":
+    let plan = sqliteCandidatePlan(windowsContext(trusted = true))
+    check plan.candidates == @[systemDir & r"\winsqlite3.dll",
+      appDir & r"\sqlite3.dll"]
     check not plan.overridden
     check plan.note.len == 0
+    check plan.skipped.len == 0
+
+  test "an executable's directory that is not trusted is skipped and reported":
+    let plan = sqliteCandidatePlan(windowsContext())
+    check plan.candidates == @[systemDir & r"\winsqlite3.dll"]
+    check plan.skipped.len == 1
+    if plan.skipped.len == 1:
+      check (appDir & r"\sqlite3.dll not considered") in plan.skipped[0]
+      check "S-1-5-11" in plan.skipped[0]
+
+  test "an unchecked executable's directory is not trusted":
+    var context = windowsContext()
+    context.applicationDirectoryRefusal = ""
+    let plan = sqliteCandidatePlan(context)
+    check plan.candidates == @[systemDir & r"\winsqlite3.dll"]
+    check plan.skipped.len == 1
+
+  test "32-bit Windows loads nothing":
+    var context = windowsContext(trusted = true)
+    context.windows32Bit = true
+    let plan = sqliteCandidatePlan(context)
+    check plan.candidates.len == 0
+    check plan.skipped.len == 1
 
   test "without a usable system directory no bare name is tried":
     let plan = sqliteCandidatePlan(windowsContext(system = "", app = ""))
@@ -103,8 +131,7 @@ suite "sqlite library candidates":
       let plan = sqliteCandidatePlan(windowsContext(value, service = true))
       checkpoint value
       check not plan.overridden
-      check plan.candidates == @[appDir & r"\sqlite3.dll",
-        systemDir & r"\winsqlite3.dll"]
+      check plan.candidates == @[systemDir & r"\winsqlite3.dll"]
       check "ignored" in plan.note
 
   test "a build-recorded bare name is resolved in the system directory":

@@ -10,7 +10,10 @@
 ##
 ## A control loads each decoy deliberately and sees its marker. The case
 ## passes when no marker exists afterwards and the store worked, with
-## SQLite reported from the system directory. Two more children set
+## SQLite reported from the system directory. A copy of this binary in the
+## decoy directory shows that a `sqlite3.dll` beside the executable is not
+## loaded while the system's library exists, and that a directory the user
+## can write is not trusted for it at all. Two more children set
 ## `RUNQUOTA_SQLITE_LIBRARY` to a bare name and to a relative path that would
 ## reach the decoy if anything searched for it; neither may load it.
 ##
@@ -82,8 +85,9 @@ if marker.len > 0:
     elif result.hasKey("RUNQUOTA_SQLITE_LIBRARY"):
       result.del("RUNQUOTA_SQLITE_LIBRARY")
 
-  proc runChild(decoys, overrideValue: string): (string, int) =
-    let child = startProcess(getAppFilename(),
+  proc runChild(decoys, overrideValue: string;
+                exe = getAppFilename()): (string, int) =
+    let child = startProcess(exe,
       workingDir = decoys,
       args = [childFlag, decoys / "observations.sqlite"],
       env = childEnv(decoys, overrideValue),
@@ -154,6 +158,32 @@ if marker.len > 0:
         for line in text.splitLines():
           if line.startsWith("library="):
             check decoys.toLowerAscii() notin line.toLowerAscii()
+
+    test "a decoy beside the executable is not loaded, and its directory is not trusted":
+      # This test binary, copied into the decoy directory: a directory this
+      # user owns and can write, holding a decoy `sqlite3.dll` beside the
+      # executable. The system's `winsqlite3.dll` is tried first, and the
+      # directory fails the trust rule, which the library report states.
+      checkpoint setupError
+      require setupError.len == 0
+      let copied = decoys / "copied-test.exe"
+      copyFileWithPermissions(getAppFilename(), copied)
+      let (text, code) = runChild(decoys, "", copied)
+      checkpoint text
+      check code == 0
+      check "available=true" in text
+      check "row=true" in text
+      check markers(decoys).len == 0
+      var reported = false
+      for line in text.splitLines():
+        if line.startsWith("library="):
+          let lower = line.toLowerAscii()
+          check (getEnv("SystemRoot").toLowerAscii() &
+              "\\system32\\winsqlite3.dll") in lower
+          check (decoys.toLowerAscii() & "\\sqlite3.dll not considered") in
+            lower
+          reported = true
+      check reported
 else:
   platformUnavailable(
     "t_sqlite_library_search_windows", "Windows",

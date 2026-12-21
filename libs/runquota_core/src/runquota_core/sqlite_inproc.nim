@@ -56,8 +56,19 @@
 ##   path in it is one more place code could come from, and the service
 ##   needs none: the default candidates below are all it uses;
 ## * the build-recorded path, under the same rules as the override;
-## * ``sqlite3.dll`` in the executable's own directory, then the system's
-##   ``winsqlite3.dll`` in the system directory.
+## * the system's ``winsqlite3.dll`` in the system directory, FIRST;
+## * ``sqlite3.dll`` in the executable's own directory, as a fallback for a
+##   system whose ``winsqlite3.dll`` is missing or unusable, and only when
+##   that directory and every parent up to and including the volume root
+##   can be changed by the system's own principals alone
+##   (``directory_trust``). An installation directory that lets a user
+##   create a file would otherwise let them add a library beside an
+##   executable they cannot replace. On a stock installation the root of
+##   ``C:`` lets any signed-in user create a directory, so under ``C:`` this
+##   fallback is never used; the library report names the directory that
+##   failed;
+## * on 32-bit Windows nothing: ``winsqlite3.dll`` uses ``__stdcall`` there
+##   and these bindings are ``cdecl``, and no 32-bit build is made.
 ##
 ## ``sqliteCandidatePlan`` is that decision as a pure function, so the rules
 ## are checked on every host (``tests/unit/t_sqlite_library_candidates``).
@@ -111,7 +122,7 @@
 
 import std/[dynlib, locks, os, strutils]
 
-import ./library_search
+import ./directory_trust, ./library_search
 
 when defined(posix):
   import std/posix
@@ -170,6 +181,14 @@ type
       ## Windows: the system directory; "" when unknown.
     applicationDirectory*: string
       ## Windows: the executable's directory; "" when unknown.
+    applicationDirectoryTrusted*: bool
+      ## Windows: the executable's directory and every parent up to the
+      ## volume root can be changed only by the system's own principals
+      ## (``directory_trust``). False unless checked.
+    applicationDirectoryRefusal*: string
+      ## Windows: why the executable's directory is not trusted.
+    windows32Bit*: bool
+      ## A 32-bit Windows build. See ``sqliteCandidatePlan``.
 
   SqliteCandidatePlan* = object
     candidates*: seq[string]
@@ -179,6 +198,8 @@ type
       ## when the override was refused).
     note*: string
       ## Why the override was ignored or refused; "" otherwise.
+    skipped*: seq[string]
+      ## Candidates left out, each with the reason. Reported, not fatal.
 
 proc windowsLibraryPath(value, systemDir: string): string =
   ## ``value`` as an absolute path, or "" when it cannot be one without a
@@ -195,6 +216,13 @@ proc sqliteCandidatePlan*(context: SqliteLoadContext): SqliteCandidatePlan =
   ## The libraries to try, in order, for ``context``. Pure: it loads and
   ## reads nothing. See the module header for the rules.
   let windows = context.host == lhWindows
+  if windows and context.windows32Bit:
+    # On x86 ``winsqlite3.dll`` exports its functions with ``__stdcall``,
+    # and a ``sqlite3.dll`` usually with ``__cdecl``; the bindings below
+    # are ``cdecl``. No 32-bit Windows build is made, so it is refused
+    # rather than bound twice.
+    result.skipped.add("SQLite is not supported on 32-bit Windows")
+    return
   if context.overrideValue.len > 0:
     if context.privileged:
       result.note = sqliteLibraryVariable & " ignored in a " &
@@ -220,11 +248,23 @@ proc sqliteCandidatePlan*(context: SqliteLoadContext): SqliteCandidatePlan =
     if context.builtLibrary.len > 0:
       result.addOnce(windowsLibraryPath(context.builtLibrary,
         context.systemDirectory))
-    if isWindowsAbsolutePath(context.applicationDirectory):
-      result.addOnce(windowsJoin(context.applicationDirectory,
-        windowsBundledSqlite))
+    # The system's library FIRST. A ``sqlite3.dll`` beside the executable
+    # is only a fallback for a system without a usable ``winsqlite3.dll``,
+    # and only when nobody but the system's own principals can put a file
+    # in that directory or any directory above it.
     if isWindowsAbsolutePath(context.systemDirectory):
       result.addOnce(windowsJoin(context.systemDirectory, windowsSystemSqlite))
+    if isWindowsAbsolutePath(context.applicationDirectory):
+      let bundled = windowsJoin(context.applicationDirectory,
+        windowsBundledSqlite)
+      if context.applicationDirectoryTrusted:
+        result.addOnce(bundled)
+      else:
+        let reason =
+          if context.applicationDirectoryRefusal.len > 0:
+            context.applicationDirectoryRefusal
+          else: "its directory was not checked"
+        result.skipped.add(bundled & " not considered: " & reason)
   else:
     result.addOnce(context.builtLibrary)
     let names =
@@ -243,6 +283,12 @@ proc currentSqliteLoadContext*(): SqliteLoadContext =
     result.privileged = serviceProcess()
     result.systemDirectory = systemDirectory()
     result.applicationDirectory = applicationDirectory()
+    result.windows32Bit = defined(i386)
+    if result.applicationDirectory.len > 0:
+      result.applicationDirectoryRefusal = directoryChainRefusal(
+        result.applicationDirectory, readDirectorySecurity)
+      result.applicationDirectoryTrusted =
+        result.applicationDirectoryRefusal.len == 0
   else:
     result.privileged = secureExecution()
 
@@ -416,9 +462,11 @@ proc loadSqliteLibrary() =
   ## read afterwards.
   let context = currentSqliteLoadContext()
   let plan = sqliteCandidatePlan(context)
-  let ignored =
+  var ignored =
     if plan.overridden or plan.note.len == 0: ""
     else: "; " & plan.note
+  for skipped in plan.skipped:
+    ignored.add("; " & skipped)
   var problems: seq[string] = @[]
   if plan.overridden and plan.note.len > 0:
     problems.add(plan.note)
