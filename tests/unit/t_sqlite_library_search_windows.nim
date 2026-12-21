@@ -1,0 +1,160 @@
+## On WINDOWS, the observation store's SQLite never comes from the current
+## directory or the PATH (SEC-1026).
+##
+## The test builds two decoys with the compiler that built it: a DLL whose
+## initialisation writes a marker file, copied in as `sqlite3.dll` and
+## `winsqlite3.dll`, and an executable that writes a marker, copied in as
+## `sqlite3.exe`. Both go into a scratch directory that is then the child's
+## current directory AND the first entry of its PATH. The child -- this binary
+## re-run with a flag -- opens a real observation store and writes a row.
+##
+## A control loads each decoy deliberately and sees its marker. The case
+## passes when no marker exists afterwards and the store worked, with
+## SQLite reported from the system directory. Two more children set
+## `RUNQUOTA_SQLITE_LIBRARY` to a bare name and to a relative path that would
+## reach the decoy if anything searched for it; neither may load it.
+##
+## NO MOCKS: a real store, a real loader, real files on a real PATH. The
+## decoys are the attacker's files the rule is about, so they are built, not
+## simulated.
+
+import ../support/reasoned_skip
+
+when defined(windows):
+  import std/[os, osproc, strtabs, strutils, times, unittest]
+
+  # `readToEnd`, not `streams.readAll`: on Windows `readAll` stops at the
+  # first short pipe read.
+  from runquota_core/child_process import readToEnd
+  import runquota_core/library_search
+  import runquota_observation_store
+
+  const childFlag = "--open-store-among-decoys"
+  const markerVariable = "RUNQUOTA_TEST_DECOY_MARKER"
+  const nimCompiler = getCurrentCompilerExe()
+
+  if paramCount() >= 2 and paramStr(1) == childFlag:
+    # THE CHILD: open a store in the decoy directory and write to it.
+    let store = openObservationStore(paramStr(2))
+    echo "available=", sqliteToolAvailable()
+    echo "capture=", store.captureEnabled
+    echo "library=", sqliteLibraryReport()
+    echo "row=", store.insertHost(HostRow(hostId: "h-decoy",
+      createdAtUnixMillis: 1, lastBootId: "b"))
+    closePooledConnections()
+    quit(0)
+
+  proc scratchDir(name: string): string =
+    result = getTempDir() / ("runquota-sqlite-search-" & name & "-" &
+      $getCurrentProcessId() & "-" & $int64(epochTime() * 1000))
+    removeDir(result)
+    createDir(result)
+
+  proc build(source, output, kind, work: string): string =
+    ## Compiles ``source`` (``--app:lib`` or ``--app:console``); returns ""
+    ## on success, the compiler's output otherwise.
+    let (text, code) = execCmdEx(quoteShell(nimCompiler) & " c --hints:off " &
+      "--app:" & kind & " --nimcache:" & quoteShell(work / ("cache-" & kind)) &
+      " -o:" & quoteShell(output) & " " & quoteShell(source))
+    if code == 0 and fileExists(output): "" else: text
+
+  const decoySource = """
+import std/os
+let marker = getEnv("RUNQUOTA_TEST_DECOY_MARKER")
+if marker.len > 0:
+  writeFile(marker & "-" & extractFilename(getAppFilename()) & "-" &
+    $getCurrentProcessId(), "loaded")
+"""
+
+  proc markers(dir: string): seq[string] =
+    for kind, path in walkDir(dir):
+      if kind == pcFile and extractFilename(path).startsWith("marker-"):
+        result.add(path)
+
+  proc childEnv(decoys: string; overrideValue: string): StringTableRef =
+    result = newStringTable(modeCaseInsensitive)
+    for key, value in envPairs():
+      result[key] = value
+    result["PATH"] = decoys & PathSep & getEnv("PATH")
+    result[markerVariable] = decoys / "marker"
+    if overrideValue.len > 0:
+      result["RUNQUOTA_SQLITE_LIBRARY"] = overrideValue
+    elif result.hasKey("RUNQUOTA_SQLITE_LIBRARY"):
+      result.del("RUNQUOTA_SQLITE_LIBRARY")
+
+  proc runChild(decoys, overrideValue: string): (string, int) =
+    let child = startProcess(getAppFilename(),
+      workingDir = decoys,
+      args = [childFlag, decoys / "observations.sqlite"],
+      env = childEnv(decoys, overrideValue),
+      options = {poStdErrToStdOut})
+    let output = readToEnd(child.outputStream)
+    let code = child.waitForExit()
+    child.close()
+    (output, code)
+
+  suite "sqlite library search on Windows":
+    var decoys = ""
+    var setupError = ""
+
+    setup:
+      decoys = scratchDir("decoys")
+      let source = decoys / "decoy.nim"
+      writeFile(source, decoySource)
+      setupError = build(source, decoys / "decoy.dll", "lib", decoys)
+      if setupError.len == 0:
+        setupError = build(source, decoys / "decoy.exe", "console", decoys)
+      if setupError.len == 0:
+        copyFile(decoys / "decoy.dll", decoys / "sqlite3.dll")
+        copyFile(decoys / "decoy.dll", decoys / "winsqlite3.dll")
+        copyFile(decoys / "decoy.exe", decoys / "sqlite3.exe")
+        removeFile(decoys / "decoy.dll")
+        removeFile(decoys / "decoy.exe")
+
+    teardown:
+      removeDir(decoys)
+
+    test "the decoys are live: loading one by path writes its marker":
+      # The control: without it, "no marker" could mean a decoy that never
+      # writes one.
+      checkpoint setupError
+      require setupError.len == 0
+      let (_, code) = execCmdEx(quoteShell(decoys / "sqlite3.exe"),
+        env = childEnv(decoys, ""))
+      check code == 0
+      check markers(decoys).len == 1
+      # And the DLL, loaded by its full path into this process.
+      putEnv(markerVariable, decoys / "marker")
+      check not loadLibraryByPath(decoys / "sqlite3.dll").isNil
+      delEnv(markerVariable)
+      check markers(decoys).len == 2
+
+    test "a store opened among the decoys uses the system's SQLite":
+      checkpoint setupError
+      require setupError.len == 0
+      let (text, code) = runChild(decoys, "")
+      checkpoint text
+      check code == 0
+      check "available=true" in text
+      check "capture=true" in text
+      check "row=true" in text
+      check (getEnv("SystemRoot").toLowerAscii() &
+          "\\system32\\winsqlite3.dll") in
+        text.toLowerAscii()
+      check markers(decoys).len == 0
+
+    test "an override naming the decoys never reaches them":
+      checkpoint setupError
+      require setupError.len == 0
+      for value in ["sqlite3.dll", ".\\sqlite3.dll", "winsqlite3.dll"]:
+        let (text, code) = runChild(decoys, value)
+        checkpoint value & ": " & text
+        check code == 0
+        check markers(decoys).len == 0
+        for line in text.splitLines():
+          if line.startsWith("library="):
+            check decoys.toLowerAscii() notin line.toLowerAscii()
+else:
+  platformUnavailable(
+    "t_sqlite_library_search_windows", "Windows",
+    "it plants decoy libraries on a Windows library search path")

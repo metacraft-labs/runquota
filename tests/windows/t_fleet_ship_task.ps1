@@ -129,11 +129,12 @@ try {
     Copy-Item $config (Join-Path $Logs 'runquotad.toml')
     # The service's environment: this job's administrators may open the
     # daemon's pipe (by default only the service's account and a
-    # `runquota` group may), and SQLite is the system's winsqlite3.
+    # `runquota` group may). SQLite is the system's winsqlite3, which a
+    # service finds in the system directory without being told: a service
+    # ignores `RUNQUOTA_SQLITE_LIBRARY` (SEC-1026).
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\runquotad'
     New-ItemProperty -Path $key -Name Environment -PropertyType MultiString -Force -Value @(
-      'RUNQUOTA_ENDPOINT_GROUP=Administrators',
-      'RUNQUOTA_SQLITE_LIBRARY=winsqlite3.dll') | Out-Null
+      'RUNQUOTA_ENDPOINT_GROUP=Administrators') | Out-Null
     Start-Service runquotad
     Wait-Until 'the daemon to open its store with the journal on' 120 {
       $s = Get-FleetStatus

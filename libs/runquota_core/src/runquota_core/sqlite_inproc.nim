@@ -38,8 +38,29 @@
 ##    BUILD's environment, or ``-d:runquotaSqliteLibrary=PATH``. The Nix
 ##    package and dev shell set it to nixpkgs' ``libsqlite3``, which also
 ##    makes that library part of the package's runtime closure.
-## 3. The platform's usual names (``libsqlite3.so.0``, ``libsqlite3.dylib``,
-##    ``sqlite3.dll``), resolved by the system loader.
+## 3. The platform's usual names (``libsqlite3.so.0``, ``libsqlite3.dylib``),
+##    resolved by the system loader.
+##
+## ON WINDOWS NO CANDIDATE IS A BARE NAME (SEC-1026). The loader would look
+## for a bare ``sqlite3.dll`` in the current directory and on the PATH, and
+## the daemon runs as a service. So every Windows candidate is an absolute
+## path, loaded by ``library_search.loadLibraryByPath`` without a search:
+##
+## * the override, when it is drive-qualified and absolute; when it is a bare
+##   file name it names that file in the system directory; anything else (a
+##   relative or UNC path) is refused, and nothing is loaded instead;
+## * in a SERVICE process (``library_search.serviceProcess``: a service
+##   account, or a token carrying the ``SERVICE`` group) the override is
+##   IGNORED, as a secure-execution process ignores it on POSIX, and the
+##   report says so. A service's environment is configuration, but a library
+##   path in it is one more place code could come from, and the service
+##   needs none: the default candidates below are all it uses;
+## * the build-recorded path, under the same rules as the override;
+## * ``sqlite3.dll`` in the executable's own directory, then the system's
+##   ``winsqlite3.dll`` in the system directory.
+##
+## ``sqliteCandidatePlan`` is that decision as a pure function, so the rules
+## are checked on every host (``tests/unit/t_sqlite_library_candidates``).
 ##
 ## A candidate is ACCEPTED only when every function below resolves, its
 ## version is at least ``minimumSqliteVersion`` (the newest SQL feature the
@@ -90,6 +111,8 @@
 
 import std/[dynlib, locks, os, strutils]
 
+import ./library_search
+
 when defined(posix):
   import std/posix
 
@@ -123,10 +146,105 @@ proc secureExecution(): bool =
   else:
     false
 
-const platformSqliteNames =
-  when defined(windows): ["sqlite3.dll", "winsqlite3.dll"]
-  elif defined(macosx): ["libsqlite3.dylib", "/usr/lib/libsqlite3.dylib"]
-  else: ["libsqlite3.so.0", "libsqlite3.so"]
+const
+  macosSqliteNames = ["libsqlite3.dylib", "/usr/lib/libsqlite3.dylib"]
+  posixSqliteNames = ["libsqlite3.so.0", "libsqlite3.so"]
+  windowsBundledSqlite = "sqlite3.dll"
+    ## Looked for in the executable's own directory only.
+  windowsSystemSqlite = "winsqlite3.dll"
+    ## The SQLite Windows ships, looked for in the system directory only.
+
+type
+  SqliteLoadContext* = object
+    ## Everything the choice of library depends on. See
+    ## ``currentSqliteLoadContext`` for this process's.
+    host*: LibraryHost
+    overrideValue*: string
+      ## ``RUNQUOTA_SQLITE_LIBRARY`` from the environment; "" when unset.
+    privileged*: bool
+      ## POSIX: a secure-execution process. Windows: a service process.
+      ## Either way the override is ignored.
+    builtLibrary*: string
+      ## The build-recorded library path; "" when none.
+    systemDirectory*: string
+      ## Windows: the system directory; "" when unknown.
+    applicationDirectory*: string
+      ## Windows: the executable's directory; "" when unknown.
+
+  SqliteCandidatePlan* = object
+    candidates*: seq[string]
+      ## The files to try, in order. On Windows every one is absolute.
+    overridden*: bool
+      ## The override decided the list (it is then its only entry, or empty
+      ## when the override was refused).
+    note*: string
+      ## Why the override was ignored or refused; "" otherwise.
+
+proc windowsLibraryPath(value, systemDir: string): string =
+  ## ``value`` as an absolute path, or "" when it cannot be one without a
+  ## search: an absolute path stays as it is, a bare file name is placed in
+  ## the system directory, and anything else is refused.
+  if isWindowsAbsolutePath(value):
+    value
+  elif isBareFileName(value) and isWindowsAbsolutePath(systemDir):
+    windowsJoin(systemDir, value)
+  else:
+    ""
+
+proc sqliteCandidatePlan*(context: SqliteLoadContext): SqliteCandidatePlan =
+  ## The libraries to try, in order, for ``context``. Pure: it loads and
+  ## reads nothing. See the module header for the rules.
+  let windows = context.host == lhWindows
+  if context.overrideValue.len > 0:
+    if context.privileged:
+      result.note = sqliteLibraryVariable & " ignored in a " &
+        (if windows: "service" else: "secure-execution") & " process"
+    else:
+      result.overridden = true
+      if windows:
+        let path = windowsLibraryPath(context.overrideValue,
+          context.systemDirectory)
+        if path.len > 0:
+          result.candidates.add(path)
+        else:
+          result.note = sqliteLibraryVariable & "=" & context.overrideValue &
+            " refused: on Windows it must be an absolute path or a file " &
+            "name in the system directory"
+      else:
+        result.candidates.add(context.overrideValue)
+      return
+  proc addOnce(plan: var SqliteCandidatePlan; path: string) =
+    if path.len > 0 and path notin plan.candidates:
+      plan.candidates.add(path)
+  if windows:
+    if context.builtLibrary.len > 0:
+      result.addOnce(windowsLibraryPath(context.builtLibrary,
+        context.systemDirectory))
+    if isWindowsAbsolutePath(context.applicationDirectory):
+      result.addOnce(windowsJoin(context.applicationDirectory,
+        windowsBundledSqlite))
+    if isWindowsAbsolutePath(context.systemDirectory):
+      result.addOnce(windowsJoin(context.systemDirectory, windowsSystemSqlite))
+  else:
+    result.addOnce(context.builtLibrary)
+    let names =
+      if context.host == lhMacos: @macosSqliteNames
+      else: @posixSqliteNames
+    for name in names:
+      result.addOnce(name)
+
+proc currentSqliteLoadContext*(): SqliteLoadContext =
+  ## This process's context: its environment, its build, and on Windows its
+  ## token and directories.
+  result = SqliteLoadContext(host: currentLibraryHost,
+    overrideValue: getEnv(sqliteLibraryVariable),
+    builtLibrary: builtSqliteLibrary)
+  when defined(windows):
+    result.privileged = serviceProcess()
+    result.systemDirectory = systemDirectory()
+    result.applicationDirectory = applicationDirectory()
+  else:
+    result.privileged = secureExecution()
 
 const
   SQLITE_OK = 0.cint
@@ -236,7 +354,7 @@ proc sqliteAvailable*(): bool =
   libraryLoaded
 
 proc loadFrom(path: string; problem: var string): bool =
-  let handle = loadLib(path)
+  let handle = loadLibraryByPath(path)
   if handle.isNil:
     problem = path & ": cannot be loaded"
     return false
@@ -296,22 +414,15 @@ proc loadSqliteLibrary() =
   ## Runs once, at module initialisation, before this process has created
   ## any thread -- so the bindings are written single-threaded and only ever
   ## read afterwards.
-  var candidates: seq[string] = @[]
-  var overridden = getEnv(sqliteLibraryVariable)
-  var ignored = ""
-  if overridden.len > 0 and secureExecution():
-    ignored = "; " & sqliteLibraryVariable &
-      " ignored in a secure-execution process"
-    overridden = ""
-  if overridden.len > 0:
-    candidates.add(overridden)
-  else:
-    if builtSqliteLibrary.len > 0:
-      candidates.add(builtSqliteLibrary)
-    for name in platformSqliteNames:
-      candidates.add(name)
+  let context = currentSqliteLoadContext()
+  let plan = sqliteCandidatePlan(context)
+  let ignored =
+    if plan.overridden or plan.note.len == 0: ""
+    else: "; " & plan.note
   var problems: seq[string] = @[]
-  for candidate in candidates:
+  if plan.overridden and plan.note.len > 0:
+    problems.add(plan.note)
+  for candidate in plan.candidates:
     var problem = ""
     if loadFrom(candidate, problem):
       libraryLoaded = true
@@ -319,8 +430,11 @@ proc loadSqliteLibrary() =
       return
     problems.add(problem)
   let reason =
-    if overridden.len > 0:
-      sqliteLibraryVariable & "=" & overridden & " (" & problems.join("; ") & ")"
+    if plan.overridden:
+      sqliteLibraryVariable & "=" & context.overrideValue & " (" &
+        problems.join("; ") & ")"
+    elif problems.len == 0:
+      "no SQLite library could be loaded (no candidate library)"
     else:
       "no SQLite library could be loaded (" & problems.join("; ") & ")"
   setReport(reason & ignored)

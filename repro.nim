@@ -411,14 +411,12 @@ package runquota:
       # AND, ON WINDOWS, THE SQLITE LIBRARY THE STORES LOAD. On Linux and
       # macOS the flake records nixpkgs' library in `RUNQUOTA_SQLITE_LIBRARY`
       # for every binary and test. Windows has no such recording, and the
-      # tool store's `sqlite3` package carries only the command-line tools, so
-      # without this the stores load whichever `sqlite3.dll` the loader finds
-      # first on the action's search path (on CI, the one in the Reprobuild
-      # install; on a workstation, any stray copy), and
-      # `t_observation_store_degradation` has no library to name. Windows'
-      # own `winsqlite3.dll` (System32, the last of `sqlite_inproc`'s
-      # platform names) is the library every Windows host has; naming it makes
-      # it the only candidate. It is the OPERATING SYSTEM's SQLite, not one the
+      # tool store's `sqlite3` package carries only the command-line tools, and
+      # `t_observation_store_degradation` needs a library to name. Windows'
+      # own `winsqlite3.dll` is the library every Windows host has; naming it
+      # makes it the only candidate, and `sqlite_inproc` reads a bare file name
+      # in this variable as that file in the system directory, never as a
+      # name to search for (SEC-1026). It is the OPERATING SYSTEM's SQLite, not one the
       # tool store pins: pinning a library (naming a provisioned package's
       # file in an action's environment) needs Reprobuild DSL features that do
       # not exist yet, so its version is whatever the Windows build ships.
