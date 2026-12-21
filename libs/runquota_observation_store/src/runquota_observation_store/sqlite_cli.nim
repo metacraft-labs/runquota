@@ -33,9 +33,11 @@ export sqlite_inproc
 
 const
   nullMarker* = "~"
-  sqliteTool* = "sqlite3"
-    ## The command-line tool's name. Nothing in RunQuota runs it any more;
-    ## it is kept for tests that drive the tool directly against a store.
+
+# Nothing here, or anywhere in RunQuota's libraries and executables, starts
+# the ``sqlite3`` command-line tool: a tool named without a directory is
+# found through the PATH, and the daemon runs as a service (SEC-1026).
+# ``tests/unit/t_sqlite_library_candidates`` scans the sources for it.
 
 type
   SqliteOutcome* = object

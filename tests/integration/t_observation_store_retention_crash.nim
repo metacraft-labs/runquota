@@ -370,7 +370,7 @@ proc startWalPin(path: string): Process =
   ## resetting; with one, both the calibration run and the killed run
   ## accumulate monotonically and the threshold means the same thing in
   ## both.
-  result = startProcess(sqliteTool, args = ["-batch", path],
+  result = startProcess("sqlite3", args = ["-batch", path],
     options = {poUsePath, poStdErrToStdOut})
   result.inputStream.write("begin;\nselect count(*) from executions;\n")
   result.inputStream.flush()
