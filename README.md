@@ -75,6 +75,9 @@ Query current machine usage and active leases:
 runquota status
 ```
 
+`runquota --help` lists every verb, and `runquota VERB --help` prints one
+verb's flags, exit statuses and output. An unknown verb exits 2.
+
 ## Documentation
 
 - **[The RunQuota Book](https://metacraft-labs.github.io/runquota/)** (source in `docs/book-isonim/`):

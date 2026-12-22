@@ -30,18 +30,26 @@ import runquota_daemon/host_load
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 
-const configUsage* =
-  "  runquota config path\n" &
-  "  runquota config show [--file PATH]\n" &
-  "  runquota config set KEY VALUE [--file PATH] [--no-reload]\n" &
-  "  runquota config unset KEY [--file PATH] [--no-reload]\n" &
-  "  runquota config reload\n" &
-  "    KEY is machine.memory_bytes (VALUE may be 96GiB, 512MiB, 64GB, ...),\n" &
-  "    machine.cpu_milli, pools.NAME, admission.order (e.g.\n" &
-  "    starvation,fair-share,arrival), admission.max-wait (e.g. 90s) or\n" &
-  "    admission.share-between-users (drf or none). set/unset check the edit with the\n" &
-  "    daemon's own reader, write the file atomically, and ask the running\n" &
-  "    daemon to reload it; reload asks it to re-read a file edited by hand.\n"
+const
+  # One synopsis per `config` sub-verb, so the CLI's verb table
+  # (`verb_help`) can give each its own `--help`; `configUsage` is all of
+  # them, in the order the general usage shows them.
+  configPathSynopsis* = "  runquota config path\n"
+  configShowSynopsis* = "  runquota config show [--file PATH]\n"
+  configSetSynopsis* =
+    "  runquota config set KEY VALUE [--file PATH] [--no-reload]\n"
+  configUnsetSynopsis* =
+    "  runquota config unset KEY [--file PATH] [--no-reload]\n"
+  configReloadSynopsis* =
+    "  runquota config reload\n" &
+    "    KEY is machine.memory_bytes (VALUE may be 96GiB, 512MiB, 64GB, ...),\n" &
+    "    machine.cpu_milli, pools.NAME, admission.order (e.g.\n" &
+    "    starvation,fair-share,arrival), admission.max-wait (e.g. 90s) or\n" &
+    "    admission.share-between-users (drf or none). set/unset check the edit with the\n" &
+    "    daemon's own reader, write the file atomically, and ask the running\n" &
+    "    daemon to reload it; reload asks it to re-read a file edited by hand.\n"
+  configUsage* = configPathSynopsis & configShowSynopsis & configSetSynopsis &
+    configUnsetSynopsis & configReloadSynopsis
 
 type
   ConfigOptions = object

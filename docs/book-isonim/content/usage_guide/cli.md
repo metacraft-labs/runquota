@@ -8,6 +8,7 @@ order: 2
 usage:
   runquota --version
   runquota --help
+  runquota VERB [SUB-VERB] --help
   runquota status [--json]
   runquota sessions --json
   runquota leases --json
@@ -35,11 +36,29 @@ usage:
   runquota endpoint attest [--fd] -- COMMAND [ARG...]
 ```
 
-`runquota --help` prints this usage on stdout and exits **0**. Any other
-invocation the CLI does not recognise, no arguments at all included, is a usage
-error: the usage goes to stderr and the exit is **2**, as for a bad argument to
-any verb below. `--version` and `--help` are accepted only as the sole
-argument.
+`runquota --help` (or `-h`) prints this usage on stdout and exits **0**.
+`runquota VERB --help` and `runquota VERB SUB-VERB --help` print that verb's
+own help on stdout and exit **0**: its synopsis, each flag with a one-line
+meaning, its exit statuses and, for a verb that prints a table or JSON, its
+columns or fields. `--help` may come anywhere after the verb, and the other
+arguments are then ignored: nothing is connected to and nothing is changed.
+After a bare `--` it belongs to the wrapped command (`runquota run -- make
+--help` runs `make --help`).
+
+Anything the CLI does not recognise is a usage error, and the exit is **2**,
+as for a bad argument to any verb below:
+
+- an unknown verb prints `runquota: unrecognised verb 'VERB'` and the usage
+  on stderr and nothing on stdout, even when `--help` follows it; with
+  `--json` among the arguments, stdout carries
+  `{"error":"unrecognised verb 'VERB'"}`;
+- an unknown sub-verb prints `runquota: unrecognised 'VERB' verb 'SUB-VERB'`
+  and that verb's help on stderr;
+- a known verb given arguments it does not take, and a bare `runquota` with
+  no arguments, print the relevant usage on stderr.
+
+So `runquota VERB --help` exiting 0 is the way for a script to learn whether
+a verb exists in the installed build; do not grep the help text for it.
 
 The `stats` verbs have a page of their own:
 [Reading the history](/usage_guide/stats).

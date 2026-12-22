@@ -26,6 +26,8 @@ import runquota_cli_support/sizing_command
 import runquota_cli_support/vm_command
 import runquota_cli_support/expect_growth_command
 import runquota_cli_support/endpoint_command
+import runquota_cli_support/verb_help
+export verb_help
 import runquota_process/memory_cap_unit
 import runquota_process/cgroup_placement
 import runquota_core/memory_cap
@@ -38,97 +40,17 @@ proc renderVersion*(programName: string): string =
   programName & " " & versionString()
 
 proc renderUsage*(programName: string): string =
+  ## The general usage: every command of the verb table (`verb_help`), in
+  ## its order. Each verb's own help (`renderVerbHelp`) is rendered from the
+  ## same entries, so the two cannot drift apart.
   programName & " " & versionString() & "\n" &
     "usage:\n" &
     "  " & programName & " --version\n" &
-    "  " & programName & " status [--json]\n" &
-    "  " & programName & " sessions --json\n" &
-    "  " & programName & " leases --json\n" &
-    "  " & programName & " topology --json\n" &
-    "  " & programName & " estimates --json\n" &
-    "  " & programName & " observations --json\n" &
-    "  " & programName & " explain SESSION_ID\n" &
-    "  " & programName & " daemon start [RUNQUOTAD_ARG...]\n" &
-    "    starts a detached runquotad (with those flags) unless one answers;\n" &
-    "    its output goes to --log-file, by default the per-user runquotad.log\n" &
-    "  " & programName & " daemon stop [--wait] [--timeout SECONDS]\n" &
-    "    the daemon exits once no client is connected to it; it cuts off no\n" &
-    "    build in flight. --wait waits for the exit (exit 3 on timeout)\n" &
-    "  " & programName & " daemon status\n" &
-    "  " & programName & " daemon pin [RUNQUOTAD | --clear]\n" &
-    "    pins the runquotad every session of this user starts (POSIX): repro\n" &
-    "    reads it after RUNQUOTAD_BIN and before PATH. With no argument,\n" &
-    "    prints the pin; --clear removes it\n" &
-    "  " & programName & " session set GROUP [--priority urgent|high|normal|low]\n" &
-    "      [--cache-deadline YYYY-MM-DDTHH:MM:SSZ|none | --cache-ttl SECONDS]\n" &
-    "    change a session group's priority or prompt-cache deadline; only the\n" &
-    "    group's owner may (exit 1 when the daemon refuses, 2 on bad arguments)\n" &
-    configUsage.replace("  runquota ", "  " & programName & " ") &
-    "  " & programName & " nix-build-hook VERBOSITY\n" &
-    "    a nix-daemon build hook (build-hook = <path> nix-build-hook in nix.conf):\n" &
-    "    each derivation build waits for a lease in its requester's session\n" &
-    "    group, as wide as the build's cores; with no daemon, builds unadmitted\n" &
-    "  " & programName & " vm hold --name NAME --cpu-milli N --memory-bytes N [--machine ID]\n" &
-    "      (--pid PID [--vsock-cid CID] | --started-from-stdin)\n" &
-    "      [--restart-grace SECONDS -- PROBE [ARGS...]]\n" &
-    "    holds a virtual machine's shape on the host daemon while the VM's\n" &
-    "    process runs: prints 'granted LEASE', reads '<pid> [<vsock-cid>]' on\n" &
-    "    stdin, prints 'started', releases when that process exits\n" &
-    ExpectGrowthUsage.replace("  runquota ", "  " & programName & " ") &
-    EndpointUsage.replace("  runquota ", "  " & programName & " ") &
-    "  " & programName & " pressure [--group GROUP] [--json]\n" &
-    "    build-wait pressure per host, session group, open session and class\n" &
-    "    (exit 1 when the daemon cannot be reached or predates it, 2 on bad\n" &
-    "    arguments)\n" &
-    "  " & programName & " pressure report [--class CLASS]\n" &
-    "    a pool's reporting session: reads 'class-queue <started-unix-millis>\n" &
-    "    <length-millis>' lines and reports each as a wait of CLASS's queue\n" &
-    "  " & programName & " profile [--project P] [--entry-point E] [--quantile Q] [--since 30d] [--host-profile current|all] [--all-users] [--json]\n" &
-    "    per project, entry point and host profile: peak memory per job, CPU,\n" &
-    "    duration, width and write rate from the observation store\n" &
-    "  " & programName & " sizing --project P --cpus N[,N...] [--entry-point E] [--quantile Q] [--since 30d] [--host-profile current|all] [--all-users] [--json]\n" &
-    "    replays the project's recorded runs at N CPUs: the memory N CPUs need\n" &
-    "    (a quantile over runs of the peak concurrent memory) plus the baseline\n" &
-    "    not attributable to leases; caveats say what data was missing\n" &
-    "  " & programName & " observations export --format sizing --project P [--entry-point E] [--since 30d] [--host-profile current|all] [--all-users] [--redact default|strict|none]\n" &
-    "    the records sizing replays, as NDJSON on stdout (redacted, default\n" &
-    "    policy 'default'); scripts/sizing-replay.mjs replays them offline.\n" &
-    "    profile/sizing/export exit codes are those of stats\n" &
-    "  " & programName & " stats-table [KEY]\n" &
-    "  " & programName & " stats capture [--json]\n" &
-    "  " & programName & " stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]\n" &
-    "  " & programName & " stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]\n" &
-    "    export writes one JSON object per execution to stdout (NDJSON) and its\n" &
-    "    status to stderr, so 'stats export | jq ...' works; every recorded\n" &
-    "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
-    "  " & programName & " stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]\n" &
-    "    summary prints one line per hardware profile over the newest --limit\n" &
-    "    rows (default and most 600): runs, p50/p90/max duration over complete\n" &
-    "    rows, peak memory, how the runs ended, and the last pass and failure.\n" &
-    "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
-    "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--verbose] -- COMMAND [ARG...]\n" &
-    "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
-    "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
-    "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
-    "    on stderr where it cannot be enforced); --expect-mem SIZE admits a\n" &
-    "    key with no learned memory figure at SIZE (a hint, never a cap; the\n" &
-    "    learned figure governs once there is one); --state-dependent-peak\n" &
-    "    says the command's peak depends on state it does not name (cargo's\n" &
-    "    target dir), so its memory cap is never learned from its history.\n" &
-    "    --lane NAME runs the step in session group NAME (its lane) and gives\n" &
-    "    the command RUNQUOTA_SESSION=NAME, in place of an inherited one.\n" &
-    "    Exits with the command's\n" &
-    "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
-    "    cannot start\n" &
-    "  " & programName & " jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
-    "    runs COMMAND under one lease and serves it a GNU make jobserver (FIFO)\n" &
-    "    of N-1 tokens for an N-slot grant, through MAKEFLAGS/CARGO_MAKEFLAGS;\n" &
-    "    with RUNQUOTA_PARENT_LEASE set the lease is a sub-lease of that parent.\n" &
-    "    Exit statuses as for run\n" &
-    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
-    "    --project/--entry-point declare what the session works for (sizing);\n" &
-    "    they override RUNQUOTA_PROJECT/RUNQUOTA_ENTRY_POINT"
+    "  " & programName & " --help, or " & programName &
+      " VERB [SUB-VERB] --help for one verb's flags, exit statuses and\n" &
+    "    output (exit 0; an unknown verb or sub-verb exits 2)\n" &
+    renderSynopses(programName).strip(leading = false, trailing = true,
+      chars = {'\n'})
 
 proc parseMemory(value: string): uint64 =
   let lower = value.toLowerAscii()
@@ -1081,7 +1003,7 @@ proc runPressure(programName: string; args: seq[string]): int =
     else:
       stderr.writeLine("runquota pressure: unrecognised argument '" &
         args[i] & "'")
-      stderr.writeLine(renderUsage(programName))
+      stderr.writeLine(renderVerbHelp(programName, "pressure"))
       return 2
   var answer = ""
   try:
@@ -1795,7 +1717,13 @@ proc runStats(programName: string; args: seq[string]): int =
     # rule that nothing else ever does has to hold on the error paths too
     # -- those are exactly the paths a caller has not looked at yet.
     stderr.writeLine(refusal)
-    stderr.writeLine(renderUsage(programName))
+    # The help of the verb asked for when it was recognised, else of all
+    # of `stats`.
+    let words = @["stats"] & args
+    let at = subVerbIndex("stats", words)
+    let subVerb =
+      if at < words.len and isSubVerb("stats", words[at]): words[at] else: ""
+    stderr.writeLine(renderVerbHelp(programName, "stats", subVerb))
     return 2
   if options.fleet:
     return runFleetStats(options)
@@ -1805,167 +1733,271 @@ proc runStats(programName: string; args: seq[string]): int =
   of svExport: runStatsExport(options)
   of svSummary: runStatsSummary(options)
 
+proc wantsVerbHelp*(args: openArray[string]): bool =
+  ## Whether the words after a verb ask for its help: `--help` or `-h`
+  ## anywhere among them, up to a bare `--`. The words after `--` are a
+  ## wrapped command's (`run -- CMD --help` runs `CMD --help`).
+  for arg in args:
+    if arg == "--":
+      return false
+    if arg in ["--help", "-h"]:
+      return true
+  false
+
+proc refuseUsage(programName, reason, help: string;
+                 args: openArray[string]): int =
+  ## A usage error: `<program>: <reason>` and then `help` on stderr, exit 2.
+  ## Nothing goes to stdout except, under `--json`, the reason as the JSON
+  ## error object the dispatcher's error path also writes, so a `--json`
+  ## caller always has one object to parse.
+  if "--json" in args:
+    echo $(%*{"error": reason})
+  stderr.writeLine(programName & ": " & reason)
+  stderr.writeLine(help)
+  2
+
 proc runThinApp*(programName: string): int =
+  ## The CLI's dispatcher. Every verb it answers is an entry of the verb
+  ## table (`verb_help`): a first word that is not one is a usage error
+  ## (exit 2), as is an unknown sub-verb and a known verb given arguments
+  ## it does not take. `<verb> [<sub-verb>] --help` prints that verb's own
+  ## help and exits 0 before anything is connected to or changed, which
+  ## makes it the supported probe for whether a verb exists.
   let args = commandLineParams()
   if wantsVersion(args):
     echo renderVersion(programName)
     return 0
-  if args.len >= 1:
-    try:
-      case args[0]
-      of "status":
-        return printStatus(args.len == 2 and args[1] == "--json")
-      of "sessions":
-        if args.len == 2 and args[1] == "--json":
-          return printInspection("sessions")
-      of "leases":
-        if args.len == 2 and args[1] == "--json":
-          return printInspection("leases")
-      of "topology":
-        if args.len == 2 and args[1] == "--json":
-          return printInspection("topology")
-      of "estimates":
-        # The daemon's learned estimates per command stats key: memory,
-        # the CPU shape, and the learned I/O class with its figures.
-        if args.len == 2 and args[1] == "--json":
-          return printInspection("estimates")
-      of "observations":
-        # Whether capture is on, which store is open, and how many
-        # in-flight client reports were accepted, refused or dropped.
-        # `--no-write-stats` and a store that degraded look identical from
-        # outside otherwise, and an operator who cannot tell them apart
-        # cannot tell a deliberate decision from a broken host.
-        if args.len == 2 and args[1] == "--json":
+  if args.len == 0:
+    # Nothing was asked for, so this is not a request for help.
+    stderr.writeLine(renderUsage(programName))
+    return 2
+  if args[0] in ["--help", "-h"]:
+    echo renderUsage(programName)
+    return 0
+  let verb = args[0]
+  if not isVerb(verb):
+    # `--help` never turns an unknown verb into a success.
+    return refuseUsage(programName, "unrecognised verb '" & verb & "'",
+      renderUsage(programName), args)
+  let verbHelp = renderVerbHelp(programName, verb)
+  # THE SUB-VERB, checked before `--help` is honoured, so `<verb>
+  # <misspelt> --help` is refused rather than answered.
+  let subVerbs = subVerbsOf(verb)
+  let subAt = subVerbIndex(verb, args)
+  var subVerb = ""
+  if subVerbs.len > 0:
+    if subAt < args.len and not args[subAt].startsWith("-"):
+      if args[subAt] notin subVerbs:
+        return refuseUsage(programName, "unrecognised '" & verb &
+          "' verb '" & args[subAt] & "'", verbHelp, args)
+      subVerb = args[subAt]
+    elif not hasOwnForm(verb) and not wantsVerbHelp(args[1 .. ^1]):
+      return refuseUsage(programName, "'" & verb & "' needs a verb: " &
+        subVerbs.join(", "), verbHelp, args)
+  if wantsVerbHelp(args[1 .. ^1]):
+    echo renderVerbHelp(programName, verb, subVerb)
+    return 0
+  # A known verb given arguments it does not take: refused with its help.
+  let rest = if subVerb.len > 0: args[subAt + 1 .. ^1] else: args[1 .. ^1]
+  let wrongArguments = proc(): int =
+    let name = if subVerb.len > 0: verb & " " & subVerb else: verb
+    let reason =
+      if rest.len == 0: "missing arguments for '" & name & "'"
+      else: "unexpected arguments for '" & name & "': " & rest.join(" ")
+    refuseUsage(programName, reason,
+      renderVerbHelp(programName, verb, subVerb), args)
+  let onlyJson = rest.len == 1 and rest[0] == "--json"
+  # A TABLE ENTRY WITH NO DISPATCH is a defect of this build, never of the
+  # caller's command line, and must not fall into a neighbouring command:
+  # every sub-verb below has its own `of`, and every `else` comes here.
+  let unwired = proc(): int =
+    let name = if subVerb.len > 0: verb & " " & subVerb else: verb
+    stderr.writeLine(programName & ": verb '" & name &
+      "' is listed but not wired in this build")
+    1
+  # The verbs that have sub-verbs dispatch on them below; any other verb
+  # given one by the table is not wired.
+  if subVerb.len > 0 and verb notin ["observations", "bench", "fleet",
+      "daemon", "stats", "pressure", "vm", "session", "config", "endpoint"]:
+    return unwired()
+  try:
+    case verb
+    of "status":
+      if rest.len == 0 or onlyJson:
+        return printStatus(onlyJson)
+      return wrongArguments()
+    of "sessions", "leases", "topology", "estimates":
+      # The daemon's inspection JSON for these subjects; `estimates` is
+      # its learned estimates per command stats key: memory, the CPU
+      # shape, and the learned I/O class with its figures.
+      if onlyJson:
+        return printInspection(verb)
+      return wrongArguments()
+    of "observations":
+      # Whether capture is on, which store is open, and how many
+      # in-flight client reports were accepted, refused or dropped.
+      # `--no-write-stats` and a store that degraded look identical from
+      # outside otherwise, and an operator who cannot tell them apart
+      # cannot tell a deliberate decision from a broken host.
+      case subVerb
+      of "export":
+        # `--format sizing`: the sizing records, NDJSON on stdout.
+        return runSizingVerb("export", rest)
+      of "":
+        if onlyJson:
           return printInspection("observations")
-        if args.len >= 2 and args[1] == "export":
-          # `--format sizing`: the sizing records, NDJSON on stdout.
-          return runSizingVerb("export", args[2 .. ^1])
-      of "bench":
-        # `bench record`: a benchmark run's results, through the daemon,
-        # with the CI job's OIDC token (`bench`).
-        if args.len >= 2 and args[1] == "record":
-          return runBenchRecord(args[2 .. ^1])
-        # `bench compare` and `bench history`: reads of the fleet hub.
-        if args.len >= 2 and args[1] == "compare":
-          return runBenchCompare(args[2 .. ^1])
-        if args.len >= 2 and args[1] == "history":
-          return runBenchHistory(args[2 .. ^1])
-        stderr.writeLine(benchUsage & "\n" & compareUsage & "\n" &
-          historyUsage)
-        return 2
-      of "fleet":
-        # `fleet ship`: the shipper a timer runs (`fleet_ship`).
-        if args.len >= 2 and args[1] == "ship":
-          return runFleetShip(args[2 .. ^1])
-        # `fleet share on|off`: the caller's own consent (`fleet_ship`).
-        if args.len >= 2 and args[1] == "share":
-          return runFleetShare(args[2 .. ^1])
-        # Shipping to the fleet store, the host's half: whether this host
-        # ships, the journal's cursor and backlog, the shipper's backoff and
-        # the rows pruned before export (`fleet` of `observations --json`).
-        if args.len >= 2 and args[1] == "status":
-          var client = connectDefault()
-          defer: client.close()
-          let fleet = parseJson(client.inspectionJson("observations")){
-            "observations"}{"fleet"}
-          if fleet.isNil:
-            stderr.writeLine("runquota fleet status: the daemon reports no " &
-              "fleet state (it predates the fleet store)")
-            return 1
-          if args.len == 3 and args[2] == "--json":
-            echo $fleet
-          else:
-            echo "configured: ", fleet{"configured"}.getBool,
-              "  journal: ", (if fleet{"journal_on"}.getBool: "on" else: "off")
-            let store = fleet{"store"}
-            if not store.isNil and store.kind == JObject and
-                store.hasKey("acked_seq"):
-              echo "acknowledged seq: ", store{"acked_seq"}.getBiggestInt,
-                "  backlog: ", store{"backlog"}.getBiggestInt,
-                "  failures: ", store{"consecutive_failures"}.getBiggestInt
-              if store{"last_error"}.kind == JString:
-                echo "last error: ", store{"last_error"}.getStr
-              for table, rows in store{"unshipped_pruned"}.pairs:
-                echo "pruned before export: ", table, " ", rows.getBiggestInt
-          return 0
-      of "profile":
-        return runSizingVerb("profile", args[1 .. ^1])
-      of "sizing":
-        return runSizingVerb("sizing", args[1 .. ^1])
-      of "explain":
-        if args.len == 2:
-          return printInspection("explain", sessionId(parseUInt(args[1])))
-      of "daemon":
-        if args.len >= 2 and args[1] == "start":
-          return runDaemonStart(args[2 .. ^1])
-        if args.len >= 2 and args[1] == "stop":
-          return runDaemonStop(args[2 .. ^1])
-        if args.len >= 2 and args[1] == "pin":
-          return runDaemonPin(args[2 .. ^1])
-        if args.len == 2 and args[1] == "status":
-          return printStatus(false)
-      of "stats-table":
-        # The published aggregate table as THIS client sees it. Reading it
-        # costs no round trip, which is the entire point, so an operator
-        # asking what the daemon has published does not perturb the daemon.
-        if args.len == 1:
-          return printStatsTable("")
-        if args.len == 2:
-          return printStatsTable(args[1])
-      of "stats":
-        # THE OBSERVATION STORE'S READ PATH. Distinct from `stats-table`
-        # above, which is the published aggregate CACHE as this client maps
-        # it: that one answers "what has the daemon published for
-        # admission", this one answers "what has this host recorded".
-        return runStats(programName, args[1 .. ^1])
-      of "acquire":
-        return runDebugAcquire(args[1 .. ^1])
-      of "run":
-        # A lease for the duration of a command, with the
-        # grant handed to the tool through an adapter. Kept in its own
-        # module (`runquota_cli_support/run_command`) so this dispatcher
-        # carries one line of it.
-        return runRun(args[1 .. ^1], clientFailureText, versionString())
-      of "jobserver":
-        # One lease for a jobserver client, its slots served as GNU make
-        # jobserver tokens (`runquota_cli_support/jobserver_command`).
-        return runJobserver(args[1 .. ^1], clientFailureText, versionString())
-      of "pressure":
-        return runPressure(programName, args[1 .. ^1])
-      of "expect-growth":
-        # A command's expected memory growth: the persistent form of
-        # `RUNQUOTA_MEMORY_CAP=off|SIZE`
-        # (`runquota_cli_support/expect_growth_command`).
-        return runExpectGrowth(args[1 .. ^1], clientFailureText)
-      of "vm":
-        # A virtual machine's registration, held for the VM's life
-        # (`runquota_cli_support/vm_command`).
-        if args.len >= 2 and args[1] == "hold":
-          return runVmHold(args[2 .. ^1], versionString())
-      of HookVerb:
-        # Nix daemon builds under leases: the daemon's `build-hook`
-        # (`runquota_cli_support/nix_hook`).
-        return runNixBuildHook(args[1 .. ^1], versionString())
-      of "session":
-        if args.len >= 2 and args[1] == "set":
-          return runSessionSet(args[2 .. ^1])
-      of "config":
-        # THE HOST BUDGET FILE: who writes it, and how a running daemon
-        # learns it changed.
-        return runConfig(args[1 .. ^1])
-      of "endpoint":
-        # An endpoint attested for a user namespace that cannot name the
-        # daemon's account (`runquota_cli_support/endpoint_command`).
-        return runEndpoint(args[1 .. ^1])
+        return wrongArguments()
       else:
-        discard
-    except CatchableError as error:
-      # An error is never on stdout as text: a `--json` caller parses
-      # stdout, and "Permission denied" there was no parseable output. It
-      # gets the error as JSON; everyone gets the message on stderr.
-      if "--json" in args:
-        echo $(%*{"error": error.msg})
-      stderr.writeLine(error.msg)
-      return 1
-  echo renderUsage(programName)
-  0
+        return unwired()
+    of "bench":
+      # `bench record`: a benchmark run's results, through the daemon,
+      # with the CI job's OIDC token (`bench`). `bench compare` and
+      # `bench history`: reads of the fleet hub.
+      case subVerb
+      of "record": return runBenchRecord(rest)
+      of "compare": return runBenchCompare(rest)
+      of "history": return runBenchHistory(rest)
+      else: return unwired()
+    of "fleet":
+      case subVerb
+      of "ship":
+        # The shipper a timer runs (`fleet_ship`).
+        return runFleetShip(rest)
+      of "share":
+        # The caller's own consent (`fleet_ship`).
+        return runFleetShare(rest)
+      of "status":
+        # Shipping to the fleet store, the host's half: whether this host
+        # ships, the journal's cursor and backlog, the shipper's backoff
+        # and the rows pruned before export (`fleet` of `observations
+        # --json`).
+        if rest.len > 0 and not onlyJson:
+          return wrongArguments()
+        var client = connectDefault()
+        defer: client.close()
+        let fleet = parseJson(client.inspectionJson("observations")){
+          "observations"}{"fleet"}
+        if fleet.isNil:
+          stderr.writeLine("runquota fleet status: the daemon reports no " &
+            "fleet state (it predates the fleet store)")
+          return 1
+        if onlyJson:
+          echo $fleet
+        else:
+          echo "configured: ", fleet{"configured"}.getBool,
+            "  journal: ", (if fleet{"journal_on"}.getBool: "on" else: "off")
+          let store = fleet{"store"}
+          if not store.isNil and store.kind == JObject and
+              store.hasKey("acked_seq"):
+            echo "acknowledged seq: ", store{"acked_seq"}.getBiggestInt,
+              "  backlog: ", store{"backlog"}.getBiggestInt,
+              "  failures: ", store{"consecutive_failures"}.getBiggestInt
+            if store{"last_error"}.kind == JString:
+              echo "last error: ", store{"last_error"}.getStr
+            for table, rows in store{"unshipped_pruned"}.pairs:
+              echo "pruned before export: ", table, " ", rows.getBiggestInt
+        return 0
+      else:
+        return unwired()
+    of "profile", "sizing":
+      return runSizingVerb(verb, rest)
+    of "explain":
+      if rest.len == 1:
+        var id: uint
+        try:
+          id = parseUInt(rest[0])
+        except ValueError:
+          return wrongArguments()
+        return printInspection("explain", sessionId(id))
+      return wrongArguments()
+    of "daemon":
+      case subVerb
+      of "start": return runDaemonStart(rest)
+      of "stop": return runDaemonStop(rest)
+      of "pin": return runDaemonPin(rest)
+      of "status":
+        if rest.len == 0:
+          return printStatus(false)
+        return wrongArguments()
+      else:
+        return unwired()
+    of "stats-table":
+      # The published aggregate table as THIS client sees it. Reading it
+      # costs no round trip, which is the entire point, so an operator
+      # asking what the daemon has published does not perturb the daemon.
+      if rest.len == 0:
+        return printStatsTable("")
+      if rest.len == 1:
+        return printStatsTable(rest[0])
+      return wrongArguments()
+    of "stats":
+      # THE OBSERVATION STORE'S READ PATH. Distinct from `stats-table`
+      # above, which is the published aggregate CACHE as this client maps
+      # it: that one answers "what has the daemon published for
+      # admission", this one answers "what has this host recorded".
+      case subVerb
+      of "capture", "top", "export", "summary":
+        return runStats(programName, args[1 .. ^1])
+      else:
+        return unwired()
+    of "acquire":
+      return runDebugAcquire(rest)
+    of "run":
+      # A lease for the duration of a command, with the
+      # grant handed to the tool through an adapter. Kept in its own
+      # module (`runquota_cli_support/run_command`) so this dispatcher
+      # carries one line of it.
+      return runRun(rest, clientFailureText, versionString())
+    of "jobserver":
+      # One lease for a jobserver client, its slots served as GNU make
+      # jobserver tokens (`runquota_cli_support/jobserver_command`).
+      return runJobserver(rest, clientFailureText, versionString())
+    of "pressure":
+      case subVerb
+      of "", "report":
+        return runPressure(programName, args[1 .. ^1])
+      else:
+        return unwired()
+    of "expect-growth":
+      # A command's expected memory growth: the persistent form of
+      # `RUNQUOTA_MEMORY_CAP=off|SIZE`
+      # (`runquota_cli_support/expect_growth_command`).
+      return runExpectGrowth(rest, clientFailureText)
+    of "vm":
+      # A virtual machine's registration, held for the VM's life
+      # (`runquota_cli_support/vm_command`).
+      case subVerb
+      of "hold": return runVmHold(rest, versionString())
+      else: return unwired()
+    of HookVerb:
+      # Nix daemon builds under leases: the daemon's `build-hook`
+      # (`runquota_cli_support/nix_hook`).
+      return runNixBuildHook(rest, versionString())
+    of "session":
+      case subVerb
+      of "set": return runSessionSet(rest)
+      else: return unwired()
+    of "config":
+      # THE HOST BUDGET FILE: who writes it, and how a running daemon
+      # learns it changed.
+      case subVerb
+      of "path", "show", "set", "unset", "reload":
+        return runConfig(args[1 .. ^1])
+      else:
+        return unwired()
+    of "endpoint":
+      # An endpoint attested for a user namespace that cannot name the
+      # daemon's account (`runquota_cli_support/endpoint_command`).
+      case subVerb
+      of "attest": return runEndpoint(args[1 .. ^1])
+      else: return unwired()
+    else:
+      return unwired()
+  except CatchableError as error:
+    # An error is never on stdout as text: a `--json` caller parses
+    # stdout, and "Permission denied" there was no parseable output. It
+    # gets the error as JSON; everyone gets the message on stderr.
+    if "--json" in args:
+      echo $(%*{"error": error.msg})
+    stderr.writeLine(error.msg)
+    return 1

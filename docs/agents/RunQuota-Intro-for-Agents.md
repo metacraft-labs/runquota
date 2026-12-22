@@ -51,6 +51,11 @@ on), and **`termination`** (`exited` / `signalled` / `timeout` /
 
 ## Non-Interactive Use
 
+- `runquota VERB [SUB-VERB] --help` prints that verb's flags, exit statuses
+  and output fields on stdout and exits 0, without contacting the daemon.
+  An unknown verb or sub-verb exits **2** with the refusal on stderr (under
+  `--json`, `{"error": ...}` on stdout), so the exit status of
+  `runquota VERB --help` tells a script whether this build has the verb.
 - `runquota stats export [KEY]` writes **NDJSON on stdout**, one object per
   execution, newest first. The status goes to **stderr**. Pipe it straight
   into `jq`.
