@@ -8,14 +8,14 @@
 # job compiles `repro.nim`; the nix jobs never do (their `sqlite3` tool is
 # `pkgs.sqlite` in the dev shell).
 #
-# Pinned to an exact revision (reprobuild-packages 56ffd67, the catalog of
-# reprobuild 33be1e9964, published on its `agents` branch; it declares the
+# Pinned to an exact revision (the reprobuild-packages revision repro.lock
+# records, the catalog reprobuild pins; from 56ffd67 on it declares the
 # version of sqlite3's Windows archives, which `uses: "sqlite3 >=3"` needs)
 # rather than `=dev`, which clone-siblings warns makes the build not
 # reproducible. The
 # catalog is also locked by the flake input used by the owning Nix shell.
 # Keep this non-Nix CI pin aligned with that source constructor.
-reprobuild-packages=9275b5789b01d5bc8baa3de93ffff3e910968a7a
+reprobuild-packages=ce609df3475fb625807c2db5ea007e5ded61cc38
 
 # RunQuota's source-library siblings, cloned at the revisions repro.lock
 # records for them (`deps`). They are bare names on purpose: the repro engine
