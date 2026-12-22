@@ -54,10 +54,12 @@
 ## a Nullable column where the view promised none). A view without a join
 ## (`v_fleet_names`, `v_owners`, `v_hardware`) needs none.
 ##
-## COLUMNS BY NAME. `v_runs` and `v_executions` list their event's columns
-## one by one (`r.host_id AS host_id`), never `r.*`: over a join ClickHouse
-## names a column the joined side also has by its qualified name,
-## `r.host_id`, which a dashboard could only quote. They are listed in the
+## COLUMNS BY NAME. No `v_*` view names a column by a qualified name
+## (`t_hub_views` reads every view's columns and refuses one). Over a join
+## ClickHouse names a column the joined side also has by its qualified
+## name, `r.host_id`, which a dashboard could only quote; so `v_runs` and
+## `v_executions` list their event's columns one by one
+## (`r.host_id AS host_id`), never `r.*`. They are listed in the
 ## order the hub declares the table (`ddl.fleetTables`), which is the
 ## table's own order on a store created at this revision; a column added to
 ## an older store by `ALTER TABLE` sits last in the table and in its
@@ -251,7 +253,14 @@ proc viewStatements*(database: string;
     exportViewStatement(database)]
 
 proc viewNames*(): seq[string] =
-  ## The views `viewStatements` creates, in creation order.
-  # The names do not depend on the tables' columns.
+  ## The views `viewStatements` creates, in creation order: the bare names
+  ## (`v_hosts`), as `system.tables` lists them.
+  # The names do not depend on the tables' columns. Each statement starts
+  # with `viewHeader`'s `CREATE OR REPLACE VIEW <d><name> `, so the name is
+  # the identifier that follows it, up to the first space: the clauses after
+  # it (`DEFINER = ...`) are not part of the name.
+  const prefix = "CREATE OR REPLACE VIEW "
   for statement in viewStatements("d", []):
-    result.add(statement.split(" AS ")[0].split(".")[^1])
+    doAssert statement.startsWith(prefix)
+    let qualified = statement[prefix.len .. ^1].split(' ', 1)[0]
+    result.add(qualified.split('.')[^1])

@@ -19,10 +19,11 @@
 ##   hardware. Grafana shows NULL as "no value" and drops it from a group,
 ##   where `''` would be a fleet name of its own. Mutation: a view made
 ##   without `join_use_nulls = 1`.
-## * `v_runs` and `v_executions` name every event column as the table
-##   does (`host_id`, never `e.host_id`), in the order the hub declares
-##   the table, which on this fresh store is the table's own. Mutation:
-##   `r.*` / `e.*` in place of the column list.
+## * No `v_*` view names a column by a qualified name (`e.host_id`), and
+##   `v_runs` and `v_executions` name every event column as the table
+##   does (`host_id`), in the order the hub declares the table, which on
+##   this fresh store is the table's own. Mutation: `r.*` / `e.*` in place
+##   of the column list.
 ## * A reader granted only the views and the rollups, as Grafana's
 ##   `grafana_ro` is, reads every view (and sees the hosts through one) and
 ##   both rollups, and is refused every other table. ClickHouse runs a view
@@ -34,7 +35,7 @@
 ## store's export ingested by the hub's own ingest. The Windows owners are
 ## inserted directly: the hosts that ship them are Windows hosts.
 
-import std/[strutils, tempfiles, os, unittest]
+import std/[algorithm, strutils, tempfiles, os, unittest]
 
 import runquota_core/sqlite_inproc
 import runquota_fleet_hub
@@ -90,12 +91,18 @@ suite "the fleet store's views":
 
   test "the events' columns are read by their own names":
     # `r.*` and `e.*` over a join named the shared columns `r.host_id`
-    # and `e.host_id`, which a reader can only quote.
-    for view in ["v_runs", "v_executions"]:
-      checkpoint view
-      check q("SELECT count() FROM system.columns WHERE database = " &
-        "'fleet' AND table = '" & view & "' AND position(name, '.') > 0") ==
-        "0"
+    # and `e.host_id`, which a reader can only quote. No view the hub
+    # makes may name a column so: every `v_*` view in the store is read,
+    # and the list is checked to hold every view the hub creates, so a
+    # view that failed to appear cannot pass by its absence.
+    check q("SELECT name FROM system.tables WHERE database = 'fleet' " &
+      "AND startsWith(name, 'v_') ORDER BY name") ==
+      viewNames().sorted().join("\n")
+    check q("SELECT count() FROM system.columns WHERE database = " &
+      "'fleet' AND startsWith(table, 'v_')") != "0"
+    check q("SELECT groupArray(table || '.' || name) FROM system.columns " &
+      "WHERE database = 'fleet' AND startsWith(table, 'v_') AND " &
+      "position(name, '.') > 0") == "[]"
     check q("SELECT count() FROM (SELECT host_id, hardware_id, task_id, " &
       "owner_uid FROM v_executions)") == "8"
     check q("SELECT count() FROM (SELECT host_id, project_id, owner_uid " &
