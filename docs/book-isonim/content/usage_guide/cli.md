@@ -745,6 +745,18 @@ A run that exceeds its cap is reported: the launcher prints what the cap
 was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
 
+**A run with no learned cap waits for room.** Its cap is the memory not
+promised to other work when its lease is granted, so a lease granted into
+almost no room would be killed at once. It is granted only once that much is
+free: 1 GiB (a sixteenth of the budget on a machine under 16 GiB), or the
+largest peak recorded for the command, a killed run's included.
+`--expect-mem` replaces both: your figure decides alone. The queue reason
+says `waiting for memory room` and names the figure. The wait for a recorded
+peak ends: it is never more than the budget less what is reserved for other
+classes, and after two `admission.max-wait` from when the request was queued
+(4 minutes by default) the run starts with the room there is, from that
+1 GiB up. That room is then its cap.
+
 **A learned or declared cap warns; it does not kill.** One command id often
 covers runs of different sizes, such as every provider compile on a host or
 every `nix develop -c ...` in a repository, so a run can legitimately need

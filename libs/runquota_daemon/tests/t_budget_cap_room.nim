@@ -66,3 +66,17 @@ suite "room for a first run's memory cap":
       106'u64 * GiB
     check budgetCapRoomNeeded(200'u64 * GiB, 0, 0, 0, 106'u64 * GiB) ==
       106'u64 * GiB
+
+  test "never above what other classes' reservations leave of it":
+    # Mutation: the clamp at the budget alone, for a recorded or a stated
+    # figure, which waits for room no request of this class can have.
+    check budgetCapRoomNeeded(0, 0, 0, 26'u64 * GiB, 32'u64 * GiB,
+      8'u64 * GiB) == 24'u64 * GiB
+    check budgetCapRoomNeeded(26'u64 * GiB, 0, 0, 0, 32'u64 * GiB,
+      8'u64 * GiB) == 24'u64 * GiB
+    check budgetCapRoomNeeded(0, 0, 0, 20'u64 * GiB, 32'u64 * GiB,
+      8'u64 * GiB) == 20'u64 * GiB
+    # The floor too, and a reservation of everything asks for nothing.
+    check budgetCapRoomNeeded(0, 0, 0, 0, 32'u64 * GiB,
+      32'u64 * GiB - 512'u64 * MiB) == 512'u64 * MiB
+    check budgetCapRoomNeeded(0, 0, 0, 0, 32'u64 * GiB, 40'u64 * GiB) == 0

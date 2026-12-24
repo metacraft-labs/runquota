@@ -6000,6 +6000,19 @@ proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
     daemon.protectedFrom(lease.className, protectedCpu, protectedMemory)
     result += protectedMemory
 
+proc recordedRoomWaitMillis(daemon: RunQuotaDaemon): int64 =
+  ## How long, from when it was queued, a request may wait for the room its
+  ## command is RECORDED to have reached: two `admission.max-wait`, one until
+  ## it is starved and one while it is held. With the starvation bound off
+  ## it is two of the default ones.
+  ##
+  ## WHY IT ENDS. That room may need every other lease to be over, and one
+  ## long-lived lease would make the wait endless, for the request and for
+  ## all the memory work behind it once it is held. After this it starts
+  ## with the room there is, which is its cap; the floor still applies.
+  let maxWait = daemon.config.admissionMaxWaitMillis
+  2'i64 * (if maxWait > 0'i64: maxWait else: DefaultMaxWaitMillis)
+
 proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
                       room, budget: var uint64): uint64 =
   ## The room `lease` must be granted into for its memory cap, or 0 when no
@@ -6007,6 +6020,7 @@ proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
   ## own), or a lease whose cap would not have basis `budget` (a learned or
   ## declared cap does not depend on the room left). `room` receives the
   ## room it would be capped at now (B − H), `budget` its machine's budget.
+  ## The command's recorded peaks count for `recordedRoomWaitMillis`.
   room = 0'u64
   budget = 0'u64
   let cap = daemon.leaseMemoryCap(lease, daemon.memoryKeptFromLease(lease))
@@ -6016,7 +6030,8 @@ proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
   budget = cap.budgetBytes
   var conservative, recent, breach: uint64
   if lease.commandStatsId.len > 0 and
-      daemon.sessions.hasKey(lease.sessionId.value):
+      daemon.sessions.hasKey(lease.sessionId.value) and
+      monoMillis() - lease.queuedAtMillis < daemon.recordedRoomWaitMillis():
     let key = estimateTableKey(
       daemon.sessions[lease.sessionId.value].sessionScope(),
       lease.commandStatsId)
@@ -6024,8 +6039,11 @@ proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
       conservative = daemon.estimates[key].conservativeMemoryBytes
       recent = daemon.estimates[key].recentPeakMemoryBytes
       breach = daemon.estimates[key].lastBreachPeakBytes
+  var cpuNeverLent, reservedMemory: uint64
+  if lease.resources.resolvedMachineId() == DefaultMachineId:
+    daemon.reservedElsewhere(lease.className, cpuNeverLent, reservedMemory)
   budgetCapRoomNeeded(lease.expectedMemoryBytes, conservative, recent,
-    breach, cap.budgetBytes)
+    breach, cap.budgetBytes, reservedMemory)
 
 proc budgetCapRoomAllows(daemon: var RunQuotaDaemon; id: uint64): bool =
   ## Whether lease `id` may be granted as far as its memory cap is
@@ -6034,18 +6052,20 @@ proc budgetCapRoomAllows(daemon: var RunQuotaDaemon; id: uint64): bool =
   ## granted into less room than it is known to need is killed as soon as it
   ## grows past it. Such a grant waits, with its reason recorded
   ## (`capRoomHeld`), until that room is there (spec: § Memory Caps, "Room
-  ## for a first run's cap"). Never a refusal: the figure is at most the
-  ## budget.
+  ## for a first run's cap"). Never a refusal, and never for ever: the
+  ## figure is at most what this request could have on an empty machine, and
+  ## a recorded one counts for a bounded time (`recordedRoomWaitMillis`).
   let lease = daemon.leases[id]
   var room, budget: uint64
   let needed = daemon.budgetCapRoomFor(lease, room, budget)
   if needed == 0'u64 or room >= needed:
     return true
+  let recorded = lease.expectedMemoryBytes == 0'u64 and
+    needed > budgetCapRoomFloor(budget)
   let source =
-    if lease.expectedMemoryBytes > 0'u64 and
-        needed == lease.expectedMemoryBytes:
-      "its expected peak"
-    elif needed == budgetCapRoomFloor(budget):
+    if lease.expectedMemoryBytes > 0'u64:
+      "its expected peak, as far as this machine can give it"
+    elif not recorded:
       "the floor for a first run"
     else: "what this command is recorded to have reached (runquota " &
       "estimates)"
@@ -6057,8 +6077,15 @@ proc budgetCapRoomAllows(daemon: var RunQuotaDaemon; id: uint64): bool =
       else: "this command") &
     ", so its cap is the memory not promised to other work when it is " &
     "granted; it waits for " & humanBytes(needed) & " (" & source &
-    ") rather than start with less and be killed. Declare its peak " &
-    "(runquota run --expect-mem) to be judged by your figure")
+    ") rather than start with less and be killed. " &
+    (if recorded:
+      "It waits for that at most " &
+        $(daemon.recordedRoomWaitMillis() div 1000) & " s from when it was " &
+        "queued, then starts with the room there is, from " &
+        humanBytes(budgetCapRoomFloor(budget)) & " up. "
+    else: "") &
+    "Declare its peak (runquota run --expect-mem) to be judged by your " &
+    "figure")
   false
 
 proc growthExpectation(daemon: RunQuotaDaemon;

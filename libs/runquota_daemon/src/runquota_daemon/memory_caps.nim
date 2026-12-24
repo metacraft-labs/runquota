@@ -79,7 +79,8 @@ proc budgetCapRoomFloor*(budgetBytes: uint64): uint64 =
   min(MinLearnedMemoryCapBytes, budgetBytes div BudgetCapRoomFloorDivisor)
 
 proc budgetCapRoomNeeded*(statedBytes, conservativeBytes, recentPeakBytes,
-                          lastBreachPeakBytes, budgetBytes: uint64): uint64 =
+                          lastBreachPeakBytes, budgetBytes: uint64;
+                          reservedElsewhereBytes = 0'u64): uint64 =
   ## The room a lease whose cap would have basis `budget` must be granted
   ## into: the cap is that room, and a run that grows past it is killed.
   ##
@@ -92,14 +93,23 @@ proc budgetCapRoomNeeded*(statedBytes, conservativeBytes, recentPeakBytes,
   ##   recorded for the command: its conservative figure, its recent peak,
   ##   and the peak of its last breach -- a KILLED run's peak counts,
   ##   because it is a lower bound of what the command needs;
-  ## * never above the budget: a figure past it would make the request wait
-  ##   for room no machine has. At the budget it waits for an empty machine,
-  ##   as a learned figure capped at the budget does.
+  ## * never above the budget less `reservedElsewhereBytes`, what other
+  ##   classes' reservations keep from this request for good: that is the
+  ##   most room it can ever have, on an empty machine, so a figure past it
+  ##   would make it wait for ever. A recorded peak is not checked against
+  ##   the machine when a request is made, so it can be past it.
+  ##
+  ## Limited, not refused: a recorded peak is history. Refusing on it would
+  ## shut the command out for good, with the most this machine can give
+  ## never tried.
+  let attainable =
+    if reservedElsewhereBytes >= budgetBytes: 0'u64
+    else: budgetBytes - reservedElsewhereBytes
   if statedBytes > 0'u64:
-    return min(statedBytes, budgetBytes)
+    return min(statedBytes, attainable)
   result = max(budgetCapRoomFloor(budgetBytes), max(conservativeBytes,
     max(recentPeakBytes, lastBreachPeakBytes)))
-  result = min(result, budgetBytes)
+  result = min(result, attainable)
 
 proc grantMemoryCap*(corroboratedPeakBytes, declaredBytes, budgetBytes,
                      othersBytes: uint64; factorMilli: uint32;
