@@ -115,6 +115,30 @@ proc spinner(slot: int) {.thread.} =
       x = (x * 6364136223846793005'u64 + 1442695040888963407'u64) xor uint64(i)
     spinnerSink[slot] = x
 
+proc cpuQuotaBelow(cores: int): string =
+  ## The CPU quota around this process that keeps it from filling `cores`
+  ## cores, or "" when none does. Linux: the `cpu.max` of its own cgroup and
+  ## of each one above it; a unit started with `CPUQuota=` has one. The
+  ## kernel then leaves the other cores idle however many spinners run.
+  when defined(linux):
+    try:
+      for line in readFile("/proc/self/cgroup").splitLines():
+        if not line.startsWith("0::"): continue
+        var path = line[3 .. ^1]
+        while path.len > 1:
+          let file = "/sys/fs/cgroup" & path & "/cpu.max"
+          if fileExists(file):
+            let fields = readFile(file).splitWhitespace()
+            if fields.len == 2 and fields[0] != "max" and
+                parseInt(fields[0]) < cores * parseInt(fields[1]):
+              return file & " is " & fields.join(" ") & ", less than " &
+                $cores & " cores"
+          path = parentDir(path)
+    except IOError, OSError, ValueError:
+      discard
+  else:
+    discard
+
 type LoadGenerator = object
   threads: seq[ptr Thread[int]]
   running: bool
@@ -592,8 +616,13 @@ suite "host_load_reading_invariants":
     # VIOLATE. There is therefore no busy-host failure mode here, which is
     # precisely what every band in `t_ambient_load_attribution` could not
     # claim.
+    #
+    # ONE THING IT CANNOT DO UNDER A CPU QUOTA: fill the machine. The floor
+    # below is then not judged, everything else is, and the case reports
+    # itself skipped with the quota it found.
     let cores = max(1, cpuinfo.countProcessors())
     let spinners = min(maxSpinners, cores + 2)
+    let quota = cpuQuotaBelow(cores)
     var busyOverTotal: seq[float] = @[]
     var busyOverOwn: seq[float] = @[]
     var capacityRatios: seq[float] = @[]
@@ -663,7 +692,8 @@ suite "host_load_reading_invariants":
         # depend on our share of the machine at all -- only on the
         # machine being full, which the spinners guarantee and which any
         # foreign load only reinforces.
-        check busyDelta >= saturatedBusyFloor * totalDelta
+        if quota.len == 0:
+          check busyDelta >= saturatedBusyFloor * totalDelta
 
         # THE SAME IDENTITY AS THE AMBIENT SPANS, here while the counters
         # move fastest. The denominator is the monotonic clock when it
@@ -709,6 +739,9 @@ suite "host_load_reading_invariants":
     check busyOverTotal.len == saturationWindows
     if clockSkips.len > 0 and testStatusIMPL != TestStatus.FAILED:
       echo "  CAPABILITY: ", clockDiscontinuityReport(clockSkips)
+      skip()
+    if quota.len > 0 and testStatusIMPL != TestStatus.FAILED:
+      echo "  SKIPPED: the busy floor was not judged: ", quota
       skip()
 
   when defined(macosx):
