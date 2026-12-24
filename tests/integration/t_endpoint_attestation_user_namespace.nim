@@ -364,6 +364,49 @@ else:
           check "RUNQUOTA_STRICT is set" in ran.errors
           check "refusing a path owned by uid " & overflowUid in ran.errors
 
+      test "the refusal names the user namespace, its check and both remedies":
+        # The owner check's own words ("a path owned by uid 65534") read as a
+        # broken host. The cause is the namespace, and only a change outside
+        # it helps, so the strict refusal and the warning both say so, on
+        # their one line. Mutation: a hint left empty for an untrusted
+        # endpoint turns both checks red.
+        proc explained(ran: Ran): bool =
+          for line in ran.errors.splitLines():
+            if "cannot use the RunQuota daemon at " & socketPath in line:
+              return "user namespace" in line and
+                "/proc/self/uid_map" in line and "PrivateTmp" in line and
+                "Remove the setting" in line and
+                "runquota endpoint attest" in line
+        whenNamespaces:
+          let strict = runSplit(unmapped(client()), env)
+          checkpoint report(strict)
+          check strict.code == 1
+          check explained(strict)
+          let warned = runSplit(unmapped(client()),
+            withEnv({"RUNQUOTA_STRICT": ""}))
+          checkpoint report(warned)
+          check warned.code == 0
+          check explained(warned)
+
+      test "a wrong owner outside such a namespace gets no namespace hint":
+        # The control: the same refusal where every account can be named is
+        # a real mismatch, and blaming a namespace would mislead. So is one
+        # in a namespace that maps the owner it reads.
+        let foreign = $(int64(getuid()) + 1)
+        let plain = runSplit(client(),
+          withEnv({"RUNQUOTA_ENDPOINT_OWNER_UID": foreign}))
+        checkpoint report(plain)
+        check plain.code == 1
+        check "refusing a path owned by uid " & $getuid() in plain.errors
+        check "user namespace" notin plain.errors
+        whenNamespaces:
+          let mapped = runSplit(@[unshareExe, "--user", "--map-current-user",
+            "--"] & client(), withEnv({"RUNQUOTA_ENDPOINT_OWNER_UID": foreign}))
+          checkpoint report(mapped)
+          check mapped.code == 1
+          check "refusing a path owned by uid " & $getuid() in mapped.errors
+          check "user namespace" notin mapped.errors
+
       test "attested with the verb's descriptor, the client passes":
         whenNamespaces:
           let ran = runSplit(attestFd(unmapped(client())), env)
