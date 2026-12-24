@@ -7,6 +7,7 @@ import std/os
 import std/[options, sets, strutils, tables]
 
 import runquota_core
+import runquota_core/byte_sizes
 import runquota_daemon
 import runquota_daemon/host_config
 import runquota_daemon/host_link
@@ -30,12 +31,26 @@ proc parseCpuShareGroupSpec(config: var DaemonConfig; spec: string): bool =
   config.budgetFlags.cpuShareGroups.incl(parts[0])
   true
 
+proc byteCountFlag(option, given: string): Bytes =
+  ## The value of a flag that takes an amount of memory: a size
+  ## (`96GiB`) or, as the flags always took, a plain number of bytes, 0
+  ## included. Anything else ends the daemon's start with exit 2.
+  var value = 0'u64
+  if not parseByteCount(given, value):
+    echo "runquotad: " & byteSizeRefusal(option, given)
+    quit 2
+  bytes(value)
+
 proc parseMachineSpec(config: var DaemonConfig; spec: string): bool =
   let parts = spec.split("=", 1)
   if parts.len != 2 or parts[0].len == 0:
     return false
   let fields = parts[1].split(",")
   if fields.len < 2 or fields.len > 4:
+    return false
+  var memory = 0'u64
+  if not parseByteCount(fields[1], memory):
+    echo "runquotad: " & byteSizeRefusal("--machine MEMORY_BYTES", fields[1])
     return false
   let ioSlots =
     if fields.len >= 3 and fields[2].len > 0:
@@ -50,7 +65,7 @@ proc parseMachineSpec(config: var DaemonConfig; spec: string): bool =
   config.machines[parts[0]] = machineCapacity(
     parts[0],
     milliCpu(parseUInt(fields[0])),
-    bytes(parseUInt(fields[1])),
+    bytes(memory),
     ioSlots,
     group
   )
@@ -160,7 +175,7 @@ when isMainModule:
   var config = defaultDaemonConfig(defaultEndpoint())
   config.exitWithParentPid = exitWithParentPid
   config.socketActivation = socketActivation
-  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes N] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes N] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
+  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes SIZE] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes SIZE] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
   var measurementSwitches: seq[string]
   var i = 0
   while i < args.len:
@@ -195,7 +210,7 @@ when isMainModule:
     of "--memory-bytes":
       if i + 1 >= args.len:
         quit 2
-      config.budgetFlags.memoryBytes = some(bytes(parseUInt(args[i + 1])))
+      config.budgetFlags.memoryBytes = some(byteCountFlag(args[i], args[i + 1]))
       i += 2
     of "--io-slots":
       if i + 1 >= args.len:
@@ -288,7 +303,7 @@ when isMainModule:
     of "--memory-pressure-heavy-bytes":
       if i + 1 >= args.len:
         quit 2
-      config.memoryPressureHeavyBytes = bytes(parseUInt(args[i + 1]))
+      config.memoryPressureHeavyBytes = byteCountFlag(args[i], args[i + 1])
       i += 2
     of "--estimate-db":
       if i + 1 >= args.len:

@@ -82,6 +82,48 @@ proc parseByteSize*(raw: string; value: var uint64): bool =
   value = number * multiplier
   true
 
+proc parseByteCount*(raw: string; value: var uint64): bool =
+  ## `parseByteSize`, for the readers that took a PLAIN NUMBER OF BYTES
+  ## before they took sizes: `runquotad`'s flags, the host file,
+  ## `runquota config set` and the Nix hook's lease holder. Hosts carry
+  ## files and service definitions written for those, so everything they
+  ## took keeps its meaning: 0, digits grouped with `_`
+  ## (`103_079_215_104`), leading zeros, a leading `+`, and a blank before
+  ## the unit (`96 GiB`). Whether 0 makes sense is the caller's to say.
+  ## `value` is untouched on refusal.
+  var text = ""
+  for ch in raw:
+    # A line break is not a blank here: no size spans two lines.
+    text.add(if ch == '\t': ' ' else: ch)
+  var first = 0
+  var last = text.len - 1
+  while first <= last and text[first] == ' ': inc first
+  while last >= first and text[last] == ' ': dec last
+  if first <= last and text[first] == '+': inc first
+  if first > last or text[first] notin {'0' .. '9'}:
+    return false
+  # The digits, without their separators and leading zeros; then the unit.
+  var size = ""
+  while first <= last and text[first] in {'0' .. '9', '_'}:
+    if text[first] != '_' and not (size.len == 0 and text[first] == '0'):
+      size.add(text[first])
+    inc first
+  while first <= last and text[first] == ' ': inc first
+  if first <= last and text[first] in {'0' .. '9', '_'}:
+    # Two numbers (`1 0`), not a number and its unit.
+    return false
+  let zero = size.len == 0
+  if zero:
+    # Zero of any unit is zero, but the unit must still be one.
+    size.add('1')
+  for i in first .. last:
+    size.add(text[i])
+  var parsed = 0'u64
+  if not parseByteSize(size, parsed):
+    return false
+  value = if zero: 0'u64 else: parsed
+  true
+
 proc byteSizeRefusal*(option, given: string): string =
   ## The one message for a size `parseByteSize` refuses: the option, every
   ## form it takes, and what it was given.

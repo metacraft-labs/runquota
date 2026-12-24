@@ -1331,6 +1331,15 @@ else:
       check not parseHoldArgs(["--bogus", "1"], options)
       check parseHoldArgs(["--cpu-milli", "1000"], options)
       check options.endpointGroup == -1
+      # A plain number of bytes, as the hook passes it, or a size.
+      check parseHoldArgs(["--cpu-milli", "1000", "--memory-bytes",
+        "536870912"], options)
+      check options.memoryBytes == 536870912'u64
+      check parseHoldArgs(["--cpu-milli", "1000", "--memory-bytes",
+        "512MiB"], options)
+      check options.memoryBytes == 536870912'u64
+      check not parseHoldArgs(["--cpu-milli", "1000", "--memory-bytes",
+        "lots"], options)
       check parseHoldArgs(["--cpu-milli", "1000", "--endpoint-group", "972"],
         options)
       check options.endpointGroup == 972

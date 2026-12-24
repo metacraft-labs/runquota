@@ -267,6 +267,7 @@ import runquota_client
 from runquota_ipc import defaultEndpoint, rendezvousPolicy,
   endpointDirectoryTrust, rendezvousPrivate, trustOk
 import runquota_core
+import runquota_core/byte_sizes
 
 const
   HookVerb* = "nix-build-hook"
@@ -2346,7 +2347,8 @@ proc parseHoldArgs*(args: openArray[string]; options: var HoldOptions): bool =
         let milli = parseBiggestUInt(value)
         if milli > uint64(high(uint32)): return false
         options.cpuMilli = uint32(milli)
-      of "--memory-bytes": options.memoryBytes = uint64(parseBiggestUInt(value))
+      of "--memory-bytes":
+        if not parseByteCount(value, options.memoryBytes): return false
       of "--uid":
         options.uid = parseInt(value)
         if options.uid > int(high(uint32)): return false

@@ -16,7 +16,8 @@
 ##
 ## THE READER ACCEPTS A DOCUMENTED SUBSET OF TOML AND REFUSES EVERYTHING ELSE.
 ## runquota carries no TOML library, and the file has one small, fixed shape:
-## a `schema` string, a `[machine]` table of integers, a `[pools]` table of
+## a `schema` string, a `[machine]` table of integers (an amount of memory may
+## be a quoted size instead, `"96GiB"`), a `[pools]` table of
 ## integers, and an `[admission]` table of plain strings and one one-line
 ## array of strings (the admission order). Rather than guess at syntax it does
 ## not model -- an inline table, a float, a string with escapes, a multi-line
@@ -31,6 +32,7 @@
 
 import std/[options, os, strutils, tables]
 
+import runquota_core/byte_sizes
 import runquota_core/memory_cap
 import ./cpu_pressure
 import ./io_pressure
@@ -44,8 +46,9 @@ when defined(posix):
 # and it does not link the daemon. Applying the file to a `DaemonConfig` is
 # `resolveBudget` in `runquota_daemon` (at start and on every reload).
 # `./cpu_pressure`, imported for the threshold defaults, is standard-library
-# only as well, and so is `runquota_core/memory_cap`, imported for the cap's
-# mode and factor bounds (it imports nothing at all).
+# only as well, and so are `runquota_core/memory_cap`, imported for the cap's
+# mode and factor bounds, and `runquota_core/byte_sizes`, for the sizes
+# (neither imports anything at all).
 
 const
   HostConfigSchema* = "runquota.host-config.v1"
@@ -460,6 +463,16 @@ proc parseQuoted(raw, path: string; lineNo: int): string =
     fail(path, lineNo, "unsupported string `" & text & "`: quotes and " &
       "escapes inside a string are outside the supported subset")
 
+proc parseMemory(key, value, path: string; lineNo: int): uint64 =
+  ## An amount of memory: a TOML integer (bytes), or a quoted size
+  ## (`"96GiB"`, `byte_sizes.parseByteCount`). A unit needs the quotes,
+  ## because `96GiB` bare is not TOML and other tools read this file too.
+  if not value.startsWith("\""):
+    return parseInteger(value, path, lineNo)
+  let raw = parseQuoted(value, path, lineNo)
+  if not parseByteCount(raw, result):
+    fail(path, lineNo, byteSizeRefusal(key, raw))
+
 const
   DefaultIoHeavyRateBytes* = 64'u64 * 1024'u64 * 1024'u64
     ## `admission.io-heavy-rate` when the file does not set it: 64 MiB/s.
@@ -756,7 +769,7 @@ proc parseHostConfig*(text, path: string;
     of "machine":
       case key
       of "memory_bytes":
-        let v = parseInteger(value, path, lineNo)
+        let v = parseMemory(key, value, path, lineNo)
         if v == 0:
           fail(path, lineNo, "memory_bytes must be positive")
         result.memoryBytes = some(v)
@@ -895,7 +908,7 @@ proc parseHostConfig*(text, path: string;
       case key
       of "floor_bytes":
         # 0 is allowed: the request alone must then fit what is available.
-        result.memoryFloorBytes = some(parseInteger(value, path, lineNo))
+        result.memoryFloorBytes = some(parseMemory(key, value, path, lineNo))
       of "warning":
         result.memoryWarningPct = some(parsePercent(key, value, path, lineNo))
       of "critical":
@@ -1029,7 +1042,7 @@ proc parseHostConfig*(text, path: string;
             fail(path, lineNo, "cpu-milli out of range: " & $v)
           entry.cpuMilli = v
         of "memory-bytes":
-          entry.memoryBytes = parseInteger(value, path, lineNo)
+          entry.memoryBytes = parseMemory(key, value, path, lineNo)
         of "lend":
           case value
           of "true": entry.lend = true
@@ -1328,28 +1341,20 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
 proc `$`*(key: HostConfigKey): string = key.section & "." & key.name
 
 proc parseHostConfigValue*(key: HostConfigKey; raw: string): uint64 =
-  ## The integer a `config set` VALUE names. `machine.memory_bytes` also takes
-  ## a binary or decimal unit (`96GiB`, `512MiB`, `64GB`), because a 12-digit
-  ## byte count is where typos live. Range and positivity are left to
-  ## `parseHostConfig`, which checks the edited file as a whole.
-  let text = raw.strip().replace("_", "")
-  var digits = text
-  var multiplier = 1'u64
+  ## The integer a `config set` VALUE names. A key that holds bytes also
+  ## takes a unit (`96GiB`, `512M`, `64GB`: `byte_sizes.parseByteCount`),
+  ## because a 12-digit byte count is where typos live; the file gets the
+  ## plain number. Range and positivity are left to `parseHostConfig`, which
+  ## checks the edited file as a whole.
   if (key.section == "machine" and
       key.name in ["memory_bytes", "write_bytes_per_sec"]) or
       (key.section == "memory" and key.name == "floor_bytes") or
       (key.section.startsWith("reservation.") and key.name == "memory-bytes"):
-    let lower = text.toLowerAscii()
-    for (suffix, factor) in [("gib", 1024'u64 * 1024'u64 * 1024'u64),
-                             ("mib", 1024'u64 * 1024'u64),
-                             ("kib", 1024'u64),
-                             ("gb", 1_000_000_000'u64),
-                             ("mb", 1_000_000'u64),
-                             ("kb", 1_000'u64)]:
-      if lower.endsWith(suffix):
-        digits = text[0 ..< text.len - suffix.len].strip()
-        multiplier = factor
-        break
+    if not parseByteCount(raw, result):
+      raise newException(HostConfigError, byteSizeRefusal("`" & $key & "`",
+        raw))
+    return
+  let digits = raw.strip().replace("_", "")
   if digits.len == 0:
     raise newException(HostConfigError, "`" & $key &
       "` needs a non-negative integer, got `" & raw & "`")
@@ -1357,14 +1362,10 @@ proc parseHostConfigValue*(key: HostConfigKey; raw: string): uint64 =
     if ch notin {'0' .. '9'}:
       raise newException(HostConfigError, "`" & $key &
         "` needs a non-negative integer, got `" & raw & "`")
-  let base =
-    try:
-      parseBiggestUInt(digits).uint64
-    except ValueError:
-      raise newException(HostConfigError, "`" & raw & "` is out of range")
-  if multiplier > 1'u64 and base > high(uint64) div multiplier:
+  try:
+    result = parseBiggestUInt(digits).uint64
+  except ValueError:
     raise newException(HostConfigError, "`" & raw & "` is out of range")
-  base * multiplier
 
 type
   LineShape = object

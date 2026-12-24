@@ -174,8 +174,8 @@ or cannot be reached, **2** on bad arguments.
 ## `runquota config`
 
 Reads and changes the host budget file, `runquotad.toml`, and asks the running
-daemon to reload it. `KEY` is `machine.memory_bytes` (the value may carry a
-unit: `96GiB`, `512MiB`, `64GB`), `machine.cpu_milli` or `pools.NAME`.
+daemon to reload it. `KEY` is `machine.memory_bytes` (the value may be a
+[size](#sizes): `96GiB`, `512M`, `64GB`), `machine.cpu_milli` or `pools.NAME`.
 
 | Command | What it does | Exit |
 |---|---|---|
@@ -229,6 +229,10 @@ Letter case does not matter: `2gib` is `2GiB`, and `39g` is `39G`. The number
 is whole and above 0, with no space before the unit. Anything else is refused
 with exit status 2, before the command runs, by a message that lists these
 forms.
+
+`runquotad`'s own flags, the host budget file and `runquota config set` read
+these forms too. They also keep everything they took before: a plain number of
+bytes, `0` where it is allowed, `_` between digits and a space before the unit.
 
 ## `runquota acquire`
 

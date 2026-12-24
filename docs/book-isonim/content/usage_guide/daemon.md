@@ -66,6 +66,11 @@ Every key is optional; an absent one keeps the built-in default: **75% of
 physical memory** and one core (`1000` milli-CPU) per logical processor. A
 flag given on the command line overrides the file for that launch.
 
+An amount of memory (`memory_bytes`, `floor_bytes` and a class's
+`memory-bytes`) is a number of bytes, or a [size](/usage_guide/cli#sizes) in
+double quotes: `memory_bytes = "96GiB"`. A `runquotad` older than this
+spelling refuses a file that uses it; a number is read by every version.
+
 The admission order has a table of its own (see
 [Admission control](/getting_started/concepts#admission-control)):
 
@@ -609,7 +614,7 @@ A `runquotad` older than this table refuses a file that has it.
 
 ```sh
 runquota config show                              # the file, the defaults, and what the daemon enforces
-runquota config set machine.memory_bytes 96GiB    # also 512MiB, 64GB, or a byte count
+runquota config set machine.memory_bytes 96GiB    # also 512M, 64GB, or a byte count
 runquota config set machine.cpu_milli 16000
 runquota config set pools.compile 8
 runquota config set admission.order starvation,fair-share,arrival
@@ -740,7 +745,7 @@ and that daemon admits only the pools its file and flags size.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cpu-milli N` | logical processors × 1000 | Host CPU budget; `1000` is one core. Pins the value against a reload. |
-| `--memory-bytes N` | 75% of physical memory | Host memory budget. Pins the value against a reload. |
+| `--memory-bytes SIZE` | 75% of physical memory | Host memory budget: bytes, or a [size](/usage_guide/cli#sizes) such as `96GiB`. Pins the value against a reload. |
 | `--io-slots N` | `1` | Concurrent heavy-I/O slots. |
 | `--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]` | one implicit machine, `local` | A named capacity. Omitted I/O slots inherit `--io-slots`; an omitted share group defaults to the machine's own id. |
 | `--cpu-share-group ID=CPU_MILLI` | derived | A CPU cap shared across machines. |
@@ -757,7 +762,7 @@ Memory pressure:
 | `--memory-pressure-source host\|deterministic-file\|unavailable` | `host` | Where the pressure reading comes from. On Linux and macOS `host` also applies the [memory-heavy fit rule](#memory-heavy-requests). |
 | `--memory-pressure-file PATH` | — | The file `deterministic-file` reads. |
 | `--memory-pressure-required` | off | Treat an unavailable reading as a refusal rather than a shrug. |
-| `--memory-pressure-heavy-bytes N` | 512 MiB | The threshold a request counts as heavy at: only a heavy request is checked against host memory, and only a heavy request reads it. |
+| `--memory-pressure-heavy-bytes SIZE` | 512 MiB | The threshold a request counts as heavy at: only a heavy request is checked against host memory, and only a heavy request reads it. |
 
 CPU pressure:
 
