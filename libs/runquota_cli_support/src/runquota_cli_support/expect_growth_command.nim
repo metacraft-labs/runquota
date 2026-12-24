@@ -25,8 +25,8 @@ import runquota_protocol
 const ExpectGrowthUsage* =
   "  runquota expect-growth COMMAND_ID [--to SIZE|--reset] [--json]\n" &
   "    declare that a command's memory is expected to grow: its next grants\n" &
-  "    carry a memory cap of at least SIZE (bytes, or with a K, M, G or T\n" &
-  "    binary suffix; at least 1M), never above the machine's memory budget;\n" &
+  "    carry a memory cap of at least SIZE (e.g. 512M, 2GiB, 4GB; at\n" &
+  "    least 1M), never above the machine's memory budget;\n" &
   "    a declaration only raises a cap. Only the declaring user or root may\n" &
   "    replace or --reset a declaration; with neither option, prints the\n" &
   "    command's cap figures and changes nothing\n" &
@@ -58,8 +58,7 @@ proc parseExpectGrowthArgs*(args: openArray[string];
         error = "--to needs a size"
         return false
       if not parseByteSize(args[i + 1], options.sizeBytes):
-        error = "--to takes a size in bytes, or with a K, M, G or T binary " &
-          "suffix, got `" & args[i + 1] & "`"
+        error = byteSizeRefusal("--to", args[i + 1])
         return false
       sawTo = true
       i += 2

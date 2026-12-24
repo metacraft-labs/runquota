@@ -46,6 +46,7 @@ when defined(posix):
 
 import runquota_client
 import runquota_core
+import runquota_core/byte_sizes
 import runquota_protocol
 
 type
@@ -78,7 +79,9 @@ proc parseVmHold(args: seq[string]; options: var VmHoldOptions): string =
       case flag
       of "--name": options.name = value
       of "--cpu-milli": options.cpuMilli = uint32(parseUInt(value))
-      of "--memory-bytes": options.memoryBytes = uint64(parseBiggestUInt(value))
+      of "--memory-bytes":
+        if not parseByteSize(value, options.memoryBytes):
+          return byteSizeRefusal(flag, value)
       of "--machine": options.machine = value
       of "--pid": options.pid = uint64(parseBiggestUInt(value))
       of "--vsock-cid": options.vsockCid = uint32(parseUInt(value))

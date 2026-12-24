@@ -341,14 +341,6 @@ proc tokensForSlots*(slots: int): int =
   ## Nth implicitly. Never negative.
   max(0, slots - 1)
 
-proc parseMemorySize*(text: string; value: var uint64): bool =
-  ## Bytes, or a whole number with a binary suffix (`K`, `M`, `G`, `T`, or
-  ## `KiB` ... `TiB`). Zero is refused: an explicit reservation of nothing
-  ## is the default spelled wrongly. The one size parser every RunQuota
-  ## command line shares (`runquota_core/byte_sizes`), so `--mem 4G` and
-  ## `RUNQUOTA_MEMORY_CAP=4G` cannot mean two different sizes.
-  parseByteSize(text, value)
-
 proc isJobserverWord(word: string): bool =
   ## The `MAKEFLAGS` words that describe a jobserver or a job count. The
   ## bridge drops them all before adding its own: a stale count or an
@@ -466,10 +458,9 @@ proc parseJobserverArgs*(args: seq[string]; options: var JobserverOptions;
         return false
       i += 2
     of "--mem":
-      if i + 1 >= args.len or
-          not parseMemorySize(args[i + 1], options.memoryBytes):
-        error = "--mem takes a size in bytes, or with a KiB, MiB or GiB " &
-          "suffix, above 0"
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      if not parseByteSize(given, options.memoryBytes):
+        error = byteSizeRefusal("--mem", given)
         return false
       options.memoryGiven = true
       i += 2

@@ -3,6 +3,7 @@ import std/[json, monotimes, options, os, osproc, strutils, times]
 import runquota_client
 import runquota_client/pressure_text
 import runquota_core
+import runquota_core/byte_sizes
 import runquota_exec
 import runquota_process
 # NARROWED ON PURPOSE. A plain `import runquota_ipc` here makes
@@ -51,22 +52,6 @@ proc renderUsage*(programName: string): string =
     "    output (exit 0; an unknown verb or sub-verb exits 2)\n" &
     renderSynopses(programName).strip(leading = false, trailing = true,
       chars = {'\n'})
-
-proc parseMemory(value: string): uint64 =
-  let lower = value.toLowerAscii()
-  if lower.endsWith("gib"):
-    return parseUInt(lower[0 ..< lower.len - 3]) * 1024'u64 * 1024'u64 * 1024'u64
-  if lower.endsWith("mib"):
-    return parseUInt(lower[0 ..< lower.len - 3]) * 1024'u64 * 1024'u64
-  if lower.endsWith("kib"):
-    return parseUInt(lower[0 ..< lower.len - 3]) * 1024'u64
-  if lower.endsWith("gb"):
-    return parseUInt(lower[0 ..< lower.len - 2]) * 1000'u64 * 1000'u64 * 1000'u64
-  if lower.endsWith("mb"):
-    return parseUInt(lower[0 ..< lower.len - 2]) * 1000'u64 * 1000'u64
-  if lower.endsWith("kb"):
-    return parseUInt(lower[0 ..< lower.len - 2]) * 1000'u64
-  parseUInt(lower)
 
 proc printAdmissionCounters(statusJson: string) =
   ## `host_id:`, `total_rejected:` and `total_wait_micros:`, from the `status`
@@ -1084,8 +1069,10 @@ proc runDebugAcquire(args: seq[string]): int =
       cpu = uint32(parseUInt(args[i + 1]))
       i += 2
     of "--mem":
-      if i + 1 >= args.len: return 2
-      memory = parseMemory(args[i + 1])
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      if not parseByteSize(given, memory):
+        stderr.writeLine("runquota acquire: " & byteSizeRefusal("--mem", given))
+        return 2
       memoryGiven = true
       i += 2
     of "--label":

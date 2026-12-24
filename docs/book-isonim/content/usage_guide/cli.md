@@ -213,6 +213,23 @@ of four answers:
 The last three are not failures. The table is a cache; every one of them means
 "the socket knows, this page does not".
 
+## Sizes
+
+Every option that takes an amount of memory (`--mem`, `--expect-mem`,
+`expect-growth --to`, `vm hold --memory-bytes`) and the variable
+`RUNQUOTA_MEMORY_CAP` read it the same way:
+
+| Written | Means |
+|---|---|
+| `67108864` | bytes |
+| `64M`, `64MiB` | 64 × 1024 × 1024 bytes; likewise `K`/`KiB`, `G`/`GiB`, `T`/`TiB` |
+| `64MB` | 64 × 1000 × 1000 bytes; likewise `KB`, `GB`, `TB` |
+
+Letter case does not matter: `2gib` is `2GiB`, and `39g` is `39G`. The number
+is whole and above 0, with no space before the unit. Anything else is refused
+with exit status 2, before the command runs, by a message that lists these
+forms.
+
 ## `runquota acquire`
 
 Take a lease, optionally run a command under it, and release it.
@@ -224,7 +241,7 @@ runquota acquire --cpu 4000 --mem 2gib -- cargo build --release
 | Flag | Default | Notes |
 |---|---|---|
 | `--cpu MILLI` | `1000` | Milli-CPU: `1000` is one logical CPU, so `--cpu 2` reserves 0.002 of a CPU, not two. |
-| `--mem SIZE` | 128 MiB | Accepts `gib`/`mib`/`kib` (1024-based) and `gb`/`mb`/`kb` (1000-based), case-insensitive; a bare number is bytes. |
+| `--mem SIZE` | 128 MiB | Memory the lease declares, as a [size](#sizes). |
 | `--label TEXT` | `debug` | Shows up in `runquota leases`. |
 | `--machine ID` | `local` | Which configured machine to draw from. |
 | `--stats-key KEY` | none | Keys the [estimate](/getting_started/concepts#estimate) lookup and the recorded row. |
@@ -282,10 +299,10 @@ runquota run --adapter list
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. Without `PREF`, the daemon may replace the default with the command's learned width (below). |
-| `--mem SIZE` | 128 MiB | Memory the lease declares. It is a floor: a larger figure learned for the stats key raises it, so a script can keep it. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
+| `--mem SIZE` | 128 MiB | Memory the lease declares, as a [size](#sizes). It is a floor: a larger figure learned for the stats key raises it, so a script can keep it. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
 | `--state-dependent-peak` | off | The command's peak memory depends on state the command does not name, such as cargo's target directory or an incremental compiler's cache, so a run that found nothing to do says nothing about the next one. The daemon then never caps the command from its history: its [memory cap](#memory-caps) is the memory free when it starts, or a size declared with `runquota expect-growth` when that is larger, however many runs are recorded. Admission and what the daemon learns are unchanged. `runquota leases --json` shows it on the lease (`state_dependent_peak`). A daemon too old to read it is not sent it, and `run` says `runquota run: --state-dependent-peak not sent: the daemon predates it, and may cap the command from its history` on stderr before the command starts. Under a parent lease or inside a jobserver bridge it is not sent: the lease is then a sub-lease, which has no cap of its own. |
-| `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), whether or not the daemon has measured the command. The command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default), even when the daemon has learned a figure for the stats key: your statement about this run wins over a figure learned from earlier runs, which on a shared key may have been unlike it. The memory cap still comes from the key's history, not from SIZE and not from the admission figure: it is computed from the key's corroborated peak *P*, the second-largest peak of its recent runs once three agree (see [memory caps](#memory-caps)), so a run that passes it is warned. When the stats key has a corroborated peak *P* (see [memory caps](#memory-caps)) that disagrees with SIZE, `run` prints one line on stderr before the command starts, and admission is unchanged: `runquota run: under-declared: ...` when *P* is more than 1.5 × SIZE and at least 512 MiB more (admitting the command at SIZE overcommits the host), and `runquota run: over-declared: ...` when SIZE is more than 3 × *P* and at least 2 GiB more (the declaration holds that memory back from other work). Neither is printed for a key with fewer than three runs, or by a daemon that predates this release. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
+| `--expect-mem SIZE` | none | The memory you expect the command to peak at (a [size](#sizes)), whether or not the daemon has measured the command. The command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default), even when the daemon has learned a figure for the stats key: your statement about this run wins over a figure learned from earlier runs, which on a shared key may have been unlike it. The memory cap still comes from the key's history, not from SIZE and not from the admission figure: it is computed from the key's corroborated peak *P*, the second-largest peak of its recent runs once three agree (see [memory caps](#memory-caps)), so a run that passes it is warned. When the stats key has a corroborated peak *P* (see [memory caps](#memory-caps)) that disagrees with SIZE, `run` prints one line on stderr before the command starts, and admission is unchanged: `runquota run: under-declared: ...` when *P* is more than 1.5 × SIZE and at least 512 MiB more (admitting the command at SIZE overcommits the host), and `runquota run: over-declared: ...` when SIZE is more than 3 × *P* and at least 2 GiB more (the declaration holds that memory back from other work). Neither is printed for a key with fewer than three runs, or by a daemon that predates this release. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--lane NAME` | none | Run the step in [session group](/getting_started/concepts#session-group) `NAME`, its lane, in place of a `RUNQUOTA_SESSION` it inherited, and give the command `RUNQUOTA_SESSION=NAME`, so the RunQuota clients it starts join the same lane. The group's priority is set as for any group: from `RUNQUOTA_SESSION_PRIORITY` when this step creates it, and with [`runquota session set NAME --priority`](#runquota-session-set) at any time. Use it for a step started as its own service unit (`systemd-run --user`), which inherits none of its launcher's environment and would otherwise land in your `interactive` group. A name that is not a valid group name (empty, over 128 bytes, or with control characters) exits 2 before the command starts. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
@@ -859,7 +876,7 @@ declarations, and a user other than root at most 256 of them, so one user
 cannot use up the table for the others; a declaration past either limit is
 refused with a message naming it (replacing your own declaration takes no new
 place, and a reset frees one). `--json` prints the figures as
-JSON. Sizes take a `K`, `M`, `G` or `T` binary suffix; a
+JSON. SIZE is a [size](#sizes); a
 declaration below 1 MiB is refused. Exit status 1 when the daemon refuses or
 cannot be reached, 2 on bad arguments.
 
@@ -886,7 +903,7 @@ form) in a fresh private directory, removed when the command ends.
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | As for `run`. |
-| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease (bytes, or with `KiB`, `MiB`, `GiB`). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
+| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease, as a [size](#sizes). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
 | `--stats-key KEY` | `run/<program>@<project>` | As for `run`. |
 | `--verbose`, `-v` | off | Print the lease, the tokens served and returned, and any width flag removed. |
 

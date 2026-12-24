@@ -300,10 +300,9 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
       options.widthGiven = true
       i += 2
     of "--mem":
-      if i + 1 >= args.len or
-          not parseByteSize(args[i + 1], options.memoryBytes):
-        error = "--mem takes a size: bytes, or a whole number with a " &
-          "K, M, G or T (KiB ... TiB) suffix, above 0"
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      if not parseByteSize(given, options.memoryBytes):
+        error = byteSizeRefusal("--mem", given)
         return false
       options.memoryGiven = true
       i += 2
@@ -352,10 +351,9 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
       # The one size parser every RunQuota command line shares, so
       # `--expect-mem 4G` and `--mem 4G` cannot mean two different sizes.
       var size = 0'u64
-      if i + 1 >= args.len or not parseByteSize(args[i + 1], size):
-        error = "--expect-mem takes a size of at least one byte: bytes, " &
-          "or a whole number with K, M, G, T or KiB, MiB, GiB, TiB " &
-          "(binary multiples)"
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      if not parseByteSize(given, size):
+        error = byteSizeRefusal("--expect-mem", given)
         return false
       options.expectedMemoryBytes = size
       i += 2

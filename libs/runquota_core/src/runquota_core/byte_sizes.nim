@@ -1,11 +1,18 @@
 ## Memory sizes as people type and read them.
 ##
 ## ONE PARSER AND ONE RENDERING for every place a size crosses the boundary
-## between RunQuota and a person: `--mem SIZE`, `RUNQUOTA_MEMORY_CAP=<size>`,
-## `runquota expect-growth --to SIZE`, and the memory-cap report. Binary
-## units throughout, because memory is allocated in pages and every tool a
-## reader compares against (`free -h`, `memory.peak` read by hand, Task
-## Manager) speaks them: `K`, `M`, `G` and `T` are KiB, MiB, GiB and TiB.
+## between RunQuota and a person: every size option of every `runquota`
+## subcommand (`--mem SIZE`, `--expect-mem SIZE`, `--to SIZE`,
+## `--memory-bytes N`), `RUNQUOTA_MEMORY_CAP=<size>`, and the memory-cap
+## report. A size that one of them takes, all of them take, as the same
+## number of bytes; a size one refuses, all refuse, with `byteSizeRefusal`.
+##
+## `K`, `M`, `G` and `T` are KiB, MiB, GiB and TiB, because memory is
+## allocated in pages and every tool a reader compares against (`free -h`,
+## `memory.peak` read by hand, Task Manager) means those. The decimal units
+## are the ones whose name says so (`KB`, `MB`, `GB`, `TB`: powers of 1000),
+## as in the host file. Letter case never matters: no two units differ only
+## by it.
 ##
 ## Standard library free (no imports at all), so the static helper libraries
 ## and the host-file reader can use it alike.
@@ -16,15 +23,36 @@ const
   GiB* = MiB * 1024'u64
   TiB* = GiB * 1024'u64
 
-proc endsWithText(text, suffix: string): bool =
-  text.len >= suffix.len and text[text.len - suffix.len .. ^1] == suffix
+  ByteSizeForms* = "bytes, or a whole number with a K, M, G or T suffix " &
+    "(also KiB, MiB, GiB, TiB: 1024-based) or KB, MB, GB, TB (1000-based), " &
+    "in any letter case, above 0"
+    ## Everything `parseByteSize` takes, for the message that refuses what
+    ## it does not.
+  ByteSizeUnits = [("kib", KiB), ("mib", MiB), ("gib", GiB), ("tib", TiB),
+    ("kb", 1_000'u64), ("mb", 1_000_000'u64), ("gb", 1_000_000_000'u64),
+    ("tb", 1_000_000_000_000'u64),
+    ("k", KiB), ("m", MiB), ("g", GiB), ("t", TiB)]
+    ## Lower case.
+
+proc endsWithUnit(text, unit: string): bool =
+  ## Whether `text` ends with `unit` (given in lower case), in any case.
+  if text.len < unit.len:
+    return false
+  for i in 0 ..< unit.len:
+    var ch = text[text.len - unit.len + i]
+    if ch in {'A' .. 'Z'}:
+      ch = chr(ord(ch) + 32)
+    if ch != unit[i]:
+      return false
+  true
 
 proc parseByteSize*(raw: string; value: var uint64): bool =
-  ## A positive whole number of bytes, or one with a binary suffix: `K`, `M`,
-  ## `G`, `T`, or the same with `iB` (`KiB`, `MiB`, `GiB`, `TiB`). Leading
-  ## and trailing blanks are ignored. Zero, a fraction, a sign, a decimal
-  ## unit (`GB`) and a value that does not fit in 64 bits are refused: each
-  ## is a size spelled wrongly, and a guess at what was meant would be a
+  ## A positive whole number of bytes, or one with a unit (`ByteSizeForms`):
+  ## `K`, `M`, `G`, `T`, alone or with `iB`, are 1024-based; `KB`, `MB`,
+  ## `GB`, `TB` are 1000-based; letter case does not matter. Leading and
+  ## trailing blanks are ignored. Zero, a fraction, a sign, a blank before
+  ## the unit and a value that does not fit in 64 bits are refused: each is
+  ## a size spelled wrongly, and a guess at what was meant would be a
   ## different size from the one written. `value` is untouched on refusal.
   var first = 0
   var last = raw.len - 1
@@ -34,10 +62,9 @@ proc parseByteSize*(raw: string; value: var uint64): bool =
     return false
   var digits = raw[first .. last]
   var multiplier = 1'u64
-  for (suffix, factor) in [("KiB", KiB), ("MiB", MiB), ("GiB", GiB),
-      ("TiB", TiB), ("K", KiB), ("M", MiB), ("G", GiB), ("T", TiB)]:
-    if digits.endsWithText(suffix):
-      digits = digits[0 ..< digits.len - suffix.len]
+  for (unit, factor) in ByteSizeUnits:
+    if digits.endsWithUnit(unit):
+      digits = digits[0 ..< digits.len - unit.len]
       multiplier = factor
       break
   if digits.len == 0 or digits.len > 20:
@@ -54,6 +81,11 @@ proc parseByteSize*(raw: string; value: var uint64): bool =
     return false
   value = number * multiplier
   true
+
+proc byteSizeRefusal*(option, given: string): string =
+  ## The one message for a size `parseByteSize` refuses: the option, every
+  ## form it takes, and what it was given.
+  option & " takes a size: " & ByteSizeForms & "; got `" & given & "`"
 
 proc formatBinaryBytes*(bytes: uint64): string =
   ## `2.0 GiB`, `512.0 MiB`, `1.5 KiB`: the largest binary unit the value

@@ -92,7 +92,7 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
   ##   on, the tree is still measured as a capped tree would be, so a
   ##   successful run records its peak and the next cap follows it; where the
   ##   file has it off there is nothing to measure with.
-  ## * `<size>` (bytes, or with a `K`/`M`/`G`/`T` binary suffix): this run's
+  ## * `<size>` (`runquota_core/byte_sizes`): this run's
   ##   cap is that size, in the host file's mode, or `kill` when the file
   ##   leaves the cap off -- asking for a size is asking for a cap.
   ## * `advisory` / `kill`: that mode for this run, whatever the file says,
@@ -130,9 +130,7 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
   else:
     if not parseByteSize(value, runSize):
       result.error = MemoryCapEnvVar & " must be off, none, advisory, " &
-        "kill or a " &
-        "size in bytes (optionally with a K, M, G or T binary suffix), " &
-        "got `" & envValue & "`"
+        "kill or a size (" & ByteSizeForms & "), got `" & envValue & "`"
       return
   if nested:
     result.reason = "inside the tree of a parent lease, whose launcher " &

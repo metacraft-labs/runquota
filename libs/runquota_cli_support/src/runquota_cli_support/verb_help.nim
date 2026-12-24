@@ -298,7 +298,7 @@ const
     "  flags:\n" &
     "    --name NAME              the VM's name\n" &
     "    --cpu-milli N            its CPU shape, in thousandths of a CPU\n" &
-    "    --memory-bytes N         its memory, in bytes\n" &
+    "    --memory-bytes N         its memory, in bytes or as a size (2GiB)\n" &
     "    --machine ID             the machine it runs on\n" &
     "    --pid PID                the VM's process, already running\n" &
     "    --vsock-cid CID          its vsock context id (with --pid)\n" &
@@ -500,8 +500,9 @@ const
       details:
     "  flags:\n" &
     "    --width N|MIN:PREF       CPU slots to ask for (default 1)\n" &
-    "    --mem SIZE               memory to reserve (default 128 MiB); a\n" &
-    "                             larger learned figure for KEY raises it\n" &
+    "    --mem SIZE               memory to reserve (e.g. 512M, 2GiB, 4GB;\n" &
+    "                             default 128 MiB); a larger learned figure\n" &
+    "                             for KEY raises it\n" &
     "    --stats-key KEY          the key the run is recorded and learned\n" &
     "                             under (default run/<program>@<checkout>)\n" &
     "    --expect-mem SIZE        the run's expected peak: admits it at SIZE,\n" &
@@ -526,7 +527,7 @@ const
       details:
     "  flags:\n" &
     "    --width N|MIN:PREF   CPU slots to ask for\n" &
-    "    --mem SIZE           memory to reserve\n" &
+    "    --mem SIZE           memory to reserve (e.g. 512M, 2GiB, 4GB)\n" &
     "    --stats-key KEY      the key the run is recorded under\n" &
     "    --project P          the project the run works for\n" &
     "    --entry-point E      the entry point it runs\n" &
@@ -541,7 +542,7 @@ const
       details:
     "  flags:\n" &
     "    --cpu MILLI         CPU in thousandths of a CPU (1000 = one CPU)\n" &
-    "    --mem SIZE          memory to reserve (e.g. 512MiB, 2GiB)\n" &
+    "    --mem SIZE          memory to reserve (e.g. 512M, 2GiB, 4GB)\n" &
     "    --label TEXT        the lease's label\n" &
     "    --machine ID        the machine the lease is for\n" &
     "    --stats-key KEY     the key the run is recorded under\n" &

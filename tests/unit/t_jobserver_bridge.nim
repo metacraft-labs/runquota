@@ -96,18 +96,6 @@ suite "explicit widths that would override the jobserver":
     check stripped("make") == "make"
 
 suite "arguments":
-  test "--mem sizes":
-    var value = 0'u64
-    check parseMemorySize("1024", value) and value == 1024'u64
-    check parseMemorySize("2GiB", value) and value == 2'u64 shl 30
-    check parseMemorySize("512MiB", value) and value == 512'u64 shl 20
-    check parseMemorySize("3K", value) and value == 3072'u64
-    check not parseMemorySize("0", value)
-    check not parseMemorySize("", value)
-    check not parseMemorySize("1.5GiB", value)
-    check not parseMemorySize("GiB", value)
-    check not parseMemorySize("-1", value)
-
   test "the verb's arguments":
     var options: JobserverOptions
     var error = ""

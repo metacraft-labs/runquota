@@ -29,7 +29,7 @@
 ##   declaration forms, "killed"), advisory, `capReached`,
 ##   declared and run-size derivations, and the budget form that says "not a
 ##   regression" -- and no report without a breach.
-## * `parseByteSize` / `formatBinaryBytes`: binary suffixes, refusals, one
+## * `parseByteSize` / `formatBinaryBytes`: binary and decimal units, refusals, one
 ##   decimal.
 ## * `narrowedDefaultMemoryCapMode`, the default for one launch when the
 ##   host file sets no mode, one assertion per rule: off where the platform
@@ -155,8 +155,16 @@ suite "resolveMemoryCap":
       "memory cap off for this run (" & MemoryCapEnvVar & "=none)"
     check "none" in resolveMemoryCap(learnedGrant, mcmKill, "NONE", false).error
 
+  test "a size is read as every size option reads it":
+    for (value, bytes) in [("2G", 2'u64 * GiB), ("2gib", 2'u64 * GiB),
+        ("2GB", 2_000_000_000'u64)]:
+      checkpoint(value)
+      let r = resolveMemoryCap(learnedGrant, mcmKill, value, false)
+      check r.error.len == 0
+      check r.applies and r.capBytes == bytes
+
   test "anything else is refused, naming the variable":
-    for value in ["on", "OFF", "Kill", "0", "-1G", "1.5G", "2GB", "lots", "1K2"]:
+    for value in ["on", "OFF", "Kill", "0", "-1G", "1.5G", "2 GB", "lots", "1K2"]:
       checkpoint(value)
       for mode in [mcmOff, mcmKill]:
         for nested in [false, true]:
@@ -663,16 +671,22 @@ suite "the placement switch a launcher reads":
     check placementSwitch("", broken) == (false, false, "cannot parse")
 
 suite "sizes":
-  test "parseByteSize takes bytes and binary suffixes, and nothing else":
+  test "parseByteSize takes bytes and the named units, and nothing else":
     var value = 0'u64
     for (text, bytes) in [("1", 1'u64), ("4K", 4'u64 * 1024'u64),
         ("4KiB", 4'u64 * 1024'u64), ("3M", 3'u64 * MiB), ("3MiB", 3'u64 * MiB),
         ("2G", 2'u64 * GiB), ("2GiB", 2'u64 * GiB),
-        ("1T", 1024'u64 * GiB), ("1TiB", 1024'u64 * GiB)]:
+        ("1T", 1024'u64 * GiB), ("1TiB", 1024'u64 * GiB),
+        ("39G", 39'u64 * GiB), ("39g", 39'u64 * GiB), ("2gib", 2'u64 * GiB),
+        ("2GIB", 2'u64 * GiB), ("7kB", 7_000'u64), ("7KB", 7_000'u64),
+        ("64MB", 64_000_000'u64), ("1gb", 1_000_000_000'u64),
+        ("1TB", 1_000_000_000_000'u64), (" 5M\t", 5'u64 * MiB),
+        ("16777215T", 16777215'u64 * 1024'u64 * GiB)]:
       checkpoint(text)
       check parseByteSize(text, value) and value == bytes
-    for text in ["", "0", "0G", "G", "-1", "1.5G", "1GB", "1g", "1 G",
-        "99999999999999999999", "20000000T"]:
+    for text in ["", "0", "0G", "G", "-1", "+1", "1.5G", "1 G", "iB",
+        "1B", "1GiBs", "1Gi", "1E", "lots", "1_000", "0x10",
+        "99999999999999999999", "20000000T", "16777216T"]:
       checkpoint(text)
       value = 7'u64
       check not parseByteSize(text, value)

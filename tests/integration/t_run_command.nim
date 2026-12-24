@@ -594,8 +594,8 @@ when defined(posix):
       if not plainLease.isNil:
         check not plainLease["state_dependent_peak"].getBool()
 
-    test "--expect-mem refuses zero, decimal units and junk with exit 2":
-      for bad in ["0", "1GB", "1.5G", "-1G", "lots", ""]:
+    test "--expect-mem refuses zero, fractions, signs and junk with exit 2":
+      for bad in ["0", "1.5G", "-1G", "1 G", "lots", ""]:
         let result = runq(baseEnv, ["run", "--expect-mem", bad, "--", "true"])
         checkpoint bad & ": " & result.output
         check result.code == 2
