@@ -446,6 +446,31 @@ suite "memoryCapReport":
       report
     check "corroborated" notin report
 
+  test "a control character in a key or a session name never reaches it":
+    const Raw = "k\nrunquota: forged\x1b[2J\xc2\x9b"
+    const Shown = "k\\x0Arunquota: forged\\x1B[2J\\x9B"
+    var grant = learnedGrant
+    grant.provenanceKnown = true
+    grant.previousMaxUnixMillis = 1_796_332_440_000'u64
+    grant.previousMaxSession = Raw
+    for budgetKill in [false, true]:
+      let stopped = FinishMemoryCap(present: true, capBytes: grant.capBytes,
+        basis: (if budgetKill: mcbBudget else: mcbLearned),
+        treePeakBytes: 2'u64 * grant.capBytes, peakSource: mpsCgroup,
+        capReached: true)
+      let report = memoryCapReport("cc big.c", Raw, grant, stopped,
+        killed = true)
+      let plain = memoryCapReport("cc big.c", "key", grant, stopped,
+        killed = true)
+      checkpoint report
+      check "(command id " & Shown & ")" in report
+      check "by session `" & Shown & "`" in report
+      check budgetKill or "expect-growth " & Shown & " --to" in report
+      # No line of the report is the key's or the name's.
+      check report.count('\n') == plain.count('\n')
+      for c in report:
+        check c == '\n' or (c >= ' ' and c != '\x7F')
+
   test "no breach, no report":
     check memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(
       present: true, capBytes: 2'u64 * GiB, basis: mcbLearned,

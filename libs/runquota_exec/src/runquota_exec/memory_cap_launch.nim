@@ -312,6 +312,29 @@ proc factorText(factorMilli: uint32): string =
     result.add("." & digits)
 
 
+proc printableName*(name: string): string =
+  ## A stats key or a session name as it may stand inside one line on a
+  ## terminal: every control character as `\xNN`, and a backslash doubled so
+  ## that the text is unambiguous. The daemon takes both as a client sends
+  ## them; a newline in one would start a line of its own, and an escape
+  ## sequence could recolour or erase what is there. The two-byte UTF-8
+  ## forms of U+0080..U+009F are control characters too; all other text,
+  ## UTF-8 included, stays as it is.
+  var i = 0
+  while i < name.len:
+    let c = name[i]
+    if c == '\\':
+      result.add("\\\\")
+    elif c < ' ' or c == '\x7F':
+      result.add("\\x" & toHex(ord(c), 2))
+    elif c == '\xC2' and i + 1 < name.len and
+        name[i + 1] in {'\x80' .. '\x9F'}:
+      result.add("\\x" & toHex(ord(name[i + 1]), 2))
+      inc i
+    else:
+      result.add(c)
+    inc i
+
 proc provenanceText*(grant: GrantMemoryCap): string =
   ## Where the largest successful peak came from (`CapProvenanceMinor`):
   ## " (recorded 2026-12-03 21:14 UTC by session `name`)", or
@@ -322,7 +345,8 @@ proc provenanceText*(grant: GrantMemoryCap): string =
   let at = fromUnix(int64(grant.previousMaxUnixMillis div 1000'u64)).utc
   " (recorded " & at.format("yyyy-MM-dd HH:mm") & " UTC" &
     (if grant.previousMaxSession.len > 0:
-      " by session `" & grant.previousMaxSession & "`" else: "") & ")"
+      " by session `" & printableName(grant.previousMaxSession) &
+          "`" else: "") & ")"
 
 proc learnedText(grant: GrantMemoryCap): string =
   ## How a `learned` cap was derived. Since 2026-12-10 the daemon computes it
@@ -417,7 +441,8 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
         formatBinaryBytes(killBytes) & ", the memory not promised to other work"
     elif finishBlock.exceededAdvisory: "not killed (advisory)"
     else: "an allocation was refused at the cap"
-  let subject = command & " (command id " & commandStatsId & ")"
+  let subject = command & " (command id " &
+    printableName(commandStatsId) & ")"
   if basis == mcbBudget:
     let others =
       if grant.budgetBytes > capBytes: grant.budgetBytes - capBytes
@@ -526,7 +551,8 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
     "  If this growth is expected:\n" &
     "    for one run:     " & MemoryCapEnvVar & "=off   (or " &
     MemoryCapEnvVar & "=<size>)\n" &
-    "    from now on:     runquota expect-growth " & commandStatsId &
+    "    from now on:     runquota expect-growth " &
+    printableName(commandStatsId) &
     " --to <size>\n" &
     "  Otherwise it is a memory regression: report it to the project that " &
     "owns\n" &
@@ -592,12 +618,14 @@ proc declarationMismatchLine*(commandStatsId: string; expectedBytes,
   case declarationMismatch(expectedBytes, corroboratedBytes)
   of dmNone: ""
   of dmUnderDeclared:
-    "under-declared: " & commandStatsId & " is expected to peak at " &
+    "under-declared: " & printableName(commandStatsId) &
+        " is expected to peak at " &
       expected & ", but its recent runs peak at " & corroborated &
       " (the second-largest of its last runs); admitting it at " &
       expected & " overcommits the host. Raise the expected peak."
   of dmOverDeclared:
-    "over-declared: " & commandStatsId & " is expected to peak at " &
+    "over-declared: " & printableName(commandStatsId) &
+        " is expected to peak at " &
       expected & ", but its recent runs peak at " & corroborated &
       " (the second-largest of its last runs); the declaration holds " &
       formatBinaryBytes(expectedBytes - corroboratedBytes) &

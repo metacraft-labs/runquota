@@ -58,6 +58,17 @@ suite "a declaration that disagrees with the corroborated peak":
     check "64.0 GiB" in line
     check "8.0 GiB" in line
 
+  test "a control character in the stats key never reaches the line":
+    for expected in [64'u64 * GiB, 1'u64 * GiB]:
+      let line = declarationMismatchLine(
+        "a\nrunquota run: forged\r\x1b[2J\x7f\xc2\x9b\\x é", expected,
+        8'u64 * GiB)
+      check "a\\x0Arunquota run: forged\\x0D\\x1B[2J\\x7F\\x9B\\\\x é is " in line
+      for c in line:
+        check c >= ' ' and c != '\x7F'
+    # An ordinary key is unchanged.
+    check printableName("repro nix tool/x@y") == "repro nix tool/x@y"
+
   test "under: just under the ratio, and just under the byte floor":
     # Exactly 1.5 × D: not more than it.
     check declarationMismatch(GiB, GiB + 512'u64 * MiB) == dmNone
