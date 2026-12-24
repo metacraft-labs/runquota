@@ -24,7 +24,7 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 35'u16 else: 35'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 36'u16 else: 36'u16)
   ## MINOR 35 (`RunExtensionMinor`) ON BOTH ARMS: an extension may be keyed
   ## on the run rather than on an execution, on every platform.
   ##
@@ -535,6 +535,16 @@ const RunExtensionMinor* = 35'u16
   ## older daemon it answers the declaration itself
   ## `refused-unstorable-version`, sending nothing. Numbered when it
   ## landed, as the next free minor.
+const InspectionPartsMinor* = 36'u16
+  ## The first minor whose `InspectionRequest` may end with ONE BYTE, 1: the
+  ## client joins an answer sent in parts. The daemon then answers with one
+  ## or more `InspectionResponse` frames under the request's id, each
+  ## carrying the next piece of the text and one byte that says whether
+  ## another follows, so an answer is no longer limited by the size of a
+  ## frame. A client sends the byte only to a daemon at this minor or above
+  ## (an older one refuses trailing bytes); a request without it is answered
+  ## in one frame as before, or with an `Error` when the answer does not
+  ## fit. Numbered when it landed, as the next free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -558,6 +568,9 @@ const FrameFlagRequest* = 0x0001'u16
 const FrameFlagResponse* = 0x0002'u16
 const FrameFlagError* = 0x0004'u16
 const DefaultMaxFrameBytes* = 1_048_576'u32
+const InspectionPartBytes* = 1_000_000
+  ## The most text one part of an inspection answer carries: a frame less
+  ## room for the fields around it.
 const DefaultMaxInflightRequests* = 32'u32
 const DefaultMaxCandidatesPerBatch* = 16'u32
 const DefaultMaxLeaseDecisionsPerBatch*: uint32 = 8'u32
@@ -3064,6 +3077,8 @@ proc encodeInspectionRequest*(msg: InspectionRequestMessage): string =
   var w = writer()
   w.writeString(msg.subject)
   w.writeU64(msg.sessionId.value)
+  if msg.acceptsParts:
+    w.writeU8(1)
   w.data
 
 proc decodeInspectionRequest*(payload: string;
@@ -3073,22 +3088,52 @@ proc decodeInspectionRequest*(payload: string;
   var sessionRaw: uint64
   if not r.readString(subject): return false
   if not r.readU64(sessionRaw): return false
+  var parts = 0'u8
+  if r.remaining != 0:
+    if not r.readU8(parts) or parts != 1: return false
   if r.remaining != 0: return false
-  msg = InspectionRequestMessage(subject: subject, sessionId: sessionId(sessionRaw))
+  msg = InspectionRequestMessage(subject: subject,
+    sessionId: sessionId(sessionRaw), acceptsParts: parts == 1)
   true
 
 proc encodeInspectionResponse*(msg: InspectionResponseMessage): string =
   var w = writer()
   w.writeString(msg.json)
+  if msg.inParts:
+    w.writeU8(if msg.more: 1 else: 0)
   w.data
+
+iterator inspectionAnswer*(request: InspectionRequestMessage;
+    json: string): InspectionResponseMessage =
+  ## The messages that answer ``request`` with ``json``: parts of at most
+  ## `InspectionPartBytes` for a client that joins them, else one message.
+  if not request.acceptsParts:
+    yield InspectionResponseMessage(json: json)
+  else:
+    var start = 0
+    while true:
+      let stop = min(start + InspectionPartBytes, json.len)
+      yield InspectionResponseMessage(json: json[start ..< stop],
+        inParts: true, more: stop < json.len)
+      if stop >= json.len:
+        break
+      start = stop
 
 proc decodeInspectionResponse*(payload: string;
     msg: var InspectionResponseMessage): bool =
   var r = reader(payload)
   var json: string
   if not r.readString(json): return false
+  let inParts = r.remaining != 0
+  var more = 0'u8
+  if inParts:
+    if not r.readU8(more) or more > 1: return false
+    # A part that says more follows and carries nothing would let an answer
+    # go on for ever.
+    if more == 1 and json.len == 0: return false
   if r.remaining != 0: return false
-  msg = InspectionResponseMessage(json: json)
+  msg = InspectionResponseMessage(json: json, inParts: inParts,
+    more: more == 1)
   true
 
 proc inspectionStatusJson*(status: DaemonStatusMessage): string =

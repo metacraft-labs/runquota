@@ -1368,7 +1368,7 @@ const
     ##
     ##   --limit 250  ->  356 KB   the default: pleasant, streams instantly
     ##   --limit 600  ->  855 KB   the measured ceiling, ~18% headroom
-    ##   --limit 700  ->  the daemon closes the connection
+    ##   --limit 700  ->  refused: the answer does not fit in a frame
     ##
     ## Schema version 6 added a 50th column, `owner_name`, and the figures
     ## above were NOT re-measured for it. By arithmetic it adds

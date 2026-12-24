@@ -1290,9 +1290,16 @@ type
   InspectionRequestMessage* = object
     subject*: string
     sessionId*: SessionId
+    acceptsParts*: bool
+      ## The client joins an answer sent in several parts
+      ## (`InspectionPartsMinor`). Sent only to a daemon that reads it.
 
   InspectionResponseMessage* = object
     json*: string
+    inParts*: bool
+      ## The answer to a request with `acceptsParts`: `json` is one part,
+      ## and `more` says whether another frame follows.
+    more*: bool
 
   CompatibilityResult* = object
     compatible*: bool

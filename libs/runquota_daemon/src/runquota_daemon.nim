@@ -1250,16 +1250,26 @@ proc writeCollected(connection: var LocalConnection) =
   for frame in frames:
     connection.sendAnswer(frame)
 
-proc sendResponse(connection: var LocalConnection; kind: RqspMessageKind;
-                  requestId: uint64; payload: string) =
-  connection.sendAnswer(encodeFrame(kind, FrameFlagResponse, requestId, payload))
-
 proc sendError(connection: var LocalConnection; requestId: uint64;
     diagnostic: Diagnostic) =
   let payload = encodeProtocolError(ProtocolErrorMessage(
       diagnostic: diagnostic))
   connection.sendAnswer(encodeFrame(rqError, FrameFlagResponse or
       FrameFlagError, requestId, payload))
+
+proc sendResponse(connection: var LocalConnection; kind: RqspMessageKind;
+                  requestId: uint64; payload: string) =
+  ## AN ANSWER LARGER THAN A FRAME IS REFUSED HERE, NOT SENT. The client
+  ## would refuse the frame unread and could only say that the connection
+  ## ended; this way it learns why, and the connection stays usable.
+  if payload.len > int(DefaultMaxFrameBytes):
+    connection.sendError(requestId, diagnostic(diagProtocol,
+      "the answer is " & $payload.len & " bytes and one frame carries at " &
+      "most " & $DefaultMaxFrameBytes,
+      "ask for less, or use a newer runquota client, which reads large " &
+      "inspection answers in parts"))
+    return
+  connection.sendAnswer(encodeFrame(kind, FrameFlagResponse, requestId, payload))
 
 proc receiveFrameOrDiagnostic(connection: var LocalConnection;
     frame: var RqspFrame; afterHello = true): bool =
@@ -10946,13 +10956,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid InspectionRequest payload"))
       return
-    connection.sendResponse(
-      rqInspectionResponse,
-      frame.header.requestId,
-      encodeInspectionResponse(InspectionResponseMessage(
-          json: daemon.inspectionJson(msg,
-            viewerOf(context.peer, daemonOwnerId()))))
-    )
+    let json = daemon.inspectionJson(msg,
+      viewerOf(context.peer, daemonOwnerId()))
+    for part in inspectionAnswer(msg, json):
+      connection.sendResponse(rqInspectionResponse, frame.header.requestId,
+        encodeInspectionResponse(part))
   else:
     # A kind this daemon knows but does not accept from a client (a
     # response kind, or a second Hello). Not `UnsupportedMessage`, which is

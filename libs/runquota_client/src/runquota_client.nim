@@ -2679,18 +2679,27 @@ proc queryStats*(client: var RunQuotaClient; subject: StatsSubject;
 
 proc inspectionJson*(client: var RunQuotaClient; subject: string;
                      sessionId = sessionId(0)): string =
-  let msg = InspectionRequestMessage(subject: subject, sessionId: sessionId)
+  ## The daemon's answer as JSON text. A daemon at `InspectionPartsMinor` or
+  ## above sends a long one in parts, which are joined here.
+  let msg = InspectionRequestMessage(subject: subject, sessionId: sessionId,
+    acceptsParts: client.capabilities.protocolMinor >= InspectionPartsMinor)
   let requestId = client.requestFrame(rqInspectionRequest,
       encodeInspectionRequest(msg))
-  let frame = client.readResponse(requestId)
-  if frame.header.messageKind != rqInspectionResponse:
-    client.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer with inspection data")
-    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-  var response: InspectionResponseMessage
-  if not decodeInspectionResponse(frame.payload, response):
-    client.lastDiagnostic = diagnostic(diagProtocol, "invalid InspectionResponse payload")
-    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-  response.json
+  # The parts are read one after another with nothing between them, so none
+  # can be kept for another reader (`keepUnmatchedFrame`).
+  while true:
+    let frame = client.readResponse(requestId)
+    if frame.header.messageKind != rqInspectionResponse:
+      client.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer with inspection data")
+      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+    var response: InspectionResponseMessage
+    if not decodeInspectionResponse(frame.payload, response) or
+        response.inParts != msg.acceptsParts:
+      client.lastDiagnostic = diagnostic(diagProtocol, "invalid InspectionResponse payload")
+      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+    result.add(response.json)
+    if not response.more:
+      break
 
 proc release*(lease: var RunQuotaLease) =
   if not lease.active:
