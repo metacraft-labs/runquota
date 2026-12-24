@@ -20,7 +20,8 @@
 ## Each case names the change to the daemon that makes it fail.
 ##
 ## NO MOCKS: a real `RunQuotaDaemon`; leases are made and released through
-## the daemon's own procedures, polls are `grantNextDecisions`, what the
+## the daemon's own procedures, an offer and a finish by its message handler,
+## polls are `grantNextDecisions`, what the
 ## `GrantNext` handler calls. The CPU pressure and the host load come from
 ## scratch files through the daemon's supported overrides, so no case
 ## depends on the machine it runs on. Long waits are dated back, not slept.
@@ -139,6 +140,20 @@ proc deliveredSoon(daemon: var RunQuotaDaemon; session: SessionId;
       return true
     sleep(10)
 
+proc answerTo(daemon: var RunQuotaDaemon; session: SessionId;
+              kind: RqspMessageKind; payload: string): RqspFrame =
+  ## The daemon's own handler run on one message of `session`'s client, and
+  ## the one answer it gave. The answer is collected, as the daemon does under
+  ## its lock, so no socket is needed.
+  var connection = LocalConnection(collecting: true)
+  var context = ConnectionContext(sessionIds: @[session])
+  daemon.handleRequest(connection, context, RqspFrame(
+    header: FrameHeader(messageKind: kind, requestId: 1'u64,
+      payloadLen: uint32(payload.len)),
+    payload: payload))
+  doAssert connection.collected.len == 1
+  doAssert decodeFrame(connection.collected[0], result)
+
 proc busyDaemon(tag: string): tuple[daemon: RunQuotaDaemon; root: string;
     holder, waiter: SessionId; held, waiting: uint64] =
   ## All CPU held by one session's lease, another session's request queued.
@@ -175,6 +190,39 @@ suite "polls share admission passes":
     check daemon.pollPassDueMicros - monoMicros() <= PollPassRestMaxMicros
 
 suite "what changes something is granted without a poll":
+  test "an offer, in its own answer":
+    # Mutation: the `OfferCandidates` handler without its pass.
+    var (daemon, _) = testDaemon("offer")
+    let session = daemon.session(1)
+    daemon.noPollPass()
+    let answer = daemon.answerTo(session, rqOfferCandidates,
+      encodeCandidateOffer(CandidateOfferMessage(sessionId: session,
+        candidates: @[LeaseCandidate(clientCandidateId: 7'u64, label: "t",
+          resources: resourceVector(milliCpu(1000), bytes(64'u64 * MiB)),
+          priority: priorityNormal, purpose: leasePurposeWork)])))
+    check answer.header.messageKind == rqLeaseDecisionBatch
+    var batch: LeaseDecisionBatchMessage
+    check decodeLeaseDecisionBatch(answer.payload, batch)
+    check batch.decisions.len == 1
+    if batch.decisions.len == 1:
+      check batch.decisions[0].clientCandidateId == 7'u64
+      check batch.decisions[0].kind == leaseDecisionGranted
+      check daemon.granted(batch.decisions[0].leaseId.value)
+
+  test "a finished lease":
+    # Mutation: the `LeaseFinished` handler without its pass.
+    var (daemon, _, holder, _, held, waiting) = busyDaemon("finish")
+    for state in [leaseStateStarting, leaseStateRunning]:
+      var lease = daemon.leases[held]
+      daemon.transitionLeaseState(lease, state)
+      daemon.leases[held] = lease
+    daemon.noPollPass()
+    let answer = daemon.answerTo(holder, rqLeaseFinished,
+      encodeLeaseFinished(LeaseFinishedMessage(sessionId: holder,
+        leaseId: leaseId(held), finish: succeeded(), processCount: 1)))
+    check answer.header.messageKind == rqLeaseFinishedAck
+    check daemon.granted(waiting)
+
   test "a released lease":
     # Mutation: `releaseLease` without its pass.
     var (daemon, _, _, _, held, waiting) = busyDaemon("release")
