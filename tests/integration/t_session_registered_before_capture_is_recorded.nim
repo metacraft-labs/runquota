@@ -16,11 +16,16 @@
 ##      host lease and a sub-lease under it -- are in the store, under ONE
 ##      run that the store also holds. On the unfixed daemon the store holds
 ##      no execution and no run.
-##   2. Nothing was dropped and no batch failed. Together with clause 1 this
+##   2. The run is dated from the session's registration, not from when
+##      capture came on: it starts no later than `registerSession` returned,
+##      and the lock is held 400 ms past that, so a run dated from the
+##      hand-over would start visibly later.
+##   3. Nothing was dropped and no batch failed. Together with clause 1 this
 ##      separates the two halves of the fix: with the run opened at hand-over
 ##      both hold; with only the count, clause 1 fails while `dropped` reads 2
 ##      (a loss that is counted, not silent); with neither, clause 1 fails
-##      and `dropped` reads 0.
+##      and `dropped` reads 0. Clause 2 fails if the run is dated from the
+##      hand-over.
 ##
 ## HOW THE WINDOW IS HELD OPEN, and why this is not a mock: exactly as in
 ## `t_owner_seen_before_capture_is_recorded`, a REAL `sqlite3` process holds
@@ -174,12 +179,17 @@ suite "session_registered_before_capture_is_recorded":
       require reachable
 
       # THE SESSION, while the check is provably still blocked on the lock.
+      let registering = unixMillisNow()
       var session = client.registerSession(SessionName, "0.1.0")
+      let registered = unixMillisNow()
       require lock.process.running
       let during = parseJson(client.inspectionJson("observations"))
       require during["observations"]{"store_status"}.getStr() == "verifying"
       require during["observations"]["capture_enabled"].getBool() == false
 
+      # The hand-over comes visibly later than the registration.
+      sleep(400)
+      require lock.millisHeld() < LockHeldCeilingMillis
       lock.release()
       # The second and third startup lines are the store's verdict, so once
       # they are read capture is installed.
@@ -217,7 +227,7 @@ suite "session_registered_before_capture_is_recorded":
       discard client.queryStats(statsSubjectDistribution,
         statsKey = HostLeaseKey)
 
-      # CLAUSE 2: nothing lost, no batch refused.
+      # CLAUSE 3: nothing lost, no batch refused.
       let after = parseJson(client.inspectionJson("observations"))
       let observations = after["observations"]
       echo "  dropped=" & $observations["dropped"].getInt() &
@@ -245,6 +255,15 @@ suite "session_registered_before_capture_is_recorded":
       if runs.len == 1:
         for execution in executions:
           check execution.runId == runs[0].runId
+        # CLAUSE 2: the run is dated from the registration. The daemon moves
+        # the registration's monotonic time onto the wall clock, so a few
+        # milliseconds of rounding are allowed on either side.
+        let started = runs[0].startedAtUnixMillis
+        echo "  run started at registration " & $(started - registering) &
+          " ms after the call began (the call took " &
+          $(registered - registering) & " ms)"
+        check started >= registering - 50
+        check started <= registered + 50
     finally:
       lock.release()
       if not daemon.isNil:

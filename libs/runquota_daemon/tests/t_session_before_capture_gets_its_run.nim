@@ -10,8 +10,10 @@
 ##
 ## WHAT IS GUARDED, one test per half of the fix:
 ##
-## 1. `installCapture` opens a run for every session already registered.
-##    Mutation: drop that loop, and the sessions have no run.
+## 1. `installCapture` opens a run for every session already registered,
+##    dated from the session's registration. Mutations: drop that loop, and
+##    the sessions have no run; date the run from the hand-over instead, and
+##    two sessions registered 3 s apart get runs that start together.
 ## 2. A finish whose session has no run, while capture is on, is counted in
 ##    `dropped`. Mutation: return without the count, and `dropped` does not
 ##    move. With half 1 in place no session reaches this path through the
@@ -42,6 +44,9 @@ proc testConfig(root: string): DaemonConfig =
     version: "test",
     estimateDbPath: root / "estimates.db",
     estimateQueueCapacity: 8,
+    # Room for both sessions' run rows: left at 0 the writer takes 1, and
+      # the second row would wait, owed, for a later row of its run.
+    observationQueueCapacity: 64,
     observationDbPath: root / "observations.sqlite3",
     hostIdentityFilePath: root / "host-id",
     captureOn: true,
@@ -78,6 +83,19 @@ suite "a session registered before capture came on":
     check daemon.observationRunIds.hasKey(2'u64)
     if daemon.observationRunIds.len == 2:
       check daemon.observationRunIds[1'u64] != daemon.observationRunIds[2'u64]
+      # EACH RUN IS DATED FROM ITS REGISTRATION: the first session
+      # registered 3 s before the second, so its run starts 3 s earlier,
+      # though both runs were opened at the same hand-over.
+      flushObservationWriter()
+      var started = initTable[string, int64]()
+      for run in daemon.observationStore.readRuns():
+        started[run.runId] = run.startedAtUnixMillis
+      let first = started.getOrDefault(daemon.observationRunIds[1'u64], -1)
+      let second = started.getOrDefault(daemon.observationRunIds[2'u64], -1)
+      checkpoint "first run started at " & $first & ", second at " & $second
+      check first > 0 and second > 0
+      check second - first in 2900'i64 .. 3200'i64
+      check second <= unixMillisNow()
 
   test "a finish with no run while capture is on is counted as dropped":
     let root = createTempDir("runquota-finish-without-run", "")
