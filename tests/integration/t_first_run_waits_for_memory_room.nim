@@ -144,5 +144,49 @@ when defined(posix):
       check freshDone.done and freshDone.code == 0
       check "fresh-ran" in freshText
 
+    test "a recorded peak that never has room beside a long-lived lease: " &
+        "the run starts after a bounded wait":
+      # Its peak depends on state outside the command, so the recorded one
+      # sizes no reservation, but it is still the room it waits for. 296 MiB
+      # stay free (over the 256 MiB floor), and the other lease does not end.
+      # Two max-waits are 600 ms. Mutation: no bound waits until the 20 s
+      # below are over. Nothing but the waiting client's own polls can start
+      # it, which is what a queue with no other event has.
+      let large = cli(env, ["run", "--mem", "32MiB", "--stats-key",
+        "outside-key", "--state-dependent-peak", "--", "/bin/sh", "-c",
+        "x=$(head -c 400000000 /dev/zero | tr '\\0' a); echo ${#x}"])
+      checkpoint "large: " & large.output
+      check large.code == 0
+      let recorded = cli(env, ["estimates", "--json"]).output
+        .recentPeakOf("outside-key")
+      checkpoint "recorded peak: " & $recorded
+      check recorded > 296'i64 * 1024 * 1024
+      let holdFlag = root / "service-holds"
+      writeFile(holdFlag, "")
+      let service = startProcess(cliPath(), env = env, args = ["acquire",
+        "--cpu", "1000", "--mem", "3800MiB", "--label", "service", "--",
+        "/bin/sh", "-c",
+        "while [ -e " & quoteShell(holdFlag) & " ]; do sleep 0.05; done"],
+        options = {poStdErrToStdOut})
+      check waitForState(env, "\"label\":\"service\"", "running")
+      let started = epochTime()
+      let bounded = startProcess(cliPath(), env = env, args = ["run",
+        "--mem", "32MiB", "--stats-key", "outside-key",
+        "--state-dependent-peak", "--", "/bin/sh", "-c", "echo bounded-ran"],
+        options = {poStdErrToStdOut})
+      let done = bounded.waitFor(20)
+      let waited = epochTime() - started
+      let text = if done.done: bounded.outputStream.readAll() else: ""
+      bounded.close()
+      checkpoint "bounded: " & text & " after " & $waited & " s"
+      check done.done and done.code == 0
+      check "bounded-ran" in text
+      check waited >= 0.55
+      check cli(env, ["leases", "--json"]).output
+        .rowWith("\"label\":\"service\"").stateOf == "running"
+      removeFile(holdFlag)
+      check service.waitFor(30).done
+      service.close()
+
   stopOwned(daemon)
   removeDir(root)
