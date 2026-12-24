@@ -102,9 +102,11 @@ proc withExpectedMemory*(request: ResourceRequest;
   ##
   ## A hint, not an estimate: when no estimate is attached (``withEstimate``)
   ## the daemon admits the request at the larger of its reservation and this
-  ## figure while the command stats id has no learned memory figure, and
-  ## ignores it once it has one, so it can neither lower nor raise what the
-  ## daemon learned. It is not a memory cap and does not change
+  ## figure, WHETHER OR NOT the command stats id has a learned memory
+  ## figure: the learned figure is then not consulted for admission, so a
+  ## stale figure here can sit below what the daemon learned (operator
+  ## decision 2026-12-10; before it the hint was ignored once a figure was
+  ## learned). It is not a memory cap and does not change
   ## ``resources.memory``. Dropped for a daemon below ``ExpectedMemoryMinor``
   ## (``supportsExpectedMemory``).
   result = request

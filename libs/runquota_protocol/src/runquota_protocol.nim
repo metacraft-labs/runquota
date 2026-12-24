@@ -78,8 +78,7 @@ const RqspProtocolMinor* = (when ClassSocketsServed: 35'u16 else: 35'u16)
   ## resizable lease and declare its plan on every platform.
   ##
   ## MINOR 20 (`ExpectedMemoryMinor`) ON BOTH ARMS: a request may state an
-  ## expected peak for a command with no learned memory figure, on every
-  ## platform.
+  ## expected peak, which sizes its admission, on every platform.
   ##
   ## MINOR 19 (`MemoryPerSlotMinor`) ON BOTH ARMS: a ranged request may
   ## state its memory per slot, on every platform.
@@ -337,8 +336,9 @@ const ExpectedMemoryMinor* = 20'u16
   ## The first daemon minor that reads an EXPECTED PEAK on a request: bit 1
   ## of the requester flags word (`ExpectedMemoryBit`) says one follows.
   ## The daemon sizes admission at the larger of the reservation and the
-  ## expected peak while the request carries no estimate and its command
-  ## stats id has no learned memory figure, and ignores it otherwise; it
+  ## expected peak while the request carries no estimate, whether or not
+  ## its command stats id has a learned memory figure (operator decision
+  ## 2026-12-10), and ignores it when an estimate is attached; it
   ## records both on the lease. Client to daemon only, and gated: a daemon
   ## below this minor refuses the bit, as it refuses every unknown requester
   ## flag, so a client sends it only to a daemon at this minor or above and

@@ -485,11 +485,13 @@ const
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
-    "    on stderr where it cannot be enforced); --expect-mem SIZE admits a\n" &
-    "    key with no learned memory figure at SIZE (a hint, never a cap; the\n" &
-    "    learned figure governs once there is one); --state-dependent-peak\n" &
-    "    says the command's peak depends on state it does not name (cargo's\n" &
-    "    target dir), so its memory cap is never learned from its history.\n" &
+    "    on stderr where it cannot be enforced); --expect-mem SIZE admits the\n" &
+    "    run at SIZE when SIZE is above --mem, in place of the key's learned\n" &
+    "    figure, which then neither raises nor lowers it (a hint, never a\n" &
+    "    cap); --mem SIZE is a floor the learned figure raises;\n" &
+    "    --state-dependent-peak says the command's peak depends on state it\n" &
+    "    does not name (cargo's target dir), so its memory cap is never\n" &
+    "    learned from its history.\n" &
     "    --lane NAME runs the step in session group NAME (its lane) and gives\n" &
     "    the command RUNQUOTA_SESSION=NAME, in place of an inherited one.\n" &
     "    Exits with the command's\n" &
@@ -501,7 +503,8 @@ const
     "    --mem SIZE               memory to reserve\n" &
     "    --stats-key KEY          the key the run is recorded and learned\n" &
     "                             under (default run/<program>@<checkout>)\n" &
-    "    --expect-mem SIZE        a first-run memory hint for KEY\n" &
+    "    --expect-mem SIZE        the run's expected peak: admits it at SIZE,\n" &
+    "                             in place of KEY's learned figure\n" &
     "    --state-dependent-peak   never learn a memory cap from history\n" &
     "    --io-class CLASS         normal, io-heavy or exclusive-io\n" &
     "    --project P              the project the run works for\n" &

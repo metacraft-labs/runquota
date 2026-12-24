@@ -606,8 +606,8 @@ type
       ## other's.
     expectedMemoryApplied*: bool
       ## Whether that expected peak DECIDED the effective memory: no
-      ## estimate was supplied, the command had no learned memory figure,
-      ## and the hint exceeded the reservation (`effectiveResources`).
+      ## estimate was supplied and the hint exceeded the reservation
+      ## (`effectiveResources`; the learned figure is not consulted then).
     fileSlotCommitted*: bool
       ## Whether `fileSlot` holds a committed record (the child's identity).
       ## A committed record whose child changes is moved to a fresh slot, never
