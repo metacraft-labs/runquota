@@ -341,6 +341,10 @@ type
       ## The attested socket was recreated (a daemon restart) after the
       ## attestation: the message says so, and that the sandbox must be
       ## relaunched.
+    unmappedIdentity*: bool
+      ## The endpoint was refused for an owner or a group this process's user
+      ## namespace cannot name: the id read is the kernel's stand-in for
+      ## every unmapped account. It explains the refusal and decides nothing.
 
   EndpointBusyError* = object of OSError
     ## Something is bound at the endpoint but did not take the connection
@@ -2342,6 +2346,20 @@ when defined(linux):
       groupGid: int64(info.st_gid), linkCount: uint64(info.st_nlink),
       device: uint64(info.st_dev), inode: uint64(info.st_ino))
 
+  proc refusedForUnmappedIdentity(trust: PathTrust): bool =
+    ## Whether `trust` refused the endpoint for an id this process's user
+    ## namespace does not map (`unmappedId`; the initial namespace maps every
+    ## id, so it never does). Read for the refusal's explanation only.
+    if trust.reason notin {trustForeignOwner, trustForeignGroup}:
+      return false
+    let view = readNamespaceView()
+    if not view.readable:
+      return false
+    if trust.reason == trustForeignOwner:
+      unmappedId(trust.ownerUid, view.overflowUid, view.uidMap)
+    else:
+      unmappedId(trust.groupGid, view.overflowGid, view.gidMap)
+
   type AttestedTarget = object
     verdict: AttestationVerdict
     connectPath: string
@@ -2649,6 +2667,8 @@ proc connectEndpoint*(endpoint: Endpoint;
             var error = newException(EndpointTrustError, target.message)
             error.attestation = target.verdict
             error.recreated = recreatedVerdict(target.verdict)
+            error.unmappedIdentity =
+              refusedForUnmappedIdentity(directoryTrust)
             raise error
         else:
           raise newException(EndpointTrustError, directoryTrust.message)

@@ -111,7 +111,7 @@ command ran without a lease. The line names the socket and the error:
 |---|---|
 | `EACCES (Permission denied)` / `EPERM` | This process does not carry the group that may connect to the socket. The usual cause is a process started before its user was added to the `runquota` group: group membership is fixed when a login session starts. Start a new login session (or `newgrp runquota`) and run it again. |
 | `ECONNREFUSED (Connection refused)` | A socket file is there and nothing listens on it: the daemon is stopped, or exited and left its socket behind. Start it (`runquota daemon start`, or the host service). |
-| `trust check (...)` | The socket or its directory failed the ownership, group or mode checks; the text says which ([above](#the-daemon-exits-immediately-with-status-3)). |
+| `trust check (...)` | The socket or its directory failed the ownership, group or mode checks; the text says which ([above](#the-daemon-exits-immediately-with-status-3)). When it adds that this process is in a user namespace, nothing is wrong with the socket: a sandbox setting of a systemd user unit (`PrivateTmp`, `ProtectHome`, `PrivateNetwork` and others) hides the daemon's account. Remove the setting, or [attest the socket](/usage_guide/cli#runquota-endpoint-attest) from outside the namespace. |
 | `Hello refused (...)` | A daemon answered and refused this client; the text is the daemon's. |
 
 Set `RUNQUOTA_STRICT=1` to make the launcher refuse instead (exit 1, the

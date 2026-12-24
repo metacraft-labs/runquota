@@ -893,6 +893,10 @@ type
       ## recreated (a daemon restart). `detail` then says so, and that the
       ## sandbox must be relaunched; under `RUNQUOTA_STRICT` it is the whole
       ## refusal (`unleasedFallback`).
+    unmappedIdentity*: bool
+      ## `cfkUntrusted` only: the endpoint was refused for an owner or a group
+      ## this process's user namespace cannot name. Only `failureHint` reads
+      ## it.
 
   UnleasedFallback* = object
     ## What a launcher does after `tryConnectDefault` failed.
@@ -1028,7 +1032,7 @@ proc tryConnectDefault*(client: var RunQuotaClient;
   except EndpointTrustError as error:
     failure = ConnectFailure(kind: cfkUntrusted, endpoint: endpoint,
       errorName: "trust check", detail: oneLine(error.msg),
-      recreated: error.recreated)
+      recreated: error.recreated, unmappedIdentity: error.unmappedIdentity)
   except OSError as error:
     failure = osConnectFailure(endpoint, error.errorCode, error.msg,
       error of EndpointPathTooLongError)
@@ -1109,7 +1113,22 @@ proc failureHint*(failure: ConnectFailure): string =
           "named pipes), so no daemon can serve a class here."
     lead & remedy & " Or unset RUNQUOTA_CLASS to run the work without the " &
       "class."
-  of cfkUntrusted, cfkDenied, cfkOther, cfkNone:
+  of cfkUntrusted:
+    # THE CHECK'S OWN WORDS NAME AN ID, NOT THE CAUSE: "owned by uid 65534"
+    # reads as a fault of the host. Where the namespace is the cause, say so,
+    # and name the remedies, both of which act outside it. A recreated socket
+    # has its own remedy in `detail`.
+    if failure.unmappedIdentity and not failure.recreated:
+      "This process is in a user namespace that does not map the daemon's " &
+        "account, so the socket's owner cannot be checked from inside it " &
+        "(/proc/self/uid_map reads \"0 0 4294967295\" when there is no such " &
+        "namespace). A sandbox setting of a systemd user unit, such as " &
+        "PrivateTmp, ProtectHome or PrivateNetwork, creates one. Remove the " &
+        "setting, or attest the socket from outside the namespace " &
+        "(`runquota endpoint attest --help`)."
+    else:
+      ""
+  of cfkDenied, cfkOther, cfkNone:
     ""
 
 proc failureReason*(failure: ConnectFailure): string =
