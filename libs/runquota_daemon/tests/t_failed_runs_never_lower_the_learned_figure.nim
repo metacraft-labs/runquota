@@ -34,7 +34,8 @@ const
   Small = 100'u64 * MiB
 
 type Ending = enum
-  eSucceeded, eFailed, eCrashed, eTimedOut, eOomKilled
+  eSucceeded, eFailed, eCrashed, eTimedOut, eOomKilled, eKilledByItsCap,
+  eKilledAtTheBudget, eCancelled, eLaunchFailed
 
 proc finished(ending: Ending; peak: uint64): LeaseFinishedMessage =
   let finish =
@@ -44,7 +45,16 @@ proc finished(ending: Ending; peak: uint64): LeaseFinishedMessage =
     of eCrashed: crashed(11'u32)
     of eTimedOut: timedOut(killedBySignal(15'u32))
     of eOomKilled: oomKilled(killedBySignal(9'u32))
-  LeaseFinishedMessage(finish: finish, peakMemoryBytes: peak)
+    of eKilledByItsCap, eKilledAtTheBudget:
+      capExceeded(killedBySignal(9'u32))
+    of eCancelled: cancelled()
+    of eLaunchFailed: launchFailed()
+  result = LeaseFinishedMessage(finish: finish, peakMemoryBytes: peak)
+  if ending in {eKilledByItsCap, eKilledAtTheBudget}:
+    result.memoryCap = FinishMemoryCap(present: true,
+      basis: (if ending == eKilledByItsCap: mcbLearned else: mcbBudget),
+      capBytes: peak, treePeakBytes: peak, peakSource: mpsCgroup,
+      capReached: true)
 
 proc learn(row: var LearnedEstimateRow; ending: Ending; peak: uint64;
            times = 1) =
@@ -55,8 +65,9 @@ proc learn(row: var LearnedEstimateRow; ending: Ending; peak: uint64;
 proc quarter(bytes: uint64): uint64 = bytes + bytes div 4'u64
 
 suite "a run that did not succeed never lowers the learned figure":
-  test "small failed and crashed runs leave the figure and P alone":
-    for ending in [eFailed, eCrashed]:
+  test "no end but a success, however often, lowers the figure or P":
+    for ending in succ(eSucceeded) .. high(Ending):
+      checkpoint $ending
       var row: LearnedEstimateRow
       row.learn(eSucceeded, 4'u64 * GiB, times = 8)
       check row.conservativeMemoryBytes == quarter(4'u64 * GiB)
@@ -112,8 +123,10 @@ suite "a run that did not succeed never lowers the learned figure":
     check corroboratedAdmissionBytes(row) == 16'u64 * GiB
 
   test "an old row without a window keeps its figure until a run succeeds":
-    var row = LearnedEstimateRow(conservativeMemoryBytes: 6'u64 * GiB)
-    row.learn(eFailed, Small)
-    check row.conservativeMemoryBytes == 6'u64 * GiB
-    row.learn(eSucceeded, Small)
-    check row.conservativeMemoryBytes == 0'u64
+    for ending in succ(eSucceeded) .. high(Ending):
+      checkpoint $ending
+      var row = LearnedEstimateRow(conservativeMemoryBytes: 6'u64 * GiB)
+      row.learn(ending, Small)
+      check row.conservativeMemoryBytes == 6'u64 * GiB
+      row.learn(eSucceeded, Small)
+      check row.conservativeMemoryBytes == 0'u64
