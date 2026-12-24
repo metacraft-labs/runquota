@@ -4923,6 +4923,57 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
     ",\"forced_after_deferral\":" & $status.forcedAfterDeferral &
     ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
 
+# ---------------------------------------------------------------------------
+# Sizing answers: at most `MaxConcurrentSizingAnswers` at once, off the lock
+#
+# A sizing answer reads and replays outside `sharedDaemon.lock`
+# (`handleSizingQuery`), so N clients could otherwise hold N bounded but
+# large reads in memory at once. A third waits HERE, on its own condition
+# variable, before it has taken the daemon lock, before the writer or
+# sampler locks (its drain is done), before any read transaction, and
+# before its snapshot, so the snapshot is not stale from the wait. All it
+# holds is its own connection worker, and workers start one per
+# connection, so the wait takes nothing another connection, admission
+# included, needs. PROVISIONAL: 2 until one answer's memory at the read
+# limits is measured.
+# ---------------------------------------------------------------------------
+
+const MaxConcurrentSizingAnswers = 2
+
+var
+  sizingSlotLock: Lock
+  sizingSlotFree: Cond
+  sizingSlotsTaken: int
+    ## Guarded by `sizingSlotLock`.
+  sizingAnswersRunning: Atomic[int]
+    ## `sizing_answers_running`: answers holding a slot now.
+  sizingAnswersWaited: Atomic[int64]
+    ## `sizing_answers_waited`: answers that found every slot taken.
+
+initLock(sizingSlotLock)
+initCond(sizingSlotFree)
+
+proc takeSizingSlot() =
+  acquire(sizingSlotLock)
+  try:
+    if sizingSlotsTaken >= MaxConcurrentSizingAnswers:
+      discard sizingAnswersWaited.fetchAdd(1)
+      while sizingSlotsTaken >= MaxConcurrentSizingAnswers:
+        wait(sizingSlotFree, sizingSlotLock)
+    inc sizingSlotsTaken
+    discard sizingAnswersRunning.fetchAdd(1)
+  finally:
+    release(sizingSlotLock)
+
+proc releaseSizingSlot() =
+  acquire(sizingSlotLock)
+  try:
+    dec sizingSlotsTaken
+    discard sizingAnswersRunning.fetchSub(1)
+    signal(sizingSlotFree)
+  finally:
+    release(sizingSlotLock)
+
 proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
   ##
@@ -4975,6 +5026,10 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # unobservable for the simplest of reasons: it killed the daemon, so
     # there was nothing left to ask.
     "\"connections_failed\":" & $daemon.connectionsFailed & "," &
+    # SIZING ANSWERS OFF THE LOCK: how many hold a slot now (at most
+    # `MaxConcurrentSizingAnswers`), and how many ever waited for one.
+    "\"sizing_answers_running\":" & $sizingAnswersRunning.load & "," &
+    "\"sizing_answers_waited\":" & $sizingAnswersWaited.load & "," &
     # OWNERS. `owner_records` counts `users` upserts queued -- one per
     # principal first seen, one per rename -- `owner_records_written` and
     # `owner_records_lost` what became of them (kept out of `queued` and
@@ -5114,10 +5169,37 @@ const
     ## frame limit with room for the envelope; a larger export is read in
     ## pages (`offset`).
 
-proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
+type SizingSnapshot = object
+  ## Everything a sizing answer needs from the daemon, taken under
+  ## `sharedDaemon.lock` in microseconds; the answer itself
+  ## (`answerSizing`) needs no lock.
+  store: ObservationStore
+    ## A path-addressed copy (`declarationHandle`), safe on any thread; nil
+    ## while capture is off.
+  captureOn: bool
+  hostId: string
+  hardwareId: string
+  writeBytesPerSec: int64
+  openRunIds: HashSet[string]
+  takenAtUnixMillis: int64
+
+proc sizingSnapshot(daemon: RunQuotaDaemon): SizingSnapshot =
+  result.captureOn = daemon.observationCaptureEnabled()
+  if result.captureOn:
+    result.store = daemon.observationStore.declarationHandle()
+  result.hostId = daemon.observationHostId
+  result.hardwareId = daemon.observationHardwareId
+  result.writeBytesPerSec = daemon.config.writeBytesPerSec
+  result.openRunIds = initHashSet[string]()
+  for id in daemon.sessions.keys:
+    if daemon.observationRunIds.hasKey(id):
+      result.openRunIds.incl(daemon.observationRunIds[id])
+  result.takenAtUnixMillis = unixMillisNow()
+
+proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
                   msg: QuerySizingMessage; refusal: var string): string =
   ## Answers `QuerySizing` (the replay is ``sizing_replay``'s numbered
-  ## definition). ``refusal`` is set, and nothing answered,
+  ## definition) from ``snap``, without the daemon lock. ``refusal`` is set, and nothing answered,
   ## for a query the daemon cannot answer as asked (no project for a
   ## replay, an N of 0).
   if msg.what in {swSizing, swExport} and msg.project.len == 0:
@@ -5134,38 +5216,36 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   let q =
     if msg.quantilePpm == 0'u32: DefaultSizingQuantile
     else: float64(msg.quantilePpm) / 1_000_000.0
-  let now = unixMillisNow()
+  let now = snap.takenAtUnixMillis
   let since =
     if msg.sinceMillis == 0'u64: DefaultSizingSinceMillis
     else: int64(min(msg.sinceMillis, uint64(high(int64) div 2)))
-  var openRuns = initHashSet[string]()
-  for id in daemon.sessions.keys:
-    if daemon.observationRunIds.hasKey(id):
-      openRuns.incl(daemon.observationRunIds[id])
   # A PROFILE OR A SIZING ANSWER IS AN AGGREGATE over every owner's runs
   # and widens for any participant. AN EXPORT IS ROWS: widened, it returns
   # another owner's runs only to a host administrator (`host_administrator`)
   # and the caller's own to everybody else.
   let allUsers = msg.allUsers and (msg.what != swExport or
     context.peer.peerIsHostAdministrator(daemonOwnerId()))
+  # ``untilUnixMillis``: a run that started after the snapshot may be open
+  # although ``openRunIds`` does not name it, so it is not read.
   let query = SizingQuery(project: msg.project, entryPoint: msg.entryPoint,
     sinceUnixMillis: max(0'i64, now - since), allUsers: allUsers,
     ownerUid: statsOwnerUid(context), allProfiles: msg.allProfiles,
-    currentProfile: sizingProfile(daemon.observationHostId,
-      daemon.observationHardwareId), openRunIds: openRuns)
+    currentProfile: sizingProfile(snap.hostId, snap.hardwareId),
+    openRunIds: snap.openRunIds, untilUnixMillis: snap.takenAtUnixMillis)
   let hostWrite =
-    if daemon.config.writeBytesPerSec > 0: some(daemon.config.writeBytesPerSec)
+    if snap.writeBytesPerSec > 0: some(snap.writeBytesPerSec)
     else: none(int64)
   # A query sees what has been recorded. The writer and the ambient samples
   # the baseline is read from were drained BEFORE this request took the
   # daemon-wide lock (`drainBeforeAnswering`), not here.
-  let capture = daemon.observationCaptureEnabled()
+  let capture = snap.captureOn
   # BOUNDED WORK ON THE REQUEST PATH: the read keeps at most
   # `MaxSizingRuns` runs and `MaxSizingExecutions` executions (the newest),
   # the replay spends at most `DefaultReplayWorkBudget`, and each answer
   # says when either cut something (`read_truncated`, `over_budget`).
   let read =
-    if capture: daemon.observationStore.readSizingRuns(query)
+    if capture: snap.store.readSizingRuns(query)
     else: SizingRead()
   let runs = read.runs
   var ambientTruncated = false
@@ -5180,10 +5260,10 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     var cpus: seq[int] = @[]
     for n in msg.cpus:
       cpus.add(int(n))
-    let ambient = daemon.observationStore.readAmbientPoints(runs,
+    let ambient = snap.store.readAmbientPoints(runs,
       ambientTruncated)
     let figures = computeSizing(runs, ambient, cpus, q,
-      sizingProfile(daemon.observationHostId, daemon.observationHardwareId),
+      sizingProfile(snap.hostId, snap.hardwareId),
       msg.allProfiles)
     let status =
       if not capture: sasCaptureOff
@@ -5197,7 +5277,7 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     sizingAnswerJson(figures, status, query, q, hostWrite, extra,
       read.truncated or ambientTruncated)
   of swExport:
-    let ambient = daemon.observationStore.readAmbientPoints(runs,
+    let ambient = snap.store.readAmbientPoints(runs,
       ambientTruncated)
     let policy =
       case msg.redaction
@@ -5229,6 +5309,14 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       if i > 0: body.add(",")
       body.add(line)
     body & "]}"
+
+proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
+                  msg: QuerySizingMessage; refusal: var string): string =
+  ## The same answer for a caller that already owns the daemon
+  ## (`handleConnection`, the single-owner entry): the snapshot and the
+  ## answer in one step. The shared daemon answers through
+  ## `handleSizingQuery`, off the lock, with the same two procs.
+  answerSizing(daemon.sizingSnapshot(), context, msg, refusal)
 
 proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
@@ -12415,6 +12503,37 @@ proc handleRecordBenchmark(connection: var LocalConnection;
       recordId: record.recordId, hostId: hostId, hardwareId: hardwareId,
       attestable: jti.isSome)))
 
+proc handleSizingQuery(connection: var LocalConnection;
+                       context: ConnectionContext; frame: RqspFrame) =
+  ## `QuerySizing` on the connection worker, OUTSIDE the daemon lock: the
+  ## read and the replay can take a large part of a second, and under the
+  ## lock no lease could be granted, released or recorded meanwhile. Only
+  ## the snapshot is taken under it (`sizingSnapshot`). The writer was
+  ## drained before this frame was decoded (`drainBeforeAnswering`).
+  var msg: QuerySizingMessage
+  if not decodeQuerySizing(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid QuerySizing payload"))
+    return
+  takeSizingSlot()
+  try:
+    var snap: SizingSnapshot
+    acquire(sharedDaemon.lock)
+    try:
+      snap = sharedDaemon.daemon.sizingSnapshot()
+    finally:
+      release(sharedDaemon.lock)
+    var refusal = ""
+    let json = answerSizing(snap, context, msg, refusal)
+    if refusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, refusal))
+      return
+    connection.sendResponse(rqSizingAnswer, frame.header.requestId,
+      encodeSizingAnswer(SizingAnswerMessage(json: json)))
+  finally:
+    releaseSizingSlot()
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -12500,6 +12619,11 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           continue
         if frame.header.messageKind == rqShareConsent:
           handleShareConsent(localConnection, context, frame)
+          continue
+        if frame.header.messageKind == rqQuerySizing:
+          # OUTSIDE THE LOCK: a sizing answer reads and replays up to its
+          # bounds, which nothing else on the host may wait behind.
+          handleSizingQuery(localConnection, context, frame)
           continue
         if frame.header.messageKind == rqRecordBenchmark:
           handleRecordBenchmark(localConnection, context, frame)

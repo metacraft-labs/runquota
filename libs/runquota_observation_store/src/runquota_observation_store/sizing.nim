@@ -36,6 +36,10 @@ type
     currentProfile*: string
     openRunIds*: HashSet[string]
       ## Runs whose session is still registered.
+    untilUnixMillis*: int64
+      ## When ``openRunIds`` was taken (0: no bound). Only runs that started
+      ## at or before it are read. A run that started later may be open
+      ## although the set does not name it, and would replay as finished.
     maxRuns*: int
       ## The most runs one answer reads (0: ``MaxSizingRuns``).
     maxExecutions*: int
@@ -93,6 +97,9 @@ proc optIntField(field: string): Option[int64] =
 proc runPredicate(query: SizingQuery; params: var seq[SqlValue]): string =
   result = " where r.started_at_unix_millis >= ?"
   params.add(sqlInt(query.sinceUnixMillis))
+  if query.untilUnixMillis > 0:
+    result.add(" and r.started_at_unix_millis <= ?")
+    params.add(sqlInt(query.untilUnixMillis))
   if query.project.len > 0:
     # A project is named by its id (schema 12), the content address of its
     # name, so the filter needs no join.
