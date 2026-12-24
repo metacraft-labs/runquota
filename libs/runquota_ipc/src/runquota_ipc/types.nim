@@ -75,6 +75,12 @@ type
   LocalConnection* = object
     endpoint*: Endpoint
     attested*: AttestedConnection
+    collecting*: bool
+      ## Answers are being kept in `collected` rather than written: their
+      ## handler runs under a lock no write may wait under.
+    collected*: seq[string]
+      ## The frames kept, in the order they were given, for the holder of
+      ## the connection to write once the lock is released.
     case kind*: EndpointKind
     of endpointUnixSocket:
       socket*: Socket

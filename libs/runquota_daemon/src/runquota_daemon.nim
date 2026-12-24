@@ -1211,16 +1211,55 @@ proc status*(daemon: RunQuotaDaemon): DaemonStatusMessage =
     totalFinished: daemon.totalFinished
   )
 
+const DefaultAnswerTimeoutMillis = 60_000
+  ## How long a client may leave an answer unread before its connection is
+  ## closed. An answer is written whole into the socket's buffer unless the
+  ## client is that far behind, so only one that stopped reading gets here.
+
+proc answerTimeoutFromEnvironment(): int =
+  ## `RUNQUOTA_ANSWER_TIMEOUT_MS`, else the default; a value that is not a
+  ## positive number of milliseconds is not used.
+  try:
+    let value = parseInt(getEnv("RUNQUOTA_ANSWER_TIMEOUT_MS"))
+    if value > 0: return value
+  except ValueError:
+    discard
+  DefaultAnswerTimeoutMillis
+
+let answerTimeoutMillis = answerTimeoutFromEnvironment()
+  ## Read once, at start.
+
+proc sendAnswer(connection: var LocalConnection; frame: string) =
+  ## Write an answer, or keep it while the connection collects
+  ## (`answerCollected`). Raises when the client did not take it in time:
+  ## the connection is then closed, and its sessions end as those of any
+  ## client that went away.
+  if connection.collecting:
+    connection.collected.add(frame)
+  else:
+    connection.sendFrame(frame, timeoutMs = answerTimeoutMillis)
+
+proc writeCollected(connection: var LocalConnection) =
+  ## Write what was collected under the daemon's lock, in that order. Call it
+  ## with the lock RELEASED: a client that reads slowly then delays only its
+  ## own next request. What it can make the daemon keep is the answers to ONE
+  ## request, since the next is not read before these are written.
+  connection.collecting = false
+  var frames: seq[string]
+  swap(frames, connection.collected)
+  for frame in frames:
+    connection.sendAnswer(frame)
+
 proc sendResponse(connection: var LocalConnection; kind: RqspMessageKind;
                   requestId: uint64; payload: string) =
-  connection.sendFrame(encodeFrame(kind, FrameFlagResponse, requestId, payload))
+  connection.sendAnswer(encodeFrame(kind, FrameFlagResponse, requestId, payload))
 
 proc sendError(connection: var LocalConnection; requestId: uint64;
     diagnostic: Diagnostic) =
   let payload = encodeProtocolError(ProtocolErrorMessage(
       diagnostic: diagnostic))
-  connection.sendFrame(encodeFrame(rqError, FrameFlagResponse or FrameFlagError,
-      requestId, payload))
+  connection.sendAnswer(encodeFrame(rqError, FrameFlagResponse or
+      FrameFlagError, requestId, payload))
 
 proc receiveFrameOrDiagnostic(connection: var LocalConnection;
     frame: var RqspFrame; afterHello = true): bool =
@@ -12306,6 +12345,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
     # OUTSIDE THE LOCK: reading the peer's token and resolving its name may
     # block, and nothing else on the host may wait behind that.
     let helloPeer = localConnection.observeHelloPeer()
+    localConnection.collecting = true
     acquire(sharedDaemon.lock)
     let helloOk =
       try:
@@ -12313,6 +12353,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           helloPeer)
       finally:
         release(sharedDaemon.lock)
+    localConnection.writeCollected()
     if not helloOk:
       # A REFUSED HELLO IS A FAILED CONNECTION TOO. The peer was answered
       # with a diagnostic, so it is not silent, but no session exists and
@@ -12358,6 +12399,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           handleRecordBenchmark(localConnection, context, frame)
           continue
         var journal: FleetJournalPlan
+        # ANSWERS ARE WRITTEN WITHOUT HOLDING THE LOCK (`writeCollected`), so
+        # a slow reader delays only itself.
+        localConnection.collecting = true
         acquire(sharedDaemon.lock)
         try:
           sharedDaemon.daemon.handleRequest(localConnection, context, frame)
@@ -12369,6 +12413,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
         finally:
           release(sharedDaemon.lock)
         applyFleetJournal(journal)
+        localConnection.writeCollected()
     finally:
       acquire(sharedDaemon.lock)
       try:
