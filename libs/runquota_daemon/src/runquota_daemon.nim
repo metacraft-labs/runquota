@@ -6142,8 +6142,8 @@ proc beginCapRoomPass(daemon: var RunQuotaDaemon) =
   daemon.capRoomHeld.clear()
 
 proc creditCapRoomWait(daemon: var RunQuotaDaemon; id: uint64) =
-  ## The ledger fits `id` in this pass. If the last pass held it only for
-  ## room, it has waited for that alone since then. BOTH ENDS are asked: a
+  ## Everything but room would admit `id` in this pass. If the last pass
+  ## held it only for room, it has waited for that alone since then. BOTH ENDS are asked: a
   ## grant made later in the last pass may have taken the CPU it needs, and
   ## the time until that is back is not a wait for room. Added up, not
   ## restarted, so a changing queue can neither prolong the wait for ever
@@ -8501,9 +8501,15 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       let fits = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
         className = lease.className)
-      if fits:
+      var capRoom = fits and daemon.budgetCapRoomAllows(candidate.id)
+      let onlyRoom = fits and not capRoom and
+        not daemon.hostLoadCeilingHolds(now) and
+        daemon.hostMemoryAllows(candidate.id, minimum,
+          withinReservation = true)
+      if onlyRoom:
         daemon.creditCapRoomWait(candidate.id)
-      if fits and daemon.budgetCapRoomAllows(candidate.id):
+        capRoom = daemon.budgetCapRoomAllows(candidate.id)
+      if capRoom:
         if daemon.hostLoadCeilingHolds(now):
           # ABOVE THE HOST-LOAD CEILING EVEN A RESERVATION WAITS: a
           # reservation promises a class capacity among RunQuota's leases,
@@ -8532,9 +8538,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         # Its reservation is lent and not back yet: the CPU comes back as
         # the borrowers' leases finish, and is held for it meanwhile. Or it
         # fits, and only its memory cap lacks room.
-        if fits and not daemon.hostLoadCeilingHolds(now) and
-            daemon.hostMemoryAllows(candidate.id, minimum,
-              withinReservation = true):
+        if onlyRoom:
           daemon.noteCapRoomWait(candidate.id)
         waiting = true
         if headWaiter == 0'u64:
@@ -8596,9 +8600,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       ownerKeyOf(lease.peer), className = lease.className) and
       (not behindHold or daemon.fitsBackfillRoom(minimum,
         ownerKeyOf(lease.peer)))
-    if fitsLedger:
-      daemon.creditCapRoomWait(candidate.id)
-    let capRoom = daemon.budgetCapRoomAllows(candidate.id)
+    var capRoom = daemon.budgetCapRoomAllows(candidate.id)
     let reclaimable =
       if fitsLedger or not capRoom: 0'u32
       else:
@@ -8658,11 +8660,15 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         waiting = true
         continue
       onGateTimer = true
-    # (Without room for its cap it is not granted in this pass, so its
-    # width is not fitted, only its minimum judged.)
-    if (fitsLedger or reclaimable > 0'u32) and
-        not (if capRoom: daemon.fitMemoryWidth(candidate.id)
-      else: daemon.hostMemoryAllows(candidate.id, minimum)):
+    if fitsLedger and not capRoom:
+      # Only room is missing, once host memory has the minimum too. The time
+      # since the last pass counts now, and may be the end of the wait.
+      if not daemon.hostMemoryAllows(candidate.id, minimum):
+        continue
+      daemon.creditCapRoomWait(candidate.id)
+      capRoom = daemon.budgetCapRoomAllows(candidate.id)
+    if ((fitsLedger and capRoom) or reclaimable > 0'u32) and
+        not daemon.fitMemoryWidth(candidate.id):
     # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.

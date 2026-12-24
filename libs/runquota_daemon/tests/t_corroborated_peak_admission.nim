@@ -116,6 +116,21 @@ suite "the admission figure needs corroboration":
     # [4, 1 × 7]: one run at 4 GiB is no longer corroborated.
     check row.conservativeMemoryBytes == quarter(GiB)
 
+suite "a stated peak is never learned":
+  # A run that states 1 MiB (`--expect-mem`) holds 1 MiB. What it reached is
+  # learned, never what it stated.
+  test "runs that reached more than they stated":
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      row.learn(success(GiB), uint64(i), leaseMemory = MiB)
+    check row.conservativeMemoryBytes == quarter(GiB)
+
+  test "runs whose peak nobody measured teach nothing":
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      check not learnFromFinish(row, success(0), 0, MiB, uint64(i))
+    check row == LearnedEstimateRow()
+
 suite "kills need a second kill":
   proc settled(): LearnedEstimateRow =
     for i in 1 .. 3:

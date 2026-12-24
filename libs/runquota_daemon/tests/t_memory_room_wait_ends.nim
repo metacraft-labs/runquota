@@ -42,7 +42,8 @@ const
 
 var scratchRoots: seq[string]
 
-proc testDaemon(tag: string; ciReserves = 0'u64): RunQuotaDaemon =
+proc testDaemon(tag: string; ciReserves = 0'u64;
+                loadFile = ""): RunQuotaDaemon =
   let root = getTempDir() / ("runquota-roomwait-" & tag & "-" &
     $getCurrentProcessId())
   removeDir(root)
@@ -65,6 +66,8 @@ proc testDaemon(tag: string; ciReserves = 0'u64): RunQuotaDaemon =
     estimateQueueCapacity: 8,
     observationDbPath: root / "observations.db",
     admissionMaxWaitMillis: MaxWait,
+    loadLimit: (if loadFile.len > 0: 1.5 else: 0.0),
+    loadFile: loadFile,
     reservations: reservations))
 
 proc session(daemon: var RunQuotaDaemon; id: uint64; group: string;
@@ -159,6 +162,37 @@ suite "waiting for memory room ends":
     discard daemon.tryPromoteQueued()
     check daemon.granted(small)
     check daemon.granted(longLived)
+
+  test "time that ends behind the load ceiling does not count":
+    # Held for room only, and by the next pass the host is over its load
+    # ceiling too, for a request of its own class's reservation as well as
+    # for any other. Mutation: counting as soon as the ledger fits starts it
+    # when the load falls, with the room it was waiting for still missing.
+    for (className, reserved) in [("", 0'u64), ("ci", 24'u64 * GiB)]:
+      let load = getTempDir() / ("rq-roomwait-load-" & $getCurrentProcessId())
+      proc setLoad(daemon: var RunQuotaDaemon; text: string) =
+        writeFile(load, text & " 0.00 0.00 1/100 4242\n")
+        daemon.hostLoad.read = false
+      writeFile(load, "0.00 0.00 0.00 1/100 4242\n")
+      defer: removeFile(load)
+      var daemon = testDaemon("ceiling" & className, ciReserves = reserved,
+        loadFile = load)
+      let s = daemon.session(1, "work", className)
+      let service = daemon.ask(s, "service", 20'u64 * GiB)
+      check daemon.granted(service)
+      daemon.recordPeak(s, "big", breach = 20'u64 * GiB)
+      let big = daemon.ask(s, "big", 512'u64 * MiB)
+      check daemon.capRoomHeld.hasKey(big)
+      daemon.setLoad("100000.00")
+      daemon.pass(4 * MaxWait)
+      check not daemon.capRoomHeld.hasKey(big)
+      daemon.setLoad("0.00")
+      daemon.pass(1000)
+      check not daemon.granted(big)
+      check daemon.capRoomHeld.hasKey(big)
+      # Held for room at both ends: that counts, and ends.
+      daemon.pass(2 * MaxWait)
+      check daemon.granted(big)
 
   test "an hour behind CPU does not use the wait for room up":
     # All CPU is held for hours; the room is short as well. Once the CPU is
