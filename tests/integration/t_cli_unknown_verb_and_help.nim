@@ -35,6 +35,7 @@
 import std/[json, os, strutils, unittest]
 
 import daemon_binary
+import pinned_cpu_pressure
 import runquota_cli_support
 from runquota_core/child_process import runCapturedProcess
 
@@ -325,12 +326,15 @@ suite "runquota refuses unknown verbs and answers --help":
     # dispatch would pass every --help case above and fail only here.
     # `daemon start` hands its arguments to runquotad, which refuses the
     # same argument before binding anything; its log goes to the scratch
-    # directory rather than the per-user one.
+    # directory rather than the per-user one. Its load inputs are pinned as
+    # for every test that names a daemon launch
+    # (`t_tests_pin_cpu_pressure`), though none should start here.
     for target in helpTargets():
       var args = target
       if target == @["daemon", "start"]:
         args.add(["--socket", root / "absent.sock", "--log-file",
           root / "wiring-runquotad.log"])
+        args.add(pinnedCpuPressureArgs(root))
       args.add("--no-such-flag-for-wiring-test")
       let answer = runCli(args)
       checkpoint(args.join(" ") & ": " & describe(answer))
