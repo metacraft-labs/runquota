@@ -753,9 +753,10 @@ largest peak recorded for the command, a killed run's included.
 `--expect-mem` replaces both: your figure decides alone. The queue reason
 says `waiting for memory room` and names the figure. The wait for a recorded
 peak ends: it is never more than the budget less what is reserved for other
-classes, and after two `admission.max-wait` from when the request was queued
-(4 minutes by default) the run starts with the room there is, from that
-1 GiB up. That room is then its cap.
+classes, and after two `admission.max-wait` (4 minutes by default) the run
+starts with the room there is, from that 1 GiB up. That room is then its
+cap. Only time in which nothing but the room is missing counts, so a run that
+waited an hour for CPU still waits for its room.
 
 **A learned or declared cap warns; it does not kill.** One command id often
 covers runs of different sizes, such as every provider compile on a host or

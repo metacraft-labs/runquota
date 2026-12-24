@@ -700,6 +700,12 @@ type
     growOrder*: uint64
       ## Arrival order among growth candidates: taken from the queue-order
       ## counter when the lease last fell below the width it grows towards.
+    capRoomWaitMillis*: int64
+      ## How long the room for its memory cap was the ONLY thing that kept
+      ## this request from being granted, added up over the passes
+      ## (`noteCapRoomWait`). What the wait for a recorded peak is bounded
+      ## by: time spent waiting for CPU, for its turn or behind a held
+      ## request is not in it.
     gateHeldSinceMillis*: int64
       ## When a pressure gate (CPU or I/O, ONE time per request whichever
       ## held it) first held this queued request (monotonic; 0: not held).
@@ -1261,9 +1267,16 @@ type
       ## The requests the last admission pass held for the host-load
       ## ceiling, so their queue diagnostic says why they wait.
     capRoomHeld*: Table[uint64, Diagnostic]
-      ## The requests the last admission pass held because the room for
+      ## The requests the last admission pass held ONLY because the room for
       ## their `budget` memory cap was below what they need
-      ## (`budgetCapRoomAllows`), with the reason each waits.
+      ## (`noteCapRoomWait`), with the reason each waits.
+    capRoomHeldBefore*: HashSet[uint64]
+      ## The same for the pass before the one running, less those whose time
+      ## since then is already counted (`creditCapRoomWait`).
+    capRoomPassMillis*: int64
+    capRoomSinceLastPassMillis*: int64
+      ## When the last pass began (monotonic), and how long after the one
+      ## before it.
     gateTimerGrantTimes*: seq[int64]
       ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
       ## through on their timer

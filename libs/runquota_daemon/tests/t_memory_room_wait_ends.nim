@@ -11,17 +11,19 @@
 ##
 ## * the room asked for is never more than the budget less what other
 ##   classes' reservations keep, the most this request can ever have;
-## * a recorded peak holds a request for at most two `admission.max-wait`
-##   from when it was queued (one until it is starved, one held). Then it
-##   starts with the room there is, down to the floor, and its queue reason
-##   says so beforehand;
+## * a recorded peak holds a request for at most two `admission.max-wait`.
+##   Only time in which the room is all that is missing counts, added up
+##   over the passes: a request that waited an hour for CPU still waits for
+##   its room. Then it starts with the room there is, down to the floor, and
+##   its queue reason says so beforehand;
 ## * while it is held, work behind it does not take the room it waits for.
 ##
 ## Each case names the change to the daemon that makes it fail.
 ##
 ## NO MOCKS: a real `RunQuotaDaemon` object; leases are made and released
 ## through the daemon's own procedures, as its request handlers do. Time is
-## moved by dating a queued request back, not by sleeping.
+## moved by dating the queued requests and the last pass back, not by
+## sleeping.
 
 import std/[os, strutils, tables, unittest]
 
@@ -82,9 +84,9 @@ proc recordPeak(daemon: var RunQuotaDaemon; session: SessionId; key: string;
     lastBreachPeakBytes: breach, sampleCount: 1'u32)
 
 proc ask(daemon: var RunQuotaDaemon; session: SessionId; key: string;
-         memory: uint64): uint64 =
+         memory: uint64; cpu = 1000'u32): uint64 =
   var reason = ""
-  let resources = resourceVector(milliCpu(1000), bytes(memory))
+  let resources = resourceVector(milliCpu(cpu), bytes(memory))
   doAssert daemon.possible(resources, "?", reason,
     daemon.sessionClass(session)), reason
   let lease = daemon.createQueuedLease(session, 1'u64, "t", key, resources,
@@ -95,9 +97,13 @@ proc ask(daemon: var RunQuotaDaemon; session: SessionId; key: string;
 proc granted(daemon: RunQuotaDaemon; id: uint64): bool =
   daemon.leases.hasKey(id) and daemon.leases[id].state.isResourceActive
 
-proc waitedSince(daemon: var RunQuotaDaemon; id: uint64; millis: int64) =
-  ## As if `id` had been queued `millis` ago; then a pass.
-  daemon.leases[id].queuedAtMillis = monoMillis() - millis
+proc pass(daemon: var RunQuotaDaemon; afterMillis: int64) =
+  ## An admission pass `afterMillis` after the last one, with nothing in
+  ## between.
+  for lease in daemon.leases.mvalues:
+    if lease.state == leaseStateQueued:
+      lease.queuedAtMillis -= afterMillis
+  daemon.capRoomPassMillis -= afterMillis
   discard daemon.tryPromoteQueued()
 
 suite "waiting for memory room ends":
@@ -141,18 +147,70 @@ suite "waiting for memory room ends":
     check "waiting for memory room" in why.message
     check "at most" in why.detail
     # Starved, so it is held, and nothing behind it takes memory.
-    daemon.waitedSince(big, MaxWait + 1000)
+    daemon.pass(MaxWait + 1000)
     check not daemon.granted(big)
     check daemon.backfillHeldId == big
     let small = daemon.ask(s, "small", 1'u64 * GiB)
     check not daemon.granted(small)
     # The bound: it starts with the room there is, and the queue moves.
-    daemon.waitedSince(big, 2 * MaxWait)
+    daemon.pass(MaxWait)
     check daemon.granted(big)
     check daemon.leases[big].memoryCap.capBytes == 28'u64 * GiB
     discard daemon.tryPromoteQueued()
     check daemon.granted(small)
     check daemon.granted(longLived)
+
+  test "an hour behind CPU does not use the wait for room up":
+    # All CPU is held for hours; the room is short as well. Once the CPU is
+    # free, only the room is missing, and the bound begins there. Mutation:
+    # counting from when it was queued starts it at once into 12 of the 20
+    # GiB it is known to reach.
+    var daemon = testDaemon("behind-cpu")
+    let s = daemon.session(1, "work")
+    let service = daemon.ask(s, "service", 20'u64 * GiB)
+    let cpuHog = daemon.ask(s, "hog", 1'u64 * MiB, cpu = 15000)
+    daemon.recordPeak(s, "big", breach = 20'u64 * GiB)
+    let big = daemon.ask(s, "big", 512'u64 * MiB)
+    daemon.pass(4 * MaxWait)
+    check not daemon.granted(big)
+    # Short of CPU, so that is what its queue reason names.
+    check not daemon.capRoomHeld.hasKey(big)
+    check "memory room" notin daemon.waitingDiagnostic(
+      daemon.leases[big]).message
+    daemon.releaseLease(leaseId(cpuHog))
+    discard daemon.tryPromoteQueued()
+    check not daemon.granted(big)
+    check "waiting for memory room" in daemon.waitingDiagnostic(
+      daemon.leases[big]).message
+    # Nearly the whole bound, and it still waits; then it ends.
+    daemon.pass(2 * MaxWait - 60_000)
+    check not daemon.granted(big)
+    daemon.pass(61_000)
+    check daemon.granted(big)
+    check daemon.granted(service)
+
+  test "a queue that changes neither restarts the wait nor uses it up":
+    # Room alone, then CPU short too, then room alone again: the first and
+    # the third count, the second does not. Mutation: a wait that starts
+    # again after each interruption does not end; one that counts the time
+    # between ends too soon.
+    var daemon = testDaemon("changing")
+    let s = daemon.session(1, "work")
+    discard daemon.ask(s, "service", 4'u64 * GiB)
+    daemon.recordPeak(s, "big", recent = 40'u64 * GiB)
+    let big = daemon.ask(s, "big", 512'u64 * MiB, cpu = 2000)
+    # (Less than one max-wait, so it is not yet held for.)
+    daemon.pass(MaxWait - 100_000)
+    let cpuHog = daemon.ask(s, "hog", 1'u64 * MiB, cpu = 14000)
+    check daemon.granted(cpuHog)
+    daemon.pass(10 * MaxWait)
+    check not daemon.granted(big)
+    daemon.releaseLease(leaseId(cpuHog))
+    discard daemon.tryPromoteQueued()
+    daemon.pass(MaxWait)
+    check not daemon.granted(big)
+    daemon.pass(110_000)
+    check daemon.granted(big)
 
   test "the bound never goes below the floor":
     # 512 MiB free and a floor of 1 GiB. Mutation: a bound that drops the
@@ -162,7 +220,7 @@ suite "waiting for memory room ends":
     let most = daemon.ask(s, "service", Budget - 512'u64 * MiB)
     daemon.recordPeak(s, "big", recent = 40'u64 * GiB)
     let big = daemon.ask(s, "big", 128'u64 * MiB)
-    daemon.waitedSince(big, 10 * MaxWait)
+    daemon.pass(10 * MaxWait)
     check not daemon.granted(big)
     daemon.releaseLease(leaseId(most))
     discard daemon.tryPromoteQueued()
@@ -178,7 +236,7 @@ suite "waiting for memory room ends":
     let first = daemon.ask(s, "service", 16'u64 * GiB)
     daemon.recordPeak(s, "big", breach = 20'u64 * GiB)
     let big = daemon.ask(s, "big", 512'u64 * MiB)
-    daemon.waitedSince(big, MaxWait + 1000)
+    daemon.pass(MaxWait + 1000)
     check daemon.backfillHeldId == big
     let tooMuch = daemon.ask(s, "wide", 13'u64 * GiB)
     check not daemon.granted(tooMuch)
