@@ -83,21 +83,21 @@ proc budgetCapRoomNeeded*(statedBytes, conservativeBytes, recentPeakBytes,
   ## The room a lease whose cap would have basis `budget` must be granted
   ## into: the cap is that room, and a run that grows past it is killed.
   ##
-  ## * the floor (`budgetCapRoomFloor`), or, when the client stated the
-  ##   run's peak (an expected peak, `--expect-mem`), its statement instead:
-  ##   the caller's statement about this run decides, as it does for
-  ##   admission;
-  ## * raised to everything recorded for the command: its conservative
-  ##   figure (which a budget-cap kill doubles), its recent peak, and the
-  ##   peak of its last breach -- a KILLED run's peak counts, because it is
-  ##   a lower bound of what the command needs;
+  ## * when the client stated the run's peak (an expected peak,
+  ##   `--expect-mem`), THE STATEMENT ALONE, below the floor or a recorded
+  ##   figure too: the caller's statement about this run decides, as it does
+  ##   for admission. Otherwise an old large run would hold every later one,
+  ##   with nothing its caller could say to lower it;
+  ## * otherwise the floor (`budgetCapRoomFloor`), raised to everything
+  ##   recorded for the command: its conservative figure, its recent peak,
+  ##   and the peak of its last breach -- a KILLED run's peak counts,
+  ##   because it is a lower bound of what the command needs;
   ## * never above the budget: a figure past it would make the request wait
   ##   for room no machine has. At the budget it waits for an empty machine,
   ##   as a learned figure capped at the budget does.
-  result =
-    if statedBytes > 0'u64: statedBytes
-    else: budgetCapRoomFloor(budgetBytes)
-  result = max(result, max(conservativeBytes,
+  if statedBytes > 0'u64:
+    return min(statedBytes, budgetBytes)
+  result = max(budgetCapRoomFloor(budgetBytes), max(conservativeBytes,
     max(recentPeakBytes, lastBreachPeakBytes)))
   result = min(result, budgetBytes)
 

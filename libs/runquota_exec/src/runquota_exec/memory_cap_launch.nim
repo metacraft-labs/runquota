@@ -483,7 +483,8 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
     # command has a successful run, its cap is whatever room is left when
     # it is granted; a stated peak is the figure the next grant waits
     # for. The figure is twice the peak this run reached (the cap, when no
-    # peak was measured), which is what the daemon now waits for anyway.
+    # peak was measured): the daemon itself waits only for that peak after
+    # one kill, and the run needs more than it.
     let declare =
       if killed:
         let reached =
