@@ -2755,6 +2755,9 @@ proc fitsNow(daemon: RunQuotaDaemon; resources: ResourceVector;
 
 proc minimumResources(lease: LeaseRow): ResourceVector
 
+proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
+                      room, budget: var uint64): uint64
+
 proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
                       owner: string): bool =
   ## Whether a request behind the held request (`backfillHeldId`) may take
@@ -2782,7 +2785,14 @@ proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
   let held = daemon.leases[heldId]
   if held.state != leaseStateQueued:
     return true
-  let need = held.minimumResources()
+  var need = held.minimumResources()
+  # A held request that waits for ROOM FOR ITS MEMORY CAP needs that room,
+  # not only its reservation (`budgetCapRoomFor`): backfill counted against
+  # the reservation alone could keep the room from ever forming.
+  var heldRoom, heldBudget: uint64
+  let roomNeeded = daemon.budgetCapRoomFor(held, heldRoom, heldBudget)
+  if roomNeeded > need.memory.value:
+    need.memory = bytes(roomNeeded)
   let heldOwner = ownerKeyOf(held.peer)
   var heldMachine, machine: MachineCapacity
   if not daemon.machineFor(need.resolvedMachineId(), heldMachine):
@@ -3153,6 +3163,9 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if daemon.memoryPass.held.hasKey(lease.id.value):
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
+  if daemon.capRoomHeld.hasKey(lease.id.value):
+    # Fits the ledger; held until its memory cap has room.
+    return daemon.capRoomHeld[lease.id.value]
   if lease.id.value in daemon.loadHeldIds:
     # Held by the host-load ceiling: the host runs more threads than this
     # host is set to bear, whoever runs them.
@@ -5987,6 +6000,67 @@ proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
     daemon.protectedFrom(lease.className, protectedCpu, protectedMemory)
     result += protectedMemory
 
+proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
+                      room, budget: var uint64): uint64 =
+  ## The room `lease` must be granted into for its memory cap, or 0 when no
+  ## room is required: a sub-lease or a lease without memory (no cap of its
+  ## own), or a lease whose cap would not have basis `budget` (a learned or
+  ## declared cap does not depend on the room left). `room` receives the
+  ## room it would be capped at now (B − H), `budget` its machine's budget.
+  room = 0'u64
+  budget = 0'u64
+  let cap = daemon.leaseMemoryCap(lease, daemon.memoryKeptFromLease(lease))
+  if not cap.known or cap.basis != mcbBudget:
+    return 0'u64
+  room = cap.capBytes
+  budget = cap.budgetBytes
+  var conservative, recent, breach: uint64
+  if lease.commandStatsId.len > 0 and
+      daemon.sessions.hasKey(lease.sessionId.value):
+    let key = estimateTableKey(
+      daemon.sessions[lease.sessionId.value].sessionScope(),
+      lease.commandStatsId)
+    if daemon.estimates.hasKey(key):
+      conservative = daemon.estimates[key].conservativeMemoryBytes
+      recent = daemon.estimates[key].recentPeakMemoryBytes
+      breach = daemon.estimates[key].lastBreachPeakBytes
+  budgetCapRoomNeeded(lease.expectedMemoryBytes, conservative, recent,
+    breach, cap.budgetBytes)
+
+proc budgetCapRoomAllows(daemon: var RunQuotaDaemon; id: uint64): bool =
+  ## Whether lease `id` may be granted as far as its memory cap is
+  ## concerned. A lease with no learned or declared cap is capped at the
+  ## memory not promised to other work at its grant (basis `budget`); one
+  ## granted into less room than it is known to need is killed as soon as it
+  ## grows past it. Such a grant waits, with its reason recorded
+  ## (`capRoomHeld`), until that room is there (spec: § Memory Caps, "Room
+  ## for a first run's cap"). Never a refusal: the figure is at most the
+  ## budget.
+  let lease = daemon.leases[id]
+  var room, budget: uint64
+  let needed = daemon.budgetCapRoomFor(lease, room, budget)
+  if needed == 0'u64 or room >= needed:
+    return true
+  let source =
+    if lease.expectedMemoryBytes > 0'u64 and
+        needed == lease.expectedMemoryBytes:
+      "its expected peak"
+    elif needed == budgetCapRoomFloor(budget):
+      "the floor for a first run"
+    else: "what this command is recorded to have reached (runquota " &
+      "estimates)"
+  daemon.capRoomHeld[id] = diagnostic(diagDenied,
+    "waiting for memory room: " & humanBytes(room) & " free for its " &
+    "memory cap, needs " & humanBytes(needed),
+    "no learned memory cap is recorded for " &
+    (if lease.commandStatsId.len > 0: lease.commandStatsId
+      else: "this command") &
+    ", so its cap is the memory not promised to other work when it is " &
+    "granted; it waits for " & humanBytes(needed) & " (" & source &
+    ") rather than start with less and be killed. Declare its peak " &
+    "(runquota run --expect-mem) to be judged by your figure")
+  false
+
 proc growthExpectation(daemon: RunQuotaDaemon;
                        commandStatsId: string): GrowthExpectationMessage =
   ## The cap figures of a command for `runquota expect-growth`: the
@@ -8121,6 +8195,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # WHAT THE HOST-LOAD CEILING HELD IN THIS PASS, reported as the last
   # pass's once it ends, however it ends.
   daemon.loadHeldIds.clear()
+  daemon.capRoomHeld.clear()
   daemon.hostLoad.appliedInPass = false
   defer:
     daemon.hostLoad.holding = daemon.hostLoad.appliedInPass
@@ -8251,7 +8326,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         # and borrowing is the ordinary pass's.
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
-          className = lease.className):
+          className = lease.className) and
+          daemon.budgetCapRoomAllows(candidate.id):
         if daemon.hostLoadCeilingHolds(now):
           # ABOVE THE HOST-LOAD CEILING EVEN A RESERVATION WAITS: a
           # reservation promises a class capacity among RunQuota's leases,
@@ -8329,12 +8405,17 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # PAST A HELD REQUEST, only within its backfill room: what is granted
     # behind it never takes what it needs (since 2026-12-09). A request ahead of it, or with no hold, is not limited.
     let behindHold = holdThisPass != 0'u64
-    let fitsLedger = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
-      className = lease.className) and
+    # ROOM FOR ITS MEMORY CAP: a request with no learned cap is capped at
+    # the memory free at its grant, and is not granted into less room than
+    # it is known to need (`budgetCapRoomAllows`); it waits as for capacity,
+    # into reclaimed CPU neither.
+    let capRoom = daemon.budgetCapRoomAllows(candidate.id)
+    let fitsLedger = capRoom and daemon.fitsNow(minimum,
+      ownerKeyOf(lease.peer), className = lease.className) and
       (not behindHold or daemon.fitsBackfillRoom(minimum,
         ownerKeyOf(lease.peer)))
     let reclaimable =
-      if fitsLedger: 0'u32
+      if fitsLedger or not capRoom: 0'u32
       else:
         let width = daemon.reclaimWidth(reclaim, lease, now)
         var atWidth = minimum

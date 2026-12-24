@@ -1260,6 +1260,10 @@ type
     loadHeldIds*: HashSet[uint64]
       ## The requests the last admission pass held for the host-load
       ## ceiling, so their queue diagnostic says why they wait.
+    capRoomHeld*: Table[uint64, Diagnostic]
+      ## The requests the last admission pass held because the room for
+      ## their `budget` memory cap was below what they need
+      ## (`budgetCapRoomAllows`), with the reason each waits.
     gateTimerGrantTimes*: seq[int64]
       ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
       ## through on their timer

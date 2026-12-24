@@ -365,6 +365,19 @@ proc learnedText(grant: GrantMemoryCap): string =
   else:
     fromPeak & largest
 
+
+proc expectMemFigure*(bytes: uint64): string =
+  ## `bytes` as an `--expect-mem` argument, rounded UP to a whole 64 MiB
+  ## (`1280MiB`, `3GiB`): a figure a person can type, never below `bytes`.
+  const step = 64'u64 * 1024'u64 * 1024'u64
+  let mib = 1024'u64 * 1024'u64
+  let gib = 1024'u64 * mib
+  if bytes > high(uint64) - step:
+    return $(bytes div gib) & "GiB"
+  let rounded = max(step, (bytes + step - 1'u64) div step * step)
+  if rounded mod gib == 0'u64: $(rounded div gib) & "GiB"
+  else: $(rounded div mib) & "MiB"
+
 proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
                       finishBlock: FinishMemoryCap; killed: bool;
                       killBytes = 0'u64): string =
@@ -466,12 +479,28 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
           ", set no cap for it (too few runs\n" &
           "  recorded, or its peak depends on state outside the command).\n" &
           "  "
+    # A KILL NAMES THE DECLARATION THAT PREVENTS THE NEXT ONE. Until the
+    # command has a successful run, its cap is whatever room is left when
+    # it is granted; a stated peak is the figure the next grant waits
+    # for. The figure is twice the peak this run reached (the cap, when no
+    # peak was measured), which is what the daemon now waits for anyway.
+    let declare =
+      if killed:
+        let reached =
+          if finishBlock.present and finishBlock.treePeakBytes > 0'u64:
+            finishBlock.treePeakBytes
+          else: capBytes
+        "  Declare its memory until it has a successful run: " &
+          "runquota run --expect-mem " & expectMemFigure(2'u64 * reached) &
+          " (twice the " & formatBinaryBytes(reached) & " it reached; use " &
+          "its real peak plus a quarter if you know it).\n"
+      else: ""
     return "runquota: " & headline & ": " & subject & "\n" &
       "  cap " & formatBinaryBytes(capBytes) & " = the host budget " &
       formatBinaryBytes(grant.budgetBytes) & " minus " &
       formatBinaryBytes(others) & " granted to other work;\n" &
       why & "This is not a regression. The next run waits for more free " &
-      "memory.\n"
+      "memory.\n" & declare
   let derivation =
     case basis
     of mcbLearned:

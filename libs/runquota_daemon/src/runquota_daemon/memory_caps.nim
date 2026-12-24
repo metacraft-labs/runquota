@@ -66,6 +66,41 @@ proc effectiveFactorMilli*(configured: uint32): uint32 =
   ## non-zero value here is always at least `MinMemoryCapFactorMilli`.
   if configured == 0'u32: DefaultMemoryCapFactorMilli else: configured
 
+const BudgetCapRoomFloorDivisor* = 16'u64
+  ## On a machine whose budget is under 16 GiB the room floor is a
+  ## sixteenth of the budget rather than 1 GiB (`budgetCapRoomFloor`).
+
+proc budgetCapRoomFloor*(budgetBytes: uint64): uint64 =
+  ## The least room a first run is granted into: 1 GiB
+  ## (`MinLearnedMemoryCapBytes`, the floor a learned cap never goes below
+  ## either), or a sixteenth of the budget on a machine under 16 GiB, where
+  ## 1 GiB would be most of it and a queue of small first runs could only
+  ## run one or two at a time.
+  min(MinLearnedMemoryCapBytes, budgetBytes div BudgetCapRoomFloorDivisor)
+
+proc budgetCapRoomNeeded*(statedBytes, conservativeBytes, recentPeakBytes,
+                          lastBreachPeakBytes, budgetBytes: uint64): uint64 =
+  ## The room a lease whose cap would have basis `budget` must be granted
+  ## into: the cap is that room, and a run that grows past it is killed.
+  ##
+  ## * the floor (`budgetCapRoomFloor`), or, when the client stated the
+  ##   run's peak (an expected peak, `--expect-mem`), its statement instead:
+  ##   the caller's statement about this run decides, as it does for
+  ##   admission;
+  ## * raised to everything recorded for the command: its conservative
+  ##   figure (which a budget-cap kill doubles), its recent peak, and the
+  ##   peak of its last breach -- a KILLED run's peak counts, because it is
+  ##   a lower bound of what the command needs;
+  ## * never above the budget: a figure past it would make the request wait
+  ##   for room no machine has. At the budget it waits for an empty machine,
+  ##   as a learned figure capped at the budget does.
+  result =
+    if statedBytes > 0'u64: statedBytes
+    else: budgetCapRoomFloor(budgetBytes)
+  result = max(result, max(conservativeBytes,
+    max(recentPeakBytes, lastBreachPeakBytes)))
+  result = min(result, budgetBytes)
+
 proc grantMemoryCap*(corroboratedPeakBytes, declaredBytes, budgetBytes,
                      othersBytes: uint64; factorMilli: uint32;
                      maxPeakBytes = 0'u64;
