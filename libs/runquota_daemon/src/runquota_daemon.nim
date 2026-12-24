@@ -998,6 +998,9 @@ proc noteDeclarationsHeld(daemon: var RunQuotaDaemon; uid: uint64;
 
 proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64)
 
+proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow)
+  ## Defined with the rest of the run bookkeeping, below.
+
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## Hands the result of ``openCapture`` to the daemon. The caller holds
   ## whatever lock guards ``daemon``. From here on
@@ -1018,6 +1021,18 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # finish leases without ever saying Hello again.
   for ownerId in daemon.owners.unrecorded():
     daemon.recordOwedOwner(ownerId)
+  # AND EVERY SESSION REGISTERED BEFORE THEN IS STILL OWED ITS RUN. A
+  # session registered while the store was being verified got none
+  # (`openObservationRun` returns while capture is off), and without one
+  # every finish it makes from now on would have no run to name. Opened in
+  # registration order, each dated from its registration, not from now.
+  var waiting: seq[uint64] = @[]
+  for id in daemon.sessions.keys:
+    if not daemon.observationRunIds.hasKey(id):
+      waiting.add(id)
+  waiting.sort()
+  for id in waiting:
+    daemon.openObservationRun(daemon.sessions[id])
   # THE SAMPLER STARTED FROM ZERO LIVE LEASES (`startAmbientSampler`), but
   # `serve` grants leases while the store opens, so leases may already be
   # live. Republish the count here, under the same lock as every grant and
@@ -6148,8 +6163,10 @@ proc statedOrNone(value: string): Option[string] =
   if value.len > 0: some(value) else: none(string)
 
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
-  ## One ``runs`` row per registered session. The row is written once, at
-  ## registration, and never updated: ``finished_at`` and ``exit_status``
+  ## One ``runs`` row per registered session, opened at its registration or,
+  ## for a session registered while the store was still being verified,
+  ## when capture comes on (``installCapture``). The row is written once,
+  ## and never updated: ``finished_at`` and ``exit_status``
   ## stay NULL until the protocol carries client-declared run boundaries
   ## over the socket. NULL says "not declared"; a zero would have claimed a
   ## measurement nobody made.
@@ -6185,7 +6202,11 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     tool: session.name,
     toolVersion: session.version,
     invocationKind: "lease-session",
-    startedAtUnixMillis: unixMillisNow(),
+    # WHEN THE SESSION REGISTERED, which is now unless capture came on after
+      # it (``installCapture``): the registration's monotonic time, moved onto
+      # the wall clock.
+    startedAtUnixMillis: unixMillisNow() -
+      max(0'i64, monoMillis() - session.registeredAtMillis),
     finishedAtUnixMillis: none(int64),
     exitStatus: none(int64),
     # WHAT THE SESSION STATED ITS RUN WAS BUILT FROM (`RunAttributionMinor`),
@@ -6429,6 +6450,12 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
   if not daemon.observationCaptureEnabled:
     return
   if not daemon.observationRunIds.hasKey(lease.sessionId.value):
+    # A FINISH WITH NO RUN TO NAME, WHILE CAPTURE IS ON, IS A LOST ROW, and
+    # a lost row is counted, never silent. Every registered session has a
+    # run once capture is on (``installCapture`` opens the ones registered
+    # before), so this is a guard: if it is ever reached, ``dropped`` says
+    # so. There is no run to charge it to.
+    noteObservationsDropped()
     return
   # THE RUN'S ROW FIRST, if it is still owed (`runRowQueued`). One that
   # cannot be queued now leaves this execution unrecorded rather than

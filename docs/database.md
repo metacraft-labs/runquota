@@ -425,7 +425,8 @@ is written into or read out of the store before it has passed**. Until then
 the store's status is `verifying` (`store_status` in `runquota inspect
 observations`, where `capture_enabled` is `false`), which every store operation
 refuses exactly as it refuses a degraded store. Sessions registered in that
-window are served and are not recorded; extension declarations in it are
+window are served, and what they finish in it is not recorded; their run is
+opened when the store is installed (below). Extension declarations in it are
 answered `unavailable`, as they are by a daemon with capture off.
 
 What a reader of the startup output should rely on: the **three lines are
@@ -444,12 +445,20 @@ Two consequences, stated rather than discovered:
 - **An owner first seen during verification is recorded when the store is
   installed.** Its `users` row is queued then, ahead of any execution its
   still-open connection can finish (see "users" above).
+- **A session registered during verification gets its run when the store is
+  installed.** Its `runs` row is queued then, in registration order and dated
+  from the registration, so every lease it finishes after that, a sub-lease's
+  included, has a run to name and is recorded. A finish that still finds no
+  run for its session while capture is on is counted in `dropped`, never lost
+  without a count. Pinned by
+  `tests/integration/t_session_registered_before_capture_is_recorded.nim`
+  and `libs/runquota_daemon/tests/t_session_before_capture_gets_its_run.nim`.
 - **A shutdown during verification waits for the check.** The check running
   on its thread is not interrupted; the daemon joins the thread before it
   stops the writer threads that thread starts.
 
-`tests/integration/t_endpoint_serves_before_store_verification.nim` pins all of
-this against a store whose check is held up by a real exclusive lock.
+`tests/integration/t_endpoint_serves_before_store_verification.nim` pins the
+rest of this against a store whose check is held up by a real exclusive lock.
 
 ### What the owner id is on each platform
 
