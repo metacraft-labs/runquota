@@ -5177,6 +5177,9 @@ type SizingSnapshot = object
     ## A path-addressed copy (`declarationHandle`), safe on any thread; nil
     ## while capture is off.
   captureOn: bool
+  verifying: bool
+    ## The store is still being verified (`installCapture` has not run):
+    ## capture is not on YET, which is not "capture is off".
   hostId: string
   hardwareId: string
   writeBytesPerSec: int64
@@ -5187,6 +5190,8 @@ proc sizingSnapshot(daemon: RunQuotaDaemon): SizingSnapshot =
   result.captureOn = daemon.observationCaptureEnabled()
   if result.captureOn:
     result.store = daemon.observationStore.declarationHandle()
+  elif not daemon.observationStore.isNil:
+    result.verifying = daemon.observationStore.status == ssVerifying
   result.hostId = daemon.observationHostId
   result.hardwareId = daemon.observationHardwareId
   result.writeBytesPerSec = daemon.config.writeBytesPerSec
@@ -5197,7 +5202,8 @@ proc sizingSnapshot(daemon: RunQuotaDaemon): SizingSnapshot =
   result.takenAtUnixMillis = unixMillisNow()
 
 proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
-                  msg: QuerySizingMessage; refusal: var string): string =
+                  msg: QuerySizingMessage; refusal: var string;
+                  notReady: var string): string =
   ## Answers `QuerySizing` (the replay is ``sizing_replay``'s numbered
   ## definition) from ``snap``, without the daemon lock. ``refusal`` is set, and nothing answered,
   ## for a query the daemon cannot answer as asked (no project for a
@@ -5213,6 +5219,15 @@ proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
       if n == 0'u32 or n > 1_000_000'u32:
         refusal = "--cpus takes counts from 1 to 1000000, got " & $n
         return ""
+  # NOT READY IS NOT CAPTURE-OFF. `serve` binds the endpoint before the
+  # store's open-time check ends, so for that time capture is not on yet,
+  # though it may be about to be. Answering `capture-off` would say
+  # "nothing will be recorded"; the fleet export answers "not ready" for
+  # the same window, and so does this.
+  if snap.verifying:
+    notReady = "observation store not ready: it is still being verified; " &
+      "ask again shortly"
+    return ""
   let q =
     if msg.quantilePpm == 0'u32: DefaultSizingQuantile
     else: float64(msg.quantilePpm) / 1_000_000.0
@@ -5311,12 +5326,13 @@ proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
     body & "]}"
 
 proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
-                  msg: QuerySizingMessage; refusal: var string): string =
+                  msg: QuerySizingMessage; refusal: var string;
+                  notReady: var string): string =
   ## The same answer for a caller that already owns the daemon
   ## (`handleConnection`, the single-owner entry): the snapshot and the
   ## answer in one step. The shared daemon answers through
   ## `handleSizingQuery`, off the lock, with the same two procs.
-  answerSizing(daemon.sizingSnapshot(), context, msg, refusal)
+  answerSizing(daemon.sizingSnapshot(), context, msg, refusal, notReady)
 
 proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
@@ -10797,7 +10813,12 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "invalid QuerySizing payload"))
       return
     var refusal = ""
-    let json = daemon.sizingAnswer(context, msg, refusal)
+    var notReady = ""
+    let json = daemon.sizingAnswer(context, msg, refusal, notReady)
+    if notReady.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, notReady))
+      return
     if refusal.len > 0:
       connection.sendError(frame.header.requestId, diagnostic(
         diagInvalidArgument, refusal))
@@ -12524,7 +12545,12 @@ proc handleSizingQuery(connection: var LocalConnection;
     finally:
       release(sharedDaemon.lock)
     var refusal = ""
-    let json = answerSizing(snap, context, msg, refusal)
+    var notReady = ""
+    let json = answerSizing(snap, context, msg, refusal, notReady)
+    if notReady.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, notReady))
+      return
     if refusal.len > 0:
       connection.sendError(frame.header.requestId, diagnostic(
         diagInvalidArgument, refusal))
