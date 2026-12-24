@@ -740,6 +740,26 @@ proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
   if cfg.switch.len > 0 or cfg.cliOffBin.len > 0: cfg.baseline
   else: armMeasurements(cfg.measure, arm, cfg.baseline)
 
+
+proc fleetTable*(owner: string): string
+proc fleetShipHostConfig*(owner: string): string
+
+proc armHostConfig*(cfg: GateConfig; arm: Arm; base = ""): string =
+  ## The host file of `arm`'s daemon: `base` (a case's own, "" for none),
+  ## plus the fleet-ship case's `[fleet]` table when the arm takes
+  ## `fleet-ship`. Fleet shipping is on only with that table, so an arm
+  ## that takes it without one -- the ON arm under `--measure=all` -- would
+  ## run with it off: a daemon whose report is checked against its arm
+  ## (`verifyDaemonMeasurements`) is refused, and one whose report is not
+  ## would measure less than the arm says.
+  ##   tests/integration/t_overhead_gate_all_takes_fleet_ship.nim
+  if measureFleetShip notin armMeasurementSet(cfg, arm):
+    return base
+  let owner =
+    when defined(posix): $getuid()
+    else: ""
+  if base.len == 0: fleetShipHostConfig(owner)
+  else: base & "\n" & fleetTable(owner)
 proc armSwitchText*(cfg: GateConfig; arm: Arm): string =
   ## `armMeasurementSet` as the switch text the arm's daemon and clients
   ## are given.
@@ -1279,7 +1299,8 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   var projects: array[Arm, string]
   for arm in Arm:
     switches[arm] = armSwitchText(cfg, arm)
-    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+      hostConfigText = armHostConfig(cfg, arm))
     reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm,
       armMeasurementSet(cfg, arm))
     projects[arm] = scratch / $arm / "project"
@@ -1941,10 +1962,10 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     if memoryFitOn:
       daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
         extraArgs = memoryFitDaemonArgs(arm) & ioArgs,
-        hostConfigText = MemoryFitHostConfig)
+        hostConfigText = armHostConfig(cfg, arm, MemoryFitHostConfig))
     else:
       daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
-        extraArgs = ioArgs)
+        extraArgs = ioArgs, hostConfigText = armHostConfig(cfg, arm))
     dirs[arm] = scratch / $arm / "work"
     createDir(dirs[arm])
   when defined(windows):
@@ -2143,12 +2164,15 @@ const
     ## (20 a run), so a wake-up here drains what the workload wrote since the
     ## last one: every export the cadence owes is counted in this arm.
 
+proc fleetTable*(owner: string): string =
+  ## A `[fleet]` table whose `share-owners` names `owner` (the gate's uid),
+  ## so the workload's rows are journaled and exported in the service class.
+  "[fleet]\nhub = \"" & FleetShipHub & "\"\nshare-owners = [\"" & owner &
+    "\"]\n"
+
 proc fleetShipHostConfig*(owner: string): string =
-  ## The ON arm's host file: a `[fleet]` table whose `share-owners` names
-  ## `owner` (the gate's uid), so the workload's rows are journaled and
-  ## exported in the service class.
-  "schema = \"runquota.host-config.v1\"\n\n[fleet]\nhub = \"" & FleetShipHub &
-    "\"\nshare-owners = [\"" & owner & "\"]\n"
+  ## The ON arm's host file: the schema line and `fleetTable`.
+  "schema = \"runquota.host-config.v1\"\n\n" & fleetTable(owner)
 
 type
   ShipTotals* = object
@@ -2791,19 +2815,12 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
   var switches: array[Arm, string]
   var dirs: array[Arm, string]
   var workspaces: array[Arm, string]
-  # FLEET SHIPPING IS ON ONLY WITH A [fleet] TABLE. Under `--measure=all`
-  # (or `--measure=fleet-ship`) an arm that takes it gets the fleet-ship
-  # case's host file (`fleetShipHostConfig`), or its daemon would report
-  # the switch off and the check below would refuse the arm.
-  let owner =
-    when defined(posix): $getuid()
-    else: ""
+  # An arm that takes fleet-ship gets the [fleet] table (`armHostConfig`).
   var hostConfigs: array[Arm, string]
   for arm in Arm:
     switches[arm] = armSwitchText(cfg, arm)
     let wanted = armMeasurementSet(cfg, arm)
-    hostConfigs[arm] =
-      if measureFleetShip in wanted: fleetShipHostConfig(owner) else: ""
+    hostConfigs[arm] = armHostConfig(cfg, arm)
     daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
       hostConfigText = hostConfigs[arm])
     reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm, wanted)
