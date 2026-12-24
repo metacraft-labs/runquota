@@ -20,7 +20,11 @@
 ##
 ## And around them: a socket nothing listens on is warned about with
 ## `ECONNREFUSED`; an absent socket is standalone mode (no warning) unless
-## strict, which refuses it too.
+## strict, which refuses it too. `runquota run` with a resource flag
+## (`--width`, `--cap`, `--mem`, `--expect-mem`) was asked for a limit it
+## cannot give there, so it says in one line that there is no daemon, and
+## still runs the command; with no such flag it stays quiet, as `acquire`
+## and `jobserver` do.
 ##
 ## THE REFUSING SOCKET IS REAL, AND REFUSES WITH A REAL `EACCES`. This test
 ## binds and listens on a Unix socket itself, then `chmod 0`s the socket
@@ -89,6 +93,14 @@ when defined(posix):
   proc warningCount(output: string): int =
     for line in output.splitLines():
       if WarningNeedle in line: inc result
+
+  proc noticeCount(output, socket: string): int =
+    ## Lines saying, exactly, that there is no daemon at `socket`.
+    let notice = "runquota run: no RunQuota daemon at " & socket &
+      "; running the command without a lease. Set RUNQUOTA_STRICT=1 to " &
+      "refuse instead."
+    for line in output.splitLines():
+      if line == notice: inc result
 
   proc launcherArgs(launcher, marker: string): seq[string] =
     ## The launcher's command line for a command that records, in `marker`,
@@ -211,8 +223,10 @@ when defined(posix):
     test "an absent socket is standalone: no warning; strict refuses it":
       let absent = refusedDir / "absent.sock"
       let marker = root / "absent-ran"
+      # No resource flag: a stats key limits nothing.
       let quiet = runq(copyEnv(hostEnv, {"RUNQUOTA_SOCKET": absent}),
-        launcherArgs("run", marker))
+        ["run", "--stats-key", "absent-quiet", "--", "/bin/sh", "-c",
+          "touch '" & marker & "'"])
       checkpoint quiet.output
       check quiet.code == 0
       check fileExists(marker)
@@ -226,6 +240,51 @@ when defined(posix):
       check not fileExists(strictMarker)
       check absent in strict.output
       check "ENOENT" in strict.output
+
+    test "absent, and run was asked for resources: one notice, and it runs":
+      let absent = refusedDir / "absent.sock"
+      let env = copyEnv(hostEnv, {"RUNQUOTA_SOCKET": absent})
+      for (name, flags) in [("width", @["--width", "1"]), ("cap", @["--cap"]),
+          ("mem", @["--mem", "64MiB"]),
+          ("expect-mem", @["--expect-mem", "64MiB"]),
+          ("all", @["--width", "1", "--cap", "--mem", "64MiB",
+            "--expect-mem", "64MiB"])]:
+        let marker = root / ("absent-" & name & "-ran")
+        # Exit 7: the status is still the command's.
+        let result = runq(env, @["run"] & flags & @["--", "/bin/sh", "-c",
+          "touch '" & marker & "'; exit 7"])
+        checkpoint name & ": " & result.output
+        check result.code == 7
+        check fileExists(marker)
+        check noticeCount(result.output, absent) == 1
+        check warningCount(result.output) == 0
+        # `--cap` keeps its own line; nothing else is said.
+        let capLines = if "--cap" in flags: 1 else: 0
+        check result.output.count("--cap not enforced") == capLines
+        check result.output.strip().splitLines().len == 1 + capLines
+
+    test "absent, resources asked for, --verbose: its own line, not both":
+      let absent = refusedDir / "absent.sock"
+      let marker = root / "absent-verbose-ran"
+      let result = runq(copyEnv(hostEnv, {"RUNQUOTA_SOCKET": absent}),
+        ["run", "--verbose", "--width", "1", "--", "/bin/sh", "-c",
+          "touch '" & marker & "'"])
+      checkpoint result.output
+      check result.code == 0
+      check fileExists(marker)
+      check noticeCount(result.output, absent) == 0
+      check result.output.count("no daemon reached (") == 1
+
+    test "absent: acquire and jobserver stay quiet":
+      let absent = refusedDir / "absent.sock"
+      for launcher in ["acquire", "jobserver"]:
+        let marker = root / ("absent-" & launcher & "-ran")
+        let result = runq(copyEnv(hostEnv, {"RUNQUOTA_SOCKET": absent}),
+          launcherArgs(launcher, marker))
+        checkpoint launcher & ": " & result.output
+        check result.code == 0
+        check fileExists(marker)
+        check result.output.strip().len == 0
 
     test "RUNQUOTA_STRICT=0 and empty are off":
       for value in ["0", ""]:
