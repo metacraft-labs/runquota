@@ -1,16 +1,19 @@
-## `runquota run --expect-mem D` says, in one line before the command
-## starts, when the command's corroborated peak P disagrees with D in either
+## `runquota run --expect-mem D` says, in one line, when the command's corroborated peak P disagrees with D in either
 ## direction (since 2026-12-10). The thresholds are `declarationMismatch`'s
 ## (`tests/unit/t_rqm_declaration_mismatch.nim`); this drives the whole path:
 ## the daemon learns P from finished runs, carries it in the grant to a
-## current client, and the real CLI prints the line, before the command's
-## own output, and admission is unaffected.
+## current client, and the real CLI prints the line, and admission is
+## unaffected. An under-declaration is said before the command starts, while
+## it can still be stopped; an over-declaration when it has ended, once it is
+## known that the command was measured at all
+## (`t_a_command_that_only_waited_teaches_nothing`).
 ##
 ## WHAT IS GUARDED, each with the mutation that turns it red:
 ##
 ## * Under-declared (runs at 4 GiB, D = 1 GiB) and over-declared (runs at
-##   1 GiB, D = 8 GiB) each print their line before the command runs.
-##   Mutations: the launcher not printing it; printing it after the command.
+##   1 GiB, D = 8 GiB) each print their line, the first before the command
+##   runs and the second after it. Mutations: the launcher not printing it;
+##   printing it at the other time.
 ## * A key with two runs (no P) and a key whose runs agree with D print
 ##   nothing. Mutation: the daemon sending a P from fewer than three runs.
 ##
@@ -52,7 +55,7 @@ proc runWith(daemon: RqmDaemon; key, expected: string):
       "--", "sh", "-c", "echo COMMAND-RAN"])
 
 suite "a declaration that disagrees with the corroborated peak":
-  test "under and over print one line before the command; agreement and no P, none":
+  test "under and over print one line, before and after the command; agreement and no P, none":
     let daemon = startRqmDaemon("rqmmismatch")
     defer: daemon.stop()
     var client = connectDefault()
@@ -75,7 +78,7 @@ suite "a declaration that disagrees with the corroborated peak":
     checkpoint over.output
     check over.code == 0
     check "over-declared" in over.output
-    check over.output.find("over-declared") <
+    check over.output.find("over-declared") >
       over.output.find("COMMAND-RAN")
 
     let agreeing = daemon.runWith("mm-over", "1G")

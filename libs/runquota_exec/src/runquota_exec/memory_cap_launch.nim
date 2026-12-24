@@ -609,7 +609,7 @@ proc declarationMismatch*(expectedBytes,
 
 proc declarationMismatchLine*(commandStatsId: string; expectedBytes,
                               corroboratedBytes: uint64): string =
-  ## The one line a launcher prints before the command starts when its
+  ## The one line a launcher prints when its
   ## declared expected peak disagrees with the corroborated peak
   ## (`declarationMismatch`); "" when it does not. Admission is unchanged
   ## either way: the declaration still sizes the run.

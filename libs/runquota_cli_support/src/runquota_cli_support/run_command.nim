@@ -24,8 +24,14 @@
 ## daemon too old to read it is not sent it, and that is said on stderr
 ## before the command starts; with no daemon there is nothing to size. When
 ## the grant carries the key's corroborated peak and SIZE is far under or
-## far over it (`declarationMismatch`), one line says so on stderr before
-## the command starts; admission is unchanged.
+## far over it (`declarationMismatch`), one line says so on stderr: before
+## the command starts when SIZE is far under, after it ended when SIZE is far
+## over; admission is unchanged.
+##
+## A COMMAND THAT ONLY WAITED for work done elsewhere (`systemd-run --wait`,
+## the client of a build daemon) was not measured: its finish carries no
+## figures to learn from, one line on stderr says so and names the remedy,
+## and SIZE is not called too large (`runquota_exec/waiting_client`).
 ##
 ## STATE-DEPENDENT PEAK. `--state-dependent-peak` says the command's peak
 ## memory depends on state the command line does not name -- an incremental
@@ -105,6 +111,7 @@ when defined(posix):
 import runquota_client
 import runquota_core
 import runquota_exec
+import runquota_exec/waiting_client
 import runquota_process
 import runquota_protocol
 import runquota_cli_support/run_adapters
@@ -867,11 +874,17 @@ proc runRun*(args: seq[string];
   # carries the corroborated peak only from a daemon at
   # `CorroboratedPeakMinor` and only once three runs agree, so neither
   # warning rests on one run; admission is unchanged, the declaration
-  # still sizes the run.
+  # still sizes the run. An over-declaration is said when the command has
+  # ended: a command that only waited for work done elsewhere was never
+  # measured, so the recent peaks it is compared with are not its size.
+  var overDeclared = ""
   if expectedSent:
     let mismatch = declarationMismatchLine(statsKey,
       options.expectedMemoryBytes, lease.memoryCap.corroboratedPeakBytes)
-    if mismatch.len > 0:
+    if declarationMismatch(options.expectedMemoryBytes,
+        lease.memoryCap.corroboratedPeakBytes) == dmOverDeclared:
+      overDeclared = mismatch
+    elif mismatch.len > 0:
       stderr.writeLine("runquota run: " & mismatch)
   let slots = grantedSlots(lease)
   var command = options.command
@@ -997,7 +1010,7 @@ proc runRun*(args: seq[string];
       child.endChildOfUnansweredLease()
       child.close()
       raise
-    let completion = child.waitForCompletion()
+    var completion = child.waitForCompletion()
     when defined(posix):
       childEnded()
     child.close()
@@ -1009,7 +1022,7 @@ proc runRun*(args: seq[string];
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
     # a command's shape from, and predictive admission reads that shape.
     let outcome = finishOutcome(completion)
-    let capBlock = completion.finishMemoryCap(memoryCap)
+    var capBlock = completion.finishMemoryCap(memoryCap)
     # THE REPORT FIRST: it is about the command that just ended, and it
     # must be said even when the daemon is gone by the time the finish is
     # sent.
@@ -1017,6 +1030,13 @@ proc runRun*(args: seq[string];
       statsKey, lease.memoryCap, capBlock,
       killed = outcome.kind == lfCapExceeded,
         killBytes = memoryCap.warnFirstKillBytes))
+    if completion.onlyWaited():
+      stderr.writeLine("runquota run: " & onlyWaitedLine(statsKey,
+        completion))
+      completion = completion.withoutLearnableFigures()
+      capBlock = completion.finishMemoryCap(memoryCap)
+    elif overDeclared.len > 0:
+      stderr.writeLine("runquota run: " & overDeclared)
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,
