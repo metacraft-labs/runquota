@@ -21,6 +21,9 @@ let
   cfg = config.services.runquotad;
   hostState = import ../host-state.nix;
   hostConfigLib = import ../host-config.nix { inherit lib; };
+  # The capacity-tool text file's options, arguments and refusals, shared
+  # with the other platform's module.
+  metricsExport = import ./metrics-export.nix { inherit lib; };
   stateDir = hostState.directories.darwin;
   endpointDir = hostState.endpointDirectories.darwin;
   # THE CLASS SOCKETS' GROUPS. launchd hands this job no sockets, so the
@@ -125,6 +128,8 @@ in
       '';
     };
 
+    inherit (metricsExport.options) metricsTextfile metricsIntervalMillis;
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -201,7 +206,8 @@ in
   config = lib.mkIf cfg.enable {
     # What the daemon's reader would refuse across keys, refused here.
     assertions =
-      lib.optionals (cfg.hostConfig != null) (
+      metricsExport.assertions cfg
+      ++ lib.optionals (cfg.hostConfig != null) (
         map (problem: {
           assertion = false;
           message = "services.runquotad.${problem}";
@@ -307,6 +313,7 @@ in
               "--observation-db"
               cfg.observationDb
             ]
+            ++ metricsExport.args cfg
             ++ cfg.extraArgs
           )
         }

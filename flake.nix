@@ -195,6 +195,66 @@
               }
             ];
           };
+          # The capacity-tool text file (`metricsTextfile`,
+          # `metricsIntervalMillis`), on both platforms: the arguments the
+          # daemon is started with, and the module's refusals.
+          metricsModule = {
+            services.runquotad.metricsTextfile = "/var/lib/runquota/metrics/runquotad.prom";
+            services.runquotad.metricsIntervalMillis = 30000;
+          };
+          nixosBase = {
+            nixpkgs.hostPlatform = "x86_64-linux";
+            boot.loader.grub.devices = [ "/dev/sda" ];
+            fileSystems."/" = {
+              device = "/dev/sda1";
+              fsType = "ext4";
+            };
+            system.stateVersion = "24.05";
+            services.runquotad.enable = true;
+          };
+          darwinBase = {
+            nixpkgs.hostPlatform = "aarch64-darwin";
+            system.stateVersion = 5;
+            system.primaryUser = hostState.user;
+            services.runquotad.enable = true;
+          };
+          nixosWith =
+            extra:
+            inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
+              modules = [
+                self.nixosModules.runquotad
+                nixosBase
+                extra
+              ];
+            };
+          darwinWith =
+            extra:
+            nix-darwin.lib.darwinSystem {
+              modules = [
+                self.darwinModules.runquotad
+                darwinBase
+                extra
+              ];
+            };
+          failedAssertions =
+            eval:
+            map (assertion: assertion.message) (
+              builtins.filter (assertion: !assertion.assertion) eval.config.assertions
+            );
+          nixosMetricsEval = nixosWith metricsModule;
+          darwinMetricsEval = darwinWith metricsModule;
+          # A relative path, and the file's flag also in extraArgs.
+          metricsBadModule = {
+            services.runquotad.metricsTextfile = "runquotad.prom";
+            services.runquotad.extraArgs = [
+              "--metrics-textfile"
+              "/elsewhere.prom"
+            ];
+          };
+          nixosMetricsBadEval = nixosWith metricsBadModule;
+          darwinMetricsBadEval = darwinWith metricsBadModule;
+          # An interval with no file.
+          nixosIntervalOnlyEval = nixosWith { services.runquotad.metricsIntervalMillis = 30000; };
           # Socket activation (`services.runquotad.socketActivation`): the
           # `.socket` unit, and a service started only through it with the
           # idle period on its command line.
@@ -740,6 +800,15 @@
                   nixosDefaultWantedBy = builtins.toJSON nixosEval.config.systemd.services.runquotad.wantedBy;
                   nixosDefaultSocketEnabled = builtins.toJSON (nixosEval.config.systemd.sockets ? runquotad);
                   nixosDefaultExecStart = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquotad.serviceConfig.ExecStart;
+                  # The text file's arguments, and none by default.
+                  nixosMetricsExecStart = builtins.unsafeDiscardStringContext nixosMetricsEval.config.systemd.services.runquotad.serviceConfig.ExecStart;
+                  darwinMetricsJobScript = builtins.unsafeDiscardStringContext darwinMetricsEval.config.launchd.daemons.runquotad.script;
+                  metricsFailures = builtins.toJSON (
+                    failedAssertions nixosMetricsEval ++ failedAssertions darwinMetricsEval
+                  );
+                  nixosMetricsBadFailures = builtins.toJSON (failedAssertions nixosMetricsBadEval);
+                  darwinMetricsBadFailures = builtins.toJSON (failedAssertions darwinMetricsBadEval);
+                  nixosIntervalOnlyFailures = builtins.toJSON (failedAssertions nixosIntervalOnlyEval);
                   # Socket activation: the socket unit's values, and the
                   # service's wiring and arguments. `ExecStart` with its
                   # context discarded, for the reason given above.
@@ -992,6 +1061,34 @@
                   test "$nixosSocketFailures" = '[]'
                   # The idle period without the socket unit is refused.
                   printf '%s' "$nixosIdleWithoutSocketFailures" | grep -F 'idleExitAfter requires services.runquotad.socketActivation'
+
+                  # The capacity-tool text file. With the options set, both
+                  # platforms start the daemon with the file and the interval;
+                  # without them, neither flag appears (the export stays off).
+                  metricsArgs="--metrics-textfile '\?/var/lib/runquota/metrics/runquotad.prom'\? --metrics-interval-millis '\?30000'\?"
+                  printf '%s' "$nixosMetricsExecStart" | grep -- "$metricsArgs" \
+                    || { echo "nixos metrics ExecStart: $nixosMetricsExecStart" >&2; exit 1; }
+                  printf '%s' "$darwinMetricsJobScript" | grep -- "$metricsArgs" \
+                    || { echo "darwin metrics job: $darwinMetricsJobScript" >&2; exit 1; }
+                  if printf '%s' "$nixosDefaultExecStart" | grep -F -- '--metrics-'; then
+                    echo "the default service must not write a metrics text file" >&2
+                    exit 1
+                  fi
+                  if printf '%s' "$darwinJobScript" | grep -F -- '--metrics-'; then
+                    echo "the default darwin job must not write a metrics text file" >&2
+                    exit 1
+                  fi
+                  test "$metricsFailures" = '[]' || { echo "metrics failures: $metricsFailures" >&2; exit 1; }
+                  # The refusals, on both platforms: a relative path, and the
+                  # flag set twice; an interval with no file.
+                  for f in "$nixosMetricsBadFailures" "$darwinMetricsBadFailures"; do
+                    printf '%s' "$f" | grep -F 'metricsTextfile must be an absolute path' \
+                      || { echo "metrics bad failures: $f" >&2; exit 1; }
+                    printf '%s' "$f" | grep -F 'set both by metricsTextfile / metricsIntervalMillis and in extraArgs' \
+                      || { echo "metrics bad failures: $f" >&2; exit 1; }
+                  done
+                  printf '%s' "$nixosIntervalOnlyFailures" | grep -F 'metricsIntervalMillis requires services.runquotad.metricsTextfile' \
+                    || { echo "interval-only failures: $nixosIntervalOnlyFailures" >&2; exit 1; }
 
                   mkdir -p $out
                 '';

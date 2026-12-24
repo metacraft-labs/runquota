@@ -18,6 +18,9 @@ let
   cfg = config.services.runquotad;
   hostState = import ../host-state.nix;
   hostConfigLib = import ../host-config.nix { inherit lib; };
+  # The capacity-tool text file's options, arguments and refusals, shared
+  # with the other platform's module.
+  metricsExport = import ./metrics-export.nix { inherit lib; };
   stateDir = hostState.directories.linux;
   # `StateDirectory=` names a path RELATIVE to /var/lib, so the two have to
   # agree. Deriving it rather than writing "runquota" twice keeps a change
@@ -134,6 +137,8 @@ in
         `docs/database.md`.
       '';
     };
+
+    inherit (metricsExport.options) metricsTextfile metricsIntervalMillis;
 
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -259,6 +264,7 @@ in
         message = "services.runquotad.idleExitAfter requires services.runquotad.socketActivation: a daemon that exits when idle must have a socket unit to start it again.";
       }
     ]
+    ++ metricsExport.assertions cfg
     # What the daemon's reader would refuse across keys, refused here.
     ++ lib.optionals (cfg.hostConfig != null) (
       map (problem: {
@@ -479,6 +485,7 @@ in
             "--idle-exit-after"
             (toString cfg.idleExitAfter)
           ]
+          ++ metricsExport.args cfg
           ++ cfg.extraArgs
         );
         Restart = "on-failure";
