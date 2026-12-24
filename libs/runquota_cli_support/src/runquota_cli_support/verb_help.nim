@@ -481,7 +481,7 @@ const
     "    {p50,p90,max}, peak_rss_bytes, ended, last_pass, last_fail\n"),
     VerbHelp(verb: "run",
       synopsis:
-    "  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--verbose] -- COMMAND [ARG...]\n" &
+    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
@@ -500,7 +500,8 @@ const
       details:
     "  flags:\n" &
     "    --width N|MIN:PREF       CPU slots to ask for (default 1)\n" &
-    "    --mem SIZE               memory to reserve\n" &
+    "    --mem SIZE               memory to reserve (default 128 MiB); a\n" &
+    "                             larger learned figure for KEY raises it\n" &
     "    --stats-key KEY          the key the run is recorded and learned\n" &
     "                             under (default run/<program>@<checkout>)\n" &
     "    --expect-mem SIZE        the run's expected peak: admits it at SIZE,\n" &

@@ -124,8 +124,8 @@ const
     ## What the lease declares for memory. The wrapper cannot know the
     ## tool's footprint; this is the same nominal figure `acquire` uses, and
     ## a learned estimate (when the daemon has one under the stats key)
-    ## takes precedence on the daemon side, and until it has one an
-    ## `--expect-mem` hint does (EXPECTED PEAK above).
+    ## raises it on the daemon side, unless an `--expect-mem` peak above it
+    ## sizes the admission instead (EXPECTED PEAK above).
   DefaultPreferredWidthCap* = 8
     ## `PREF` defaults to the host's logical CPU count capped here: a
     ## single build or test run seldom scales past it, and the remainder

@@ -10,6 +10,7 @@ import std/[os, strutils, unittest]
 import runquota_core
 import runquota_cli_support/run_adapters
 import runquota_cli_support/run_command
+import runquota_cli_support/verb_help
 
 proc adapt(adapterName: string; line: string; grant: int): string =
   ## Applies the NAMED adapter to a whitespace-separated command line and
@@ -310,3 +311,14 @@ suite "the width a client inside a bridge gives an adapter":
     check adapterWidthInsideBridge(bwuJobserverClient, 1, 0) == 1
     check adapterWidthInsideBridge(bwuExplicit, 3, 8) == 3
     check adapterWidthInsideBridge(bwuNoAdapter, 1, 8) == 1
+
+suite "runquota run's usage line":
+  test "it lists --mem, which the parser has always taken":
+    # Every reader of the usage who does not find a flag there concludes
+    # that it is not accepted.
+    var options: RunOptions
+    var error = ""
+    check parseRunArgs(@["--mem", "13GiB", "--", "true"], options, error)
+    check options.memoryGiven
+    check "runquota run [--width N|MIN:PREF] [--mem SIZE] " in
+      renderVerbHelp("runquota", "run")
