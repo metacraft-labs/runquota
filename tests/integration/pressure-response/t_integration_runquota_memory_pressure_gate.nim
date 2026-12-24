@@ -291,10 +291,13 @@ suite "integration_runquota_memory_pressure_gate":
       # three are recorded. Two more runs of the command at the same peak
       # corroborate it. Each asks for 1 MiB, which fits what the heavy lease
       # leaves free, and is admitted because the key has no learned figure
-      # until the third finish.
+      # until the third finish. EACH STATES A PEAK OF 1 MiB: the first run's
+      # peak is recorded, and a run that states nothing is not started into
+      # less room than that, so it would wait for the heavy lease to end.
       for teachId in [108'u64, 109'u64]:
         let teach = session.offerCandidates([
-          candidate(teachId, req("learned-teach", 1, "learned-stat"))
+          candidate(teachId, req("learned-teach", 1, "learned-stat")
+          .withExpectedMemory(mib(1)))
         ])
         check not teach.findDecision(teachId).queued
         var teachLease = teach.findDecision(teachId).lease
