@@ -12,7 +12,8 @@
 ## is known to need: a floor (1 GiB, or a sixteenth of a smaller machine's
 ## budget), the command's conservative figure, and its largest recorded
 ## peak, killed runs included. It waits, saying so. A request that states
-## its expected peak is judged by its statement instead of the floor.
+## its expected peak is judged by its statement alone: neither the floor
+## nor a larger peak recorded for the command holds it.
 ##
 ## AND THE QUEUE MOVES. Waiting for room, the request may starve and be
 ## held; what fits behind it is still granted within the backfill room,
@@ -25,7 +26,7 @@
 ## are signalled.
 
 when defined(posix):
-  import std/[os, osproc, streams, strutils, times, unittest]
+  import std/[json, os, osproc, streams, strutils, times, unittest]
 
   import daemon_binary
   import private_daemon_fixture
@@ -49,6 +50,13 @@ when defined(posix):
       if needle in row:
         return row
     ""
+
+  proc recentPeakOf(estimates, key: string): int64 =
+    ## The recorded recent peak of `key`, or -1 when it has no row.
+    for row in parseJson(estimates)["estimates"]:
+      if row["command_stats_id"].getStr() == key:
+        return row["recent_peak_memory_bytes"].getBiggestInt()
+    -1
 
   proc stateOf(row: string): string =
     let at = row.find("\"state\":\"")
@@ -75,6 +83,18 @@ when defined(posix):
   suite "a first run waits for memory room":
     test "no room for its cap: it waits, saying so; what fits behind it " &
         "is granted; it runs once the room is there":
+      # One earlier run of `declared-key` that used well over the 146 MiB
+      # left below, so that key has a recorded peak its next statement is
+      # smaller than.
+      let large = cli(env, ["run", "--mem", "32MiB", "--stats-key",
+        "declared-key", "--", "/bin/sh", "-c",
+        "x=$(head -c 260000000 /dev/zero | tr '\\0' a); echo ${#x}"])
+      checkpoint "large: " & large.output
+      check large.code == 0
+      let recorded = cli(env, ["estimates", "--json"]).output
+        .recentPeakOf("declared-key")
+      checkpoint "recorded peak: " & $recorded
+      check recorded > 200'i64 * 1024 * 1024
       let fillerFlag = root / "filler-holds"
       writeFile(fillerFlag, "")
       # 3950 MiB of 4096 held: 146 MiB left, below the 256 MiB floor.
@@ -98,8 +118,8 @@ when defined(posix):
       check waiting.stateOf == "queued"
       check "waiting for memory room" in waiting
       # A run that states its expected peak (32 MiB) behind it: judged by
-      # its statement, it fits the room left, and the held request does
-      # not stop it.
+      # its statement and not by the larger peak recorded above, it fits
+      # the room left, and the held request does not stop it.
       let declared = startProcess(cliPath(), env = env, args = ["run",
         "--mem", "32MiB", "--expect-mem", "32MiB", "--stats-key",
         "declared-key", "--", "/bin/sh", "-c", "echo declared-ran"],

@@ -47,12 +47,22 @@ suite "room for a first run's memory cap":
       1500'u64 * MiB
     check budgetCapRoomNeeded(0, 0, 0, 1200'u64 * MiB, 106'u64 * GiB) ==
       1200'u64 * MiB
-    # A statement below what a killed run reached does not lower it.
-    check budgetCapRoomNeeded(32'u64 * MiB, 0, 0, 1200'u64 * MiB,
-      106'u64 * GiB) == 1200'u64 * MiB
+
+  test "a stated peak wins over everything recorded, as it does for admission":
+    # Mutation: the recorded figures still raising a statement, so that a
+    # caller who knows this run is small waits for room for an old large
+    # one, which nothing it can say would lower.
+    check budgetCapRoomNeeded(8'u64 * GiB, 103'u64 * GiB, 0, 0,
+      106'u64 * GiB) == 8'u64 * GiB
+    check budgetCapRoomNeeded(8'u64 * GiB, 0, 40'u64 * GiB, 0,
+      106'u64 * GiB) == 8'u64 * GiB
+    check budgetCapRoomNeeded(8'u64 * GiB, 0, 0, 103'u64 * GiB,
+      106'u64 * GiB) == 8'u64 * GiB
 
   test "never above the budget":
     # Mutation: no clamp, which would make the request wait for room no
     # machine has.
     check budgetCapRoomNeeded(0, 200'u64 * GiB, 0, 0, 106'u64 * GiB) ==
+      106'u64 * GiB
+    check budgetCapRoomNeeded(200'u64 * GiB, 0, 0, 0, 106'u64 * GiB) ==
       106'u64 * GiB
