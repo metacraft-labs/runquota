@@ -309,7 +309,7 @@ when defined(linux) or defined(macosx):
       ## own descriptors costs ~0.1 ms whatever the host's locks, so it
       ## measured 200-203 ms both on a quiet host and beside 3200 locks
       ## dropped and retaken in bulk by 8 processes plus 8 CPU-bound ones
-      ## (home-pc, 2026-11-28). The slack beyond that is for a CI runner
+      ## (a Linux workstation, 2026-11-28). The slack beyond that is for a CI runner
       ## whose scheduler delays the watcher's 100 ms sleeps; the exact probe
       ## count (`SpecFreeProbes`) is what catches a holder built with more.
     ReleaseBoundMillis = 1000

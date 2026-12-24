@@ -53,7 +53,7 @@
 ##   the next. Without the handoff (the code before it, and the mutation
 ##   that switches it off) the waiting ones are requested again at every
 ##   accept: up to six lease rows each, and waits of 26-29 s instead of
-##   6-10 s (home-pc, 2026-11-29).
+##   6-10 s (a Linux workstation, 2026-11-29).
 ##
 ## THE STAND-IN REMOTE MACHINE, JUSTIFIED. No second machine is available
 ## to a test, so the remote builder is `ssh-ng://localhost`, which Nix runs

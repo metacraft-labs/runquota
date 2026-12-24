@@ -1062,7 +1062,7 @@ suite "giving unused width back":
     #
     # JUSTIFIED STAND-IN: root's view cannot be had without privilege. Under
     # `unshare -r`, uid 0 in a user namespace still gets EACCES on that
-    # directory (measured on home-pc, Linux 6.12: the leader's `fd` belongs
+    # directory (measured on a Linux 6.12 workstation: the leader's `fd` belongs
     # to the initial namespace's root, over which the namespace holds no
     # capability). So the procfs entries `holdsFile` reads -- each task's
     # `stat`, `status` and `fd` -- are laid out in a scratch directory
