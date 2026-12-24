@@ -1116,16 +1116,17 @@ proc failureHint*(failure: ConnectFailure): string =
   of cfkUntrusted:
     # THE CHECK'S OWN WORDS NAME AN ID, NOT THE CAUSE: "owned by uid 65534"
     # reads as a fault of the host. Where the namespace is the cause, say so,
-    # and name the remedies, both of which act outside it. A recreated socket
-    # has its own remedy in `detail`.
+    # and name the remedies, both of which act outside it. Attesting comes
+    # first: it keeps the sandbox, which is usually there on purpose. A
+    # recreated socket has its own remedy in `detail`.
     if failure.unmappedIdentity and not failure.recreated:
       "This process is in a user namespace that does not map the daemon's " &
         "account, so the socket's owner cannot be checked from inside it " &
         "(/proc/self/uid_map reads \"0 0 4294967295\" when there is no such " &
         "namespace). A sandbox setting of a systemd user unit, such as " &
-        "PrivateTmp, ProtectHome or PrivateNetwork, creates one. Remove the " &
-        "setting, or attest the socket from outside the namespace " &
-        "(`runquota endpoint attest --help`)."
+        "PrivateTmp, ProtectHome or PrivateNetwork, creates one. Attest the " &
+        "socket from outside the namespace (`runquota endpoint attest " &
+        "--help`), or remove the setting where its isolation is not needed."
     else:
       ""
   of cfkDenied, cfkOther, cfkNone:

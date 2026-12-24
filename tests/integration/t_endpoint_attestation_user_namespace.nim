@@ -368,15 +368,18 @@ else:
         # The owner check's own words ("a path owned by uid 65534") read as a
         # broken host. The cause is the namespace, and only a change outside
         # it helps, so the strict refusal and the warning both say so, on
-        # their one line. Mutation: a hint left empty for an untrusted
+        # their one line. Attesting is named first: it keeps the sandbox,
+        # which is usually there on purpose. Mutation: a hint left empty for an untrusted
         # endpoint turns both checks red.
         proc explained(ran: Ran): bool =
           for line in ran.errors.splitLines():
             if "cannot use the RunQuota daemon at " & socketPath in line:
               return "user namespace" in line and
                 "/proc/self/uid_map" in line and "PrivateTmp" in line and
-                "Remove the setting" in line and
-                "runquota endpoint attest" in line
+                "runquota endpoint attest" in line and
+                "remove the setting where its isolation is not needed" in
+                  line and
+                line.find("Attest the socket") < line.find("remove the setting")
         whenNamespaces:
           let strict = runSplit(unmapped(client()), env)
           checkpoint report(strict)
