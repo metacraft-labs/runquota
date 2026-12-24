@@ -85,7 +85,8 @@ when defined(posix):
         for _ in 1 .. 2:
           let began = getMonoTime()
           let ran = cli(env, ["run", "--width", "1", "--mem", "1MiB",
-            "--stats-key", "beside-slow", "--", "/bin/echo", "beside-ran"])
+            "--stats-key", "beside-slow", "--", "/bin/sh", "-c",
+            "echo beside-ran"])
           check ran.code == 0
           check "beside-ran" in ran.output
           check began.millisSince() < 10_000
@@ -119,7 +120,8 @@ when defined(posix):
           sleep(50)
         check "never-read" notin env.leaseStates()
         let ran = cli(env, ["run", "--width", "1", "--mem", "1MiB",
-          "--stats-key", "after-slow", "--", "/bin/echo", "after-ran"])
+          "--stats-key", "after-slow", "--", "/bin/sh", "-c",
+          "echo after-ran"])
         check ran.code == 0
         check "after-ran" in ran.output
 

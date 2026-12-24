@@ -97,7 +97,8 @@ when defined(posix):
         # needs the first one's release.
         for _ in 1 .. 2:
           let ran = cli(env, ["run", "--width", "1", "--mem", "1MiB",
-            "--stats-key", "beside", "--", "/bin/echo", "beside-ran"])
+            "--stats-key", "beside", "--", "/bin/sh", "-c",
+            "echo beside-ran"])
           check ran.code == 0
           check "beside-ran" in ran.output
         check declaring.running
