@@ -41,7 +41,9 @@ when defined(linux) or defined(macosx):
 
   const
     GiB = 1024'i64 * 1024 * 1024
-    Commit = "0123456789abcdef0123456789abcdef01234567"
+    Commit = "0123456701234567012345670123456701234567"
+      ## Made up. Few distinct digits, so the secret scan does not take it
+      ## for a real value.
     Workspace = "sha256:0d1e2f3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"
     Branch = "feature/attribution"
 
