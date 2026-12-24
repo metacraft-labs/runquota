@@ -912,6 +912,15 @@ proc durableWrite(store: EstimateStore;
   else: "the estimate store " & store.dbPath & " did not commit the write: " &
     outcome.error
 
+proc writeHandle*(store: EstimateStore): EstimateStore =
+  ## A second handle on the same store file, for `writeEstimateNow` and
+  ## `deleteEstimateNow` on a thread that does not own ``store``: they need
+  ## only its mode and path, and take their connection from the pool.
+  if store.isNil:
+    return nil
+  EstimateStore(mode: store.mode, dbPath: store.dbPath,
+    queueCapacity: store.queueCapacity)
+
 proc writeEstimateNow*(store: EstimateStore; row: LearnedEstimateRow): string =
   ## Upsert `row` SYNCHRONOUSLY, bypassing the bounded writer queue, and
   ## answer "" only once it is committed (WAL), else why not.
@@ -920,9 +929,9 @@ proc writeEstimateNow*(store: EstimateStore; row: LearnedEstimateRow): string =
   ## is full and loses what it holds if the daemon dies before a drain,
   ## which is right for learned figures -- a lost sample is relearned --
   ## and wrong for a growth declaration, which an operator made on purpose
-  ## and expects to find recorded. Declarations are rare operator commands,
-  ## not admission, so a write on their request path costs nothing that
-  ## matters. A row written here is never also queued.
+  ## and expects to find recorded. The write may wait for another writer of
+  ## the store, so it is made where nobody else waits for the caller. A row
+  ## written here is never also queued.
   durableWrite(store, upsertStatement(row))
 
 proc deleteEstimateNow*(store: EstimateStore; scope,

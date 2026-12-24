@@ -9709,6 +9709,181 @@ proc stopIdleWatch() =
 proc awaitImageDigest(): string
   ## Defined with the digest thread, below `serve`'s other helpers.
 
+type
+  GrowthChange = object
+    ## A growth declaration to make or clear, checked against the daemon's
+    ## state (`planGrowth`) and not yet recorded.
+    commandStatsId: string
+    clear: bool
+    existing: bool
+      ## Whether the command had a declaration row before.
+    held: bool
+    previousUid: uint64
+      ## The uid holding the place now, if anyone: root replacing another
+      ## user's declaration moves the place to root.
+    row: LearnedEstimateRow
+
+proc planGrowth(daemon: var RunQuotaDaemon; connection: var LocalConnection;
+                context: ConnectionContext; frame: RqspFrame;
+                change: var GrowthChange): bool =
+  ## Checks an `ExpectGrowth` request. True when `change` is to be recorded
+  ## (`storeGrowth`) and then applied (`applyGrowth`); false when the request
+  ## is answered already: a query, a refusal, or nothing to clear.
+  ##
+  ## A CHANGE STAYS VALID UNTIL IT IS APPLIED only while no other declaration
+  ## changes: `handleExpectGrowth` holds `growthLock` over the three steps.
+  # ANY CONNECTION, AND NO SESSION. A declaration is about a command, made
+  # by a person or an agent between runs (`runquota expect-growth`), and
+  # it is recorded with the uid the KERNEL names for the peer -- never one
+  # the client declares -- so the row says who made it.
+  var msg: ExpectGrowthMessage
+  if not decodeExpectGrowth(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid ExpectGrowth payload"))
+    return
+  if msg.commandStatsId.len == 0 or
+      msg.commandStatsId.len > MaxCommandStatsIdBytes:
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "a command id is 1 to " &
+        $MaxCommandStatsIdBytes & " bytes, got " & $msg.commandStatsId.len,
+        "the id a grant is learned under is at most " &
+        $MaxCommandStatsIdBytes & " bytes; a longer one names no command"))
+    return
+  if msg.action == egSet and msg.sizeBytes < MinDeclaredMemoryCapBytes:
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "a declared memory cap must be at least " &
+        humanBytes(MinDeclaredMemoryCapBytes) & ", got " & $msg.sizeBytes &
+        " bytes", "a smaller declaration is a typo, not an expectation"))
+    return
+  if msg.action == egSet and msg.sizeBytes > uint64(high(int64)):
+    # The store keeps integers as signed 64-bit; a larger size could not
+    # be persisted as written, and no machine has that much memory.
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "a declared memory cap must be at most " &
+        $high(int64) & " bytes, got " & $msg.sizeBytes))
+    return
+  if msg.action == egQuery:
+    connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
+        encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
+    return
+  let owner = ownerIdOf(context.peer)
+  if owner.isNone:
+    # AN UNATTRIBUTABLE DECLARATION IS REFUSED, not recorded as uid 0:
+    # 0 is root, and the declaration exists so the next reader can see
+    # who raised a command's cap.
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+        "the transport reported no credentials for this client, so a " &
+        "declaration could not say who made it",
+        "expect-growth records the declaring uid from peer credentials"))
+    return
+  let key = estimateTableKey(DeclarationScope, msg.commandStatsId)
+  let existing = daemon.estimates.hasKey(key)
+  var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
+    scope: DeclarationScope, commandStatsId: msg.commandStatsId))
+  let caller = cast[uint64](owner.get)
+  # ONLY THE DECLARING USER, OR ROOT, MAY CHANGE A DECLARATION. A
+  # declaration raises the cap of a command other users run too, and the
+  # uid is recorded so its owner is known; letting anyone else replace
+  # or clear it would make that record meaningless. A new declaration
+  # (no row, or a cleared one) may be made by anyone.
+  let held = existing and row.declaredCapBytes > 0'u64
+  if held and row.declaredByUid != caller and caller != 0'u64:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+        "the growth declaration of " & msg.commandStatsId &
+        " was made by uid " & $row.declaredByUid &
+        "; only that user or root may replace or reset it",
+        "runquota expect-growth " & msg.commandStatsId &
+        " shows the declaration and who made it"))
+    return
+  if msg.action == egSet and not existing and
+      daemon.declarationCount >= MaxDeclarations:
+    # BOUNDED: every declaration is held in memory and read by every
+    # grant of its command, and the request comes from any local peer.
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagDenied, "this daemon holds " & $MaxDeclarations &
+        " growth declarations already, the most it keeps",
+        "reset declarations that are no longer needed " &
+        "(runquota expect-growth <command-id> --reset)"))
+    return
+  if msg.action == egSet and caller != 0'u64 and
+      not (held and row.declaredByUid == caller) and
+      daemon.declarationsByUid.getOrDefault(caller) >=
+        MaxDeclarationsPerUid:
+    # A SHARE PER USER. The table above is host-wide, and only the
+    # declaring uid or root can free a place in it, so without a share
+    # one user could take every place and leave the others unable to
+    # declare until root reset them. Root has no share: it can free any
+    # place. Replacing one's own declaration takes no new place.
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagDenied, "uid " & $caller & " holds " &
+        $MaxDeclarationsPerUid & " growth declarations already, the " &
+        "most one user other than root may hold",
+        "reset declarations that are no longer needed " &
+        "(runquota expect-growth <command-id> --reset)"))
+    return
+  if msg.action == egReset and not existing:
+    connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
+        encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
+    return
+  let now = nowUnixMillis()
+  change = GrowthChange(commandStatsId: msg.commandStatsId,
+    clear: msg.action != egSet, existing: existing, held: held,
+    previousUid: row.declaredByUid)
+  if not change.clear:
+    row.declaredCapBytes = msg.sizeBytes
+    row.declaredByUid = caller
+    row.declaredUnixMillis = now
+    row.updatedUnixMillis = now
+    change.row = row
+  true
+
+proc storeGrowth(store: EstimateStore; change: GrowthChange): string =
+  ## Records the change and answers "" once it is durable, else why not. It
+  ## may wait for whoever holds the store's write lock, so a daemon that
+  ## serves others calls it WITHOUT the daemon lock.
+  ##
+  ## DURABLE BEFORE THE ANSWER. A declaration is the persistent, auditable
+  ## form of "this command will grow", so it is committed to the store on
+  ## this request, not handed to the bounded writer queue that learned
+  ## figures use (which drops its oldest row when full and loses what it
+  ## holds if the daemon dies before a drain).
+  ##
+  ## A declaration row holds nothing but the declaration, so a reset deletes
+  ## it rather than leaving a row of zeros behind.
+  if change.clear:
+    deleteEstimateNow(store, DeclarationScope, change.commandStatsId)
+  else:
+    writeEstimateNow(store, change.row)
+
+proc applyGrowth(daemon: var RunQuotaDaemon; connection: var LocalConnection;
+                 frame: RqspFrame; change: GrowthChange; failure: string) =
+  ## Puts a recorded change into force and answers it. Memory changes only
+  ## after the store has: a write that failed is refused with its reason,
+  ## and the declaration in force stays as it was.
+  if failure.len > 0:
+    connection.sendError(frame.header.requestId,
+      if change.clear:
+        diagnostic(diagDenied, "the reset was not recorded: " & failure,
+          "nothing changed; the declaration is still in force")
+      else:
+        diagnostic(diagDenied, "the declaration was not recorded: " & failure,
+          "nothing changed; the declaration in force is the one before"))
+    return
+  let key = estimateTableKey(DeclarationScope, change.commandStatsId)
+  if change.clear:
+    daemon.estimates.del(key)
+    dec daemon.declarationCount
+  else:
+    daemon.estimates[key] = change.row
+    if not change.existing:
+      inc daemon.declarationCount
+  if change.held:
+    daemon.noteDeclarationsHeld(change.previousUid, -1)
+  if not change.clear:
+    daemon.noteDeclarationsHeld(change.row.declaredByUid, 1)
+  connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
+      encodeGrowthExpectation(daemon.growthExpectation(change.commandStatsId)))
+
 proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
                    context: var ConnectionContext; frame: RqspFrame) =
   case frame.header.messageKind
@@ -10820,136 +10995,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       encodeStatsResponse(daemon.statsAnswer(context, msg))
     )
   of rqExpectGrowth:
-    # ANY CONNECTION, AND NO SESSION. A declaration is about a command, made
-    # by a person or an agent between runs (`runquota expect-growth`), and
-    # it is recorded with the uid the KERNEL names for the peer -- never one
-    # the client declares -- so the row says who made it.
-    var msg: ExpectGrowthMessage
-    if not decodeExpectGrowth(frame.payload, msg):
-      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
-          "invalid ExpectGrowth payload"))
-      return
-    if msg.commandStatsId.len == 0 or
-        msg.commandStatsId.len > MaxCommandStatsIdBytes:
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "a command id is 1 to " &
-          $MaxCommandStatsIdBytes & " bytes, got " & $msg.commandStatsId.len,
-          "the id a grant is learned under is at most " &
-          $MaxCommandStatsIdBytes & " bytes; a longer one names no command"))
-      return
-    if msg.action == egSet and msg.sizeBytes < MinDeclaredMemoryCapBytes:
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "a declared memory cap must be at least " &
-          humanBytes(MinDeclaredMemoryCapBytes) & ", got " & $msg.sizeBytes &
-          " bytes", "a smaller declaration is a typo, not an expectation"))
-      return
-    if msg.action == egSet and msg.sizeBytes > uint64(high(int64)):
-      # The store keeps integers as signed 64-bit; a larger size could not
-      # be persisted as written, and no machine has that much memory.
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "a declared memory cap must be at most " &
-          $high(int64) & " bytes, got " & $msg.sizeBytes))
-      return
-    if msg.action != egQuery:
-      let owner = ownerIdOf(context.peer)
-      if owner.isNone:
-        # AN UNATTRIBUTABLE DECLARATION IS REFUSED, not recorded as uid 0:
-        # 0 is root, and the declaration exists so the next reader can see
-        # who raised a command's cap.
-        connection.sendError(frame.header.requestId, diagnostic(diagDenied,
-            "the transport reported no credentials for this client, so a " &
-            "declaration could not say who made it",
-            "expect-growth records the declaring uid from peer credentials"))
-        return
-      let key = estimateTableKey(DeclarationScope, msg.commandStatsId)
-      let existing = daemon.estimates.hasKey(key)
-      var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
-        scope: DeclarationScope, commandStatsId: msg.commandStatsId))
-      let caller = cast[uint64](owner.get)
-      # ONLY THE DECLARING USER, OR ROOT, MAY CHANGE A DECLARATION. A
-      # declaration raises the cap of a command other users run too, and the
-      # uid is recorded so its owner is known; letting anyone else replace
-      # or clear it would make that record meaningless. A new declaration
-      # (no row, or a cleared one) may be made by anyone.
-      let held = existing and row.declaredCapBytes > 0'u64
-      if held and row.declaredByUid != caller and caller != 0'u64:
-        connection.sendError(frame.header.requestId, diagnostic(diagDenied,
-            "the growth declaration of " & msg.commandStatsId &
-            " was made by uid " & $row.declaredByUid &
-            "; only that user or root may replace or reset it",
-            "runquota expect-growth " & msg.commandStatsId &
-            " shows the declaration and who made it"))
-        return
-      if msg.action == egSet and not existing and
-          daemon.declarationCount >= MaxDeclarations:
-        # BOUNDED: every declaration is held in memory and read by every
-        # grant of its command, and the request comes from any local peer.
-        connection.sendError(frame.header.requestId, diagnostic(
-            diagDenied, "this daemon holds " & $MaxDeclarations &
-            " growth declarations already, the most it keeps",
-            "reset declarations that are no longer needed " &
-            "(runquota expect-growth <command-id> --reset)"))
-        return
-      if msg.action == egSet and caller != 0'u64 and
-          not (held and row.declaredByUid == caller) and
-          daemon.declarationsByUid.getOrDefault(caller) >=
-            MaxDeclarationsPerUid:
-        # A SHARE PER USER. The table above is host-wide, and only the
-        # declaring uid or root can free a place in it, so without a share
-        # one user could take every place and leave the others unable to
-        # declare until root reset them. Root has no share: it can free any
-        # place. Replacing one's own declaration takes no new place.
-        connection.sendError(frame.header.requestId, diagnostic(
-            diagDenied, "uid " & $caller & " holds " &
-            $MaxDeclarationsPerUid & " growth declarations already, the " &
-            "most one user other than root may hold",
-            "reset declarations that are no longer needed " &
-            "(runquota expect-growth <command-id> --reset)"))
-        return
-      # DURABLE BEFORE THE ANSWER. A declaration is the persistent,
-      # auditable form of "this command will grow", so it is committed to
-      # the store on this request, not handed to the bounded writer queue
-      # that learned figures use (which drops its oldest row when full and
-      # loses what it holds if the daemon dies before a drain). Memory
-      # changes only after the store has: a write that fails is refused
-      # with its reason and the declaration in force stays as it was.
-      let now = nowUnixMillis()
-      # The uid holding the place now, if anyone: root replacing another
-      # user's declaration moves the place to root.
-      let previousUid = row.declaredByUid
-      if msg.action == egSet:
-        row.declaredCapBytes = msg.sizeBytes
-        row.declaredByUid = caller
-        row.declaredUnixMillis = now
-        row.updatedUnixMillis = now
-        let failure = writeEstimateNow(daemon.estimateStore, row)
-        if failure.len > 0:
-          connection.sendError(frame.header.requestId, diagnostic(diagDenied,
-              "the declaration was not recorded: " & failure,
-              "nothing changed; the declaration in force is the one before"))
-          return
-        if not existing:
-          inc daemon.declarationCount
-        if held:
-          daemon.noteDeclarationsHeld(previousUid, -1)
-        daemon.noteDeclarationsHeld(caller, 1)
-        daemon.estimates[key] = row
-      elif existing:
-        # A declaration row holds nothing but the declaration, so a reset
-        # deletes it rather than leaving a row of zeros behind.
-        let failure = deleteEstimateNow(daemon.estimateStore,
-          DeclarationScope, msg.commandStatsId)
-        if failure.len > 0:
-          connection.sendError(frame.header.requestId, diagnostic(diagDenied,
-              "the reset was not recorded: " & failure,
-              "nothing changed; the declaration is still in force"))
-          return
-        daemon.estimates.del(key)
-        dec daemon.declarationCount
-        if held:
-          daemon.noteDeclarationsHeld(previousUid, -1)
-    connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
-        encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
+    var change: GrowthChange
+    if daemon.planGrowth(connection, context, frame, change):
+      daemon.applyGrowth(connection, frame, change,
+        storeGrowth(daemon.estimateStore, change))
   of rqInspectionRequest:
     var msg: InspectionRequestMessage
     if not decodeInspectionRequest(frame.payload, msg):
@@ -11056,6 +11105,11 @@ type
       ## journal plans applied, and `ExportSince` (which sweeps the spool's
       ## unfinished files, so two at once would delete each other's).
       ## Never taken while `lock` is held, nor `lock` while it is.
+    growthLock: Lock
+      ## Serializes growth declarations over their check, their store write
+      ## and their entry into force, the middle one OUTSIDE `lock`: without
+      ## it two could take the last free place. Only changes of
+      ## declarations take it, always before `lock`, never while holding it.
     fleetPlanSerial: int64
       ## Under `lock`: the serial of the latest journal plan decided.
     fleetSpoolReady: string
@@ -12071,6 +12125,41 @@ proc handleFleetRequest(connection: var LocalConnection;
   else:
     discard
 
+proc changesGrowth(frame: RqspFrame): bool =
+  ## Whether the frame asks to make or clear a growth declaration.
+  var msg: ExpectGrowthMessage
+  frame.header.messageKind == rqExpectGrowth and
+    decodeExpectGrowth(frame.payload, msg) and msg.action != egQuery
+
+proc handleExpectGrowth(connection: var LocalConnection;
+                        context: var ConnectionContext; frame: RqspFrame) =
+  ## A change of a growth declaration, its store write outside the daemon
+  ## lock: that write may wait on whoever holds the store, and nothing else
+  ## on the host may wait behind it. Until it is recorded the declaration
+  ## before it stays in force.
+  acquire(sharedDaemon.growthLock)
+  try:
+    var change: GrowthChange
+    var store: EstimateStore
+    connection.collecting = true
+    acquire(sharedDaemon.lock)
+    let planned =
+      try:
+        store = sharedDaemon.daemon.estimateStore.writeHandle()
+        sharedDaemon.daemon.planGrowth(connection, context, frame, change)
+      finally:
+        release(sharedDaemon.lock)
+    if planned:
+      let failure = storeGrowth(store, change)
+      acquire(sharedDaemon.lock)
+      try:
+        sharedDaemon.daemon.applyGrowth(connection, frame, change, failure)
+      finally:
+        release(sharedDaemon.lock)
+  finally:
+    release(sharedDaemon.growthLock)
+  connection.writeCollected()
+
 proc handleShareConsent(connection: var LocalConnection;
                         context: var ConnectionContext; frame: RqspFrame) =
   ## `ShareConsent` (`runquota fleet share on|off`; docs/database.md,
@@ -12399,6 +12488,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           # pass. Only the snapshot of what it needs is taken under the
           # lock, so shipping never makes another request wait.
           handleFleetRequest(localConnection, context, frame)
+          continue
+        if frame.changesGrowth():
+          handleExpectGrowth(localConnection, context, frame)
           continue
         if frame.header.messageKind == rqShareConsent:
           handleShareConsent(localConnection, context, frame)
@@ -13347,6 +13439,7 @@ proc serve*(config: DaemonConfig): int =
     defer: releaseHeldTerm()
   initLock(sharedDaemon.lock)
   initLock(sharedDaemon.fleetLock)
+  initLock(sharedDaemon.growthLock)
   initConnectionQueue()
   # THE STORE IS NOT OPENED HERE. See `captureOpenerMain`.
   sharedDaemon.daemon = initDaemon(config, deferCapture = true)
@@ -13385,6 +13478,7 @@ proc serve*(config: DaemonConfig): int =
     stopObservationWriter()
     deinitLock(sharedDaemon.lock)
     deinitLock(sharedDaemon.fleetLock)
+    deinitLock(sharedDaemon.growthLock)
     deinitConnectionQueue()
     when defined(posix):
       releaseEndpointLock(lifetimeLock)
@@ -13800,6 +13894,7 @@ proc serve*(config: DaemonConfig): int =
         stopClassSockets()
       deinitLock(sharedDaemon.lock)
       deinitLock(sharedDaemon.fleetLock)
+      deinitLock(sharedDaemon.growthLock)
       deinitConnectionQueue()
       # THE LIFETIME LOCK GOES LAST: until here this process still holds the
       # endpoint's directory files, and a launcher that saw the lock free
