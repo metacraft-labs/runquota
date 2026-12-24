@@ -242,6 +242,11 @@ client exits. RunQuota reports this only if you ask
 RunQuota and failed loudly on a host without a daemon would be a tool nobody
 could adopt incrementally.
 
+One case is always said: `runquota run` with `--width`, `--cap`, `--mem` or
+`--expect-mem`. You asked for a limit, and without a daemon there is none, so
+one line on standard error says that the command runs without a lease. It
+still runs, with its own exit status.
+
 A daemon that is *there but cannot be used* is a different case and is always
 reported. When the endpoint exists and refuses the client (no permission on
 the socket, nothing listening on it, a failed ownership or mode check, or a

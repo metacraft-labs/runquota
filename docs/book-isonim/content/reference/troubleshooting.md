@@ -98,7 +98,9 @@ group exists but is not name-resolvable on this host, set
 
 There is no daemon, and RunQuota let the work through anyway. That is
 [standalone mode](/getting_started/concepts#standalone-mode) and it is
-deliberate. Set `RUNQUOTA_REPORT_STANDALONE=1` to be told each time it happens.
+deliberate. Set `RUNQUOTA_REPORT_STANDALONE=1` to have `runquota acquire` tell
+you each time it happens. `runquota run` tells you when you passed `--width`,
+`--cap`, `--mem` or `--expect-mem`, and always with `--verbose`.
 
 ## A launcher warns "cannot use the RunQuota daemon at ..."
 

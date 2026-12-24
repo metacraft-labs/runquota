@@ -54,7 +54,10 @@
 ## permission, nothing listening, a failed trust check, a refused Hello) is
 ## said in one warning line first, and with `RUNQUOTA_STRICT` set any failure
 ## to get a lease exits 1 without starting the command
-## (`runquota_client.unleasedFallback`).
+## (`runquota_client.unleasedFallback`). With no endpoint at all it is quiet,
+## except when a resource flag (`--width`, `--cap`, `--mem`, `--expect-mem`)
+## asked for a limit it cannot give: that is said in one line, and the
+## command still runs (`resourcesAsked`).
 ##
 ## BELOW ADMISSION (Linux). The command's tree is created in its session
 ## group's cgroup, whose `cpu.weight` follows the group's priority, or in the
@@ -137,6 +140,8 @@ type
     minWidth*: int
     preferredWidth*: int
       ## 0 until resolved: the default depends on the host.
+    widthGiven*: bool
+      ## `--width` was passed, whatever its value.
     memoryBytes*: uint64
     memoryGiven*: bool
       ## `--mem`: the lease's memory. Without it a host lease declares
@@ -271,6 +276,13 @@ proc parseWidthRange*(text: string; minWidth, preferredWidth: var int):
   if right.len > 0 and not number(right, preferredWidth): return false
   preferredWidth == 0 or preferredWidth >= minWidth
 
+proc resourcesAsked*(options: RunOptions): bool =
+  ## Whether the caller asked for a limit or a reservation, so that running
+  ## without a lease is not what it counts on. The stats key, adapter, lane
+  ## and I/O class do not count: they name or place the work.
+  options.widthGiven or options.cap or options.memoryGiven or
+    options.expectedMemoryBytes > 0'u64
+
 proc parseRunArgs*(args: seq[string]; options: var RunOptions;
                    error: var string): bool =
   options = RunOptions(minWidth: 1)
@@ -285,6 +297,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
         error = "--width takes N or MIN:PREF with whole numbers from 1 " &
           "(MIN <= PREF)"
         return false
+      options.widthGiven = true
       i += 2
     of "--mem":
       if i + 1 >= args.len or
@@ -645,6 +658,12 @@ proc runRun*(args: seq[string];
     elif options.verbose:
       stderr.writeLine("runquota run: no daemon reached (" &
         failureReason(failure) & "); running the command unchanged")
+    elif options.resourcesAsked():
+      # No endpoint at all, the one failure `unleasedFallback` is quiet
+      # about, but this caller asked for a limit it does not get.
+      stderr.writeLine("runquota run: no RunQuota daemon at " &
+        failure.endpoint & "; running the command without a lease. Set " &
+        StrictEnvVar & "=1 to refuse instead.")
     if not fallback.run:
       return StrictRefusalExitCode
     if options.cap:
