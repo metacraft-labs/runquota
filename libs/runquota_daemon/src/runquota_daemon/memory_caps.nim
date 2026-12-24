@@ -325,6 +325,18 @@ proc keepMemoryKill(finishes: var seq[MemoryFinish]; kill: MemoryFinish) =
       finishes = kept
       return
 
+proc jobLeftItsCgroup*(finish: LeaseFinishedMessage): bool =
+  ## Whether a finish shows that the command ran, at least in part, outside
+  ## the cgroup its launcher measured: one process alone was larger
+  ## (`ru_maxrss`) than the whole cgroup's peak. A command that moves itself
+  ## to another cgroup does that (`systemd-run --scope`): its processes are
+  ## still the launcher's descendants, and their memory is charged elsewhere.
+  finish.memoryCap.present and
+    finish.memoryCap.peakSource == mpsCgroup and
+    finish.memoryCap.treePeakBytes > 0'u64 and
+    finish.totals.known and
+    finish.totals.maxRssBytes > finish.memoryCap.treePeakBytes
+
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
                       nowMillis: uint64; sessionName = ""): bool =
@@ -339,7 +351,11 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    succeeded, failed by exit status, crashed, or ran on past a
   ##    warning) adds its peak to the row's window of the last
   ##    `PeakWindowSize`: the memory-cap block's tree peak when the block
-  ##    is present, else the observed peak. Successes and memory kills are
+  ##    is present, else the observed peak. A block that missed the command
+  ##    (`jobLeftItsCgroup`) gives way to the observed peak, the largest of
+  ##    all figures; otherwise the block's is taken even when tree sampling
+  ##    saw more, because a sum of resident sets counts a shared page once
+  ##    for each process. Successes and memory kills are
   ##    also recorded among the last `PeakWindowSize` finishes
   ##    (`recentFinishes`), a memory kill with its peak and its lease's
   ##    memory.
@@ -383,12 +399,16 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   row.updatedUnixMillis = nowMillis
   # The peak the cap's own mechanism measured, when the launcher sent one.
   let treePeak =
-    if capBlock.present and capBlock.treePeakBytes >
-        0'u64: capBlock.treePeakBytes
+    if capBlock.present and capBlock.treePeakBytes > 0'u64 and
+        not jobLeftItsCgroup(finish): capBlock.treePeakBytes
     else: observedPeakBytes
   if breach:
     row.lastBreachCapBytes = capBlock.capBytes
-    row.lastBreachPeakBytes = treePeak
+    # What passed the cap is what the cap's own mechanism measured.
+    row.lastBreachPeakBytes =
+      if capBlock.present and capBlock.treePeakBytes > 0'u64:
+        capBlock.treePeakBytes
+      else: observedPeakBytes
     row.lastBreachUnixMillis = nowMillis
   elif observedPeakBytes > 0'u64:
     row.recentPeakMemoryBytes = observedPeakBytes

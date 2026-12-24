@@ -6057,8 +6057,8 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
   ## block when it has one: that figure is the cap mechanism's own
   ## measurement of the whole tree (a cgroup's `memory.peak`, a job's peak
-  ## commit, the footprint walk's largest sum), and it is never smaller than
-  ## what sampling or `ru_maxrss` could see of the same tree.
+  ## commit, the footprint walk's largest sum). It is smaller than what
+  ## `ru_maxrss` saw when the command left that cgroup (`jobLeftItsCgroup`).
   if lease.commandStatsId.len == 0:
     return
   if not daemon.sessions.hasKey(lease.sessionId.value):
