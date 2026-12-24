@@ -100,14 +100,19 @@ type
     peakWindow*: seq[uint64]
       ## THE PEAK WINDOW: the tree peaks of the command's last
       ## `PeakWindowSize` finishes that ran to their own end
-      ## (`mfRanToEnd`), oldest first. Its second-largest entry, once it
+      ## (`mfRanToEnd`), oldest first. The peak of one that failed or
+      ## crashed is there only when it was above the corroborated peak: such
+      ## a run may raise the figures, never lower them. Its second-largest entry, once it
       ## holds three, is the corroborated peak that the admission figure
       ## and the learned cap are computed from
       ## (`runquota_daemon/memory_caps`). Empty for a row written before it
       ## existed, until that row's next finish.
     recentFinishes*: seq[MemoryFinish]
-      ## The command's last `PeakWindowSize` finishes of every kind, oldest
-      ## first: what the kill rule counts its memory kills among.
+      ## The command's last `PeakWindowSize` successes and memory kills,
+      ## oldest first: what the kill rule counts its memory kills among. A
+      ## run that failed or was stopped another way is not recorded, so it
+      ## never pushes a kill out (rows written before that rule may hold
+      ## `mfStopped` entries).
 
   EstimateStore* = ref object
     mode*: PersistenceMode

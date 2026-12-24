@@ -207,7 +207,10 @@ line before the command starts.
 The learned memory figure itself needs **corroboration**: it is 1.25 × the
 second-largest peak of the command's last 8 runs that ran to their own end,
 and exists once three are recorded, so a single run, however large, never
-sets it. It is recomputed after every run, and falls when the runs shrink.
+sets it. It is recomputed after every run, and falls when successful runs
+shrink. A run that fails, crashes or is stopped never lowers it: such a run
+may have ended before its real work. It can raise it, because memory it used
+was really needed.
 One out-of-memory kill is recorded and changes nothing; a second among the
 last 8 runs doubles the figure.
 

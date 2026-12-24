@@ -244,6 +244,19 @@ proc corroboratedPeakBytes*(row: LearnedEstimateRow): uint64 =
   ## The row's P (`corroboratedPeakBytes` over its `peakWindow`).
   corroboratedPeakBytes(row.peakWindow)
 
+proc memoryKillFigure(finishes: openArray[MemoryFinish]): uint64 =
+  ## What a command's memory kills raise its admission figure to: 2 × max(the
+  ## larger kill's peak, the memory the killed lease held) once at least two
+  ## of `finishes` are memory kills; 0 before.
+  var kills = 0
+  for finish in finishes:
+    if finish.kind == mfMemoryKill:
+      inc kills
+      result = max(result,
+        doubledFor(finish.peakBytes, finish.leaseMemoryBytes))
+  if kills < 2:
+    result = 0'u64
+
 proc corroboratedAdmissionBytes*(row: LearnedEstimateRow): uint64 =
   ## THE LEARNED ADMISSION FIGURE (the row's conservative figure) under
   ## corroboration: 1.25 × P, or 0 when the row has no P. When at least two
@@ -252,16 +265,8 @@ proc corroboratedAdmissionBytes*(row: LearnedEstimateRow): uint64 =
   ## kill's peak, the memory the killed lease held). One kill alone is
   ## recorded and raises nothing: the host may have been short for reasons
   ## of its own, and a kill corroborated by another kill is evidence.
-  result = withQuarter(corroboratedPeakBytes(row))
-  var kills = 0
-  var killFigure = 0'u64
-  for finish in row.recentFinishes:
-    if finish.kind == mfMemoryKill:
-      inc kills
-      killFigure = max(killFigure,
-        doubledFor(finish.peakBytes, finish.leaseMemoryBytes))
-  if kills >= 2:
-    result = max(result, killFigure)
+  max(withQuarter(corroboratedPeakBytes(row)),
+    memoryKillFigure(row.recentFinishes))
 
 proc grantMemoryCapFor*(row: LearnedEstimateRow; declaredBytes, budgetBytes,
                         othersBytes: uint64; factorMilli: uint32;
@@ -302,6 +307,24 @@ proc keepNewest[T](items: var seq[T]; item: T) =
   while items.len > PeakWindowSize:
     items.delete(0)
 
+proc keepMemoryKill(finishes: var seq[MemoryFinish]; kill: MemoryFinish) =
+  ## Append a memory kill, keeping at most `PeakWindowSize` finishes: the
+  ## oldest one goes whose loss does not lower what the kills say
+  ## (`memoryKillFigure`). Usually that is simply the oldest; when the oldest
+  ## is a larger kill the figure rests on, a kill that says less must not
+  ## take its place. The search always ends: without `kill` itself the list
+  ## is the one it started from.
+  let before = memoryKillFigure(finishes)
+  finishes.add(kill)
+  if finishes.len <= PeakWindowSize:
+    return
+  for i in 0 ..< finishes.len:
+    var kept = finishes
+    kept.delete(i)
+    if memoryKillFigure(kept) >= before:
+      finishes = kept
+      return
+
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
                       nowMillis: uint64; sessionName = ""): bool =
@@ -316,17 +339,25 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    succeeded, failed by exit status, crashed, or ran on past a
   ##    warning) adds its peak to the row's window of the last
   ##    `PeakWindowSize`: the memory-cap block's tree peak when the block
-  ##    is present, else the observed peak. Every finish is also recorded
-  ##    among the last `PeakWindowSize` finishes (`recentFinishes`), a
-  ##    memory kill with its peak and its lease's memory.
+  ##    is present, else the observed peak. Successes and memory kills are
+  ##    also recorded among the last `PeakWindowSize` finishes
+  ##    (`recentFinishes`), a memory kill with its peak and its lease's
+  ##    memory.
   ## 2. THE ADMISSION FIGURE is recomputed on every finish
   ##    (`corroboratedAdmissionBytes`): 1.25 × P, the window's
   ##    second-largest peak once it holds three, and 0 without P. So it
   ##    falls when the command's runs shrink, and an outlier never raises
   ##    it. Two memory kills among the recent finishes raise it to 2 ×
   ##    max(the larger kill's peak, the lease's memory); one does not.
-  ##    A row learned before the window has none until this finish, which
-  ##    recomputes its figure under these rules.
+  ##    A row learned before the window keeps its old figure until its
+  ##    next success, which recomputes it under these rules.
+  ##    ONLY A SUCCESS LOWERS IT. A run that failed or crashed may have
+  ##    stopped before its real work, so its small peak says nothing; a
+  ##    large one was really used. Its peak therefore enters the window only
+  ##    when it is above P (there it can only raise P), and a finish that is
+  ##    neither a success nor a memory kill does not count among the recent
+  ##    finishes, where it would push an older kill out. A memory kill
+  ##    never replaces a larger one the figure rests on (`keepMemoryKill`).
   ## 3. A BREACH IS RECORDED: a cap-exceeded finish, or a block flagged
   ##    `capReached` or `exceededAdvisory`, records the outcome and the
   ##    breach's cap, peak and time, so the report can say what was
@@ -361,18 +392,29 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     row.lastBreachUnixMillis = nowMillis
   elif observedPeakBytes > 0'u64:
     row.recentPeakMemoryBytes = observedPeakBytes
+  let succeededRun = finish.finish.kind == lfSucceeded
+  let figureBefore = row.conservativeMemoryBytes
   let kind = memoryFinishKind(finish)
   case kind
   of mfRanToEnd:
-    if treePeak > 0'u64:
+    # Above P, a peak can only raise P, whichever older one it pushes out:
+    # P or something larger stays in the window beside it. Without a P (0)
+    # every peak is above it, and there is nothing to lower.
+    if treePeak > 0'u64 and
+        (succeededRun or treePeak > corroboratedPeakBytes(row)):
       row.peakWindow.keepNewest(treePeak)
-    row.recentFinishes.keepNewest(MemoryFinish(kind: mfRanToEnd))
+    if succeededRun:
+      row.recentFinishes.keepNewest(MemoryFinish(kind: mfRanToEnd))
   of mfMemoryKill:
-    row.recentFinishes.keepNewest(MemoryFinish(kind: mfMemoryKill,
+    row.recentFinishes.keepMemoryKill(MemoryFinish(kind: mfMemoryKill,
       peakBytes: treePeak, leaseMemoryBytes: leaseMemoryBytes))
   of mfStopped:
-    row.recentFinishes.keepNewest(MemoryFinish(kind: mfStopped))
+    discard
   row.conservativeMemoryBytes = corroboratedAdmissionBytes(row)
+  if not succeededRun:
+    # An old row's figure has no window behind it to recompute it from.
+    row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
+      figureBefore)
   if measuredSuccess:
     if capBlock.treePeakBytes > row.maxObservedPeakBytes:
       # where the new maximum came from (CapProvenanceMinor)

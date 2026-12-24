@@ -742,24 +742,29 @@ of the command and is not kept there. The command's **corroborated peak**
 it takes two runs at a level to set it, so one outlier never does. With 8
 peaks *P* is about the 88th percentile; with 3, the middle one.
 
+**Only a successful run lowers a figure.** A run that fails or crashes may
+have ended before its real work, so its peak is kept only when it is above
+*P*: it can raise the figures and never lowers them. A run that was stopped
+for another reason, such as a timeout, does not count among the last 8 runs.
+
 - The cap is computed from *P*, as in the table. A command with fewer than
   three such runs has no learned cap.
 - The memory admission reserves for the command, when the request supplies
   neither an estimate nor an expected peak, is 1.25 × *P*, recomputed after
-  every run. It falls when the command's runs get smaller, and a command
+  every run. It falls when the command's successful runs get smaller, and a command
   with no *P* is admitted at its request, as a new one is.
 - One out-of-memory kill, or one kill at the memory free when the run
   started (below), is recorded and changes nothing: the host may have been
   short for reasons of its own. When two of the command's last 8 runs ended
   that way, admission reserves at least twice the larger of the killed
-  peak and the memory the killed lease held, until the kills are no longer
-  among the last 8 runs.
+  peak and the memory the killed lease held, until enough successful runs
+  have followed that the kills are no longer among the last 8.
 
 The largest successful peak *M* is still recorded and shown by
 `runquota expect-growth`; it no longer sets the cap. `runquota estimates
 --json` shows each command's `corroborated_peak_bytes`, its `peak_window`
 (oldest first) and its `recent_finishes`. A command learned before this
-release keeps its admission figure until its next run, which recomputes it,
+release keeps its admission figure until its next successful run, which recomputes it,
 and has no learned cap until three runs are recorded.
 
 A run that exceeds its cap is reported: the launcher prints what the cap
