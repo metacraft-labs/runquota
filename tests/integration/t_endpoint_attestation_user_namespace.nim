@@ -379,6 +379,9 @@ else:
                 "runquota endpoint attest" in line and
                 "remove the setting where its isolation is not needed" in
                   line and
+                # Present first: `find` gives -1 for a phrase that is missing,
+                  # which would pass the order check.
+                "Attest the socket" in line and
                 line.find("Attest the socket") < line.find("remove the setting")
         whenNamespaces:
           let strict = runSplit(unmapped(client()), env)
