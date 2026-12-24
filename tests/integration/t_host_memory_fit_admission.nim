@@ -177,13 +177,29 @@ proc offer(session: var RunQuotaSession; id: uint64;
   doAssert decisions.len == 1
   decisions[0]
 
+const LongestRestBetweenPolledPassesMillis = 500
+  ## A poll runs an admission pass only when one is due: at most this long
+  ## after the last pass (`PollPassRestMaxMicros` of the daemon).
+
 proc pollFor(session: var RunQuotaSession; id: uint64): OfferedLease =
-  ## The decision for candidate `id` from one `GrantNext`, which runs an
-  ## admission pass. A candidate with no news this pass is still queued.
+  ## The decision for candidate `id` from one `GrantNext` that runs an
+  ## admission pass. These tests change the host's figures without the daemon
+  ## being told, so only a pass started by a poll sees them, and several
+  ## count the samples of ONE pass. Hence the wait, not a loop of polls. A
+  ## candidate with no news this pass is still queued.
+  sleep(LongestRestBetweenPolledPassesMillis + 10)
   for decision in session.pollNextGrant():
     if decision.clientCandidateId == id:
       return decision
   OfferedLease(clientCandidateId: id, queued: true)
+
+proc collectDecisions(session: var RunQuotaSession;
+                      decided: var Table[uint64, OfferedLease]) =
+  ## One poll in a loop that gathers several grants. The pause lets the next
+  ## pass become due: a loop without one can be over before that.
+  sleep(25)
+  for decision in session.pollNextGrant():
+    decided[decision.clientCandidateId] = decision
 
 proc pressure(client: var RunQuotaClient): JsonNode =
   parseJson(client.inspectionJson("pressure"))["pressure"]
@@ -542,8 +558,7 @@ when defined(linux):
       # Each GrantNext delivers at most one grant: collect them all.
       var decided: Table[uint64, OfferedLease]
       for _ in 0 ..< 40:
-        for decision in session.pollNextGrant():
-          decided[decision.clientCandidateId] = decision
+        session.collectDecisions(decided)
         if decided.len == 1 + lights.len: break
       var leases: seq[RunQuotaLease] = @[]
       for id in @[70'u64] & lights:
@@ -617,8 +632,7 @@ when defined(linux):
       writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
       var decided: Table[uint64, OfferedLease]
       for _ in 0 ..< 40:
-        for decision in session.pollNextGrant():
-          decided[decision.clientCandidateId] = decision
+        session.collectDecisions(decided)
         if decided.hasKey(91) and decided.hasKey(93): break
       check decided.hasKey(91)
       check decided.hasKey(93)
@@ -631,8 +645,7 @@ when defined(linux):
       # The second is still waiting; withdrawn so the next case starts clean.
       writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
       for _ in 0 ..< 40:
-        for decision in session.pollNextGrant():
-          decided[decision.clientCandidateId] = decision
+        session.collectDecisions(decided)
         if decided.hasKey(92): break
       if decided.hasKey(92):
         var d = decided[92]
