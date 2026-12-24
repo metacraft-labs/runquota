@@ -543,7 +543,11 @@ to you. Where it cannot (a container without systemd, a system service, or a
 --scope -p MemoryMax=...`), the default placement is simply off, and nothing
 is printed about it. Placing trees inside such a limited cgroup moves your
 own processes into a child of it, so only a host file that sets
-`cgroups = "on"`, or `RUNQUOTA_CGROUP_ROOT`, does that. A host file that
+`cgroups = "on"`, or `RUNQUOTA_CGROUP_ROOT`, does that. A `--cap` is then not
+enforced, and `run` says so: give the unit the limit itself (`systemd-run
+--user -p CPUQuota=400% ... runquota run --width 4 -- ...`), or start it with
+`-p Delegate=yes` **and** set `RUNQUOTA_CGROUP_ROOT` to your
+`runquota.slice`; delegation alone is not enough there. A host file that
 cannot be read leaves placement off. A host turns it
 off, or on explicitly, in its host file, which every user's `runquota`
 reads at each launch:

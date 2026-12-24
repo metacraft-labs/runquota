@@ -161,9 +161,21 @@ suite "placement under a caller's limits":
     delegatedDirs.setLen(0)
     let unknown = resolve(User & "/app.slice/run-2.scope", byDefault = true)
     check unknown.state == crsOff
-    check "not yet determined" in unknown.reason
     for answer in [quiet, unknown]:
       check not answer.usable
+      # THE REASON SAYS WHAT WORKS: a limit on the unit itself, or
+      # delegation TOGETHER WITH the variable that asks for it. Delegation
+      # alone changes nothing for a default, and no launch asks systemd
+      # there. Mutation: passing on the text of a launch that was asked to
+      # place, which promises both.
+      checkpoint answer.reason
+      check scope in answer.reason
+      check "memory.max=8589934592" in answer.reason
+      check "-p CPUQuota=" in answer.reason
+      check "-p Delegate=yes and set RUNQUOTA_CGROUP_ROOT=" & Mount & User &
+        "/runquota.slice" in answer.reason
+      check "asks systemd" notin answer.reason
+      check "not yet determined" notin answer.reason
     # The same cgroup with the switch the host file turns on: the holder
     # (once delegated), or a reported refusal, as before.
     delegatedDirs.add(scope)

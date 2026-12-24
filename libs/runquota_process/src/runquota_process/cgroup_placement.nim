@@ -193,6 +193,9 @@ type
       ## root; "" otherwise.
     holderLimit*: string
       ## L's limit, `<file>=<value>`, for the reasons that name it.
+    blockedBy*, blockedLimit*: string
+      ## For a refusal because the launcher's unit has a limit and is not
+      ## (known to be) delegated: that cgroup and its limit; "" otherwise.
     holderNote*: string
       ## Something about the holder a user should see although the tree is
       ## placed (systemd's answer could not be recorded), or "".
@@ -1268,7 +1271,8 @@ proc heldRoot(candidate: CgroupRoot; ownCgroup, agentScope,
         "under the limit")
   let verdict = delegated(unit, mayAsk, answer)
   if verdict != daYes:
-    return CgroupRoot(state: crsUnavailable,
+    return CgroupRoot(state: crsUnavailable, blockedBy: limited.dir,
+      blockedLimit: limited.limit,
       reason: "cgroup " & limited.dir & " has a limit (" & limited.limit &
         ") that a tree placed under " & candidate.path & " would leave, " &
         "and it is " & (if verdict == daUnknown: "not known to be " else: "not ") &
@@ -1333,12 +1337,23 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
       switchByDefault = false)
     if resolved.state == crsDefault and resolved.holder.len == 0:
       return resolved
+    # A caller's limited unit gets its own words, whether it is delegated
+    # or not: this launch did not ask systemd and delegation alone would
+    # change nothing for it, so the reason of a launch that was asked to
+    # place (`heldRoot`) would promise what does not happen.
+    let (unit, limit) =
+      if resolved.holder.len > 0: (resolved.holder, resolved.holderLimit)
+      else: (resolved.blockedBy, resolved.blockedLimit)
     let why =
-      if resolved.holder.len > 0:
-        "the launcher runs under the limited cgroup " & resolved.holder &
-          ", which a default never takes as its holder; set " &
-          "[enforcement] cgroups = \"on\" or " & CgroupRootEnvVar &
-          " to place inside it"
+      if unit.len > 0:
+        "the launcher runs under the limited cgroup " & unit & " (" &
+          limit & "), which a default never takes as its " &
+          "holder; the tree stays in it, under that limit and with none of " &
+          "its own. To hold the tree to a CPU width, limit the unit itself: " &
+          "systemd-run -p CPUQuota=<width x 100>%. To have RunQuota place " &
+          "the tree inside the unit, start it with -p Delegate=yes and set " &
+          CgroupRootEnvVar & "=" & defaultRootFor(parseOwnCgroup(
+            procSelfCgroup), uid)
       else: resolved.reason
     return CgroupRoot(state: crsOff, reason: "off: on by default only " &
       "where this host can place trees under runquota.slice, and here it " &
