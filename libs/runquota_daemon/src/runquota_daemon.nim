@@ -1578,6 +1578,8 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
     inc daemon.activeLeaseCount
     if lease.purpose == leasePurposeBenchmark:
       inc daemon.activeBenchmarkCount
+      # It is queued no more: the pass looks for the next one again.
+      daemon.memoryPass.benchmarkKnown = false
     if lease.groupKey.len > 0 and daemon.sessionGroups.hasKey(lease.groupKey):
       daemon.sessionGroups[lease.groupKey].changeHeldCpu(int64(cpuDelta))
   else:
@@ -1615,6 +1617,9 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
         daemon.classUsage[lease.className] = held
     if daemon.activeLeaseCount > 0'u32:
       dec daemon.activeLeaseCount
+    # Capacity came back: should the caller run no pass, the next poll does,
+    # without waiting for its interval (`pollPassDue`).
+    daemon.pollPassDueMicros = 0'i64
     # The group was working until now: its idle time starts here.
     daemon.capacity.touchGroup(lease.groupKey, monoMillis())
     # What the group held, for how long, counted when it stops holding it.
@@ -1651,6 +1656,9 @@ proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
   if charge == old or not lease.state.isResourceActive or
       lease.parentLeaseId != 0'u64:
     return
+  if charge < old:
+    # As for a release (`applyLeaseResourceUsage`).
+    daemon.pollPassDueMicros = 0'i64
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return
@@ -1844,6 +1852,12 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   var lease = daemon.leases[id]
   if lease.state.isResourceActive:
     daemon.applyLeaseResourceUsage(lease, false)
+  if lease.purpose == leasePurposeBenchmark:
+    daemon.memoryPass.benchmarkKnown = false
+  # WHATEVER WAITED FOR THIS ROW MAY BE POSSIBLE NOW: its capacity, its slot
+  # in the lease file, or its place as the queued benchmark. The handlers run
+  # a pass themselves; one that did not leaves it to the next poll, at once.
+  daemon.pollPassDueMicros = 0'i64
   daemon.freeFileSlot(lease)
   daemon.leases.del(id)
   daemon.observationLostLeases.excl(id)
@@ -3096,13 +3110,18 @@ proc fitMemoryWidth(daemon: var RunQuotaDaemon; id: uint64;
   true
 
 proc earliestQueuedBenchmarkId(daemon: RunQuotaDaemon): uint64 =
+  ## The queued benchmark that is next, or 0. It walks every lease, so an
+  ## admission pass finds it once (`HostMemoryPass.benchmarkId`) and not once
+  ## for each queued request. `values`, not `pairs`: `pairs` copies each row.
+  if daemon.memoryPass.active and daemon.memoryPass.benchmarkKnown:
+    return daemon.memoryPass.benchmarkId
   var bestPriority = high(int)
   var bestOrder = high(uint64)
-  for id, lease in daemon.leases.pairs:
+  for lease in daemon.leases.values:
     if lease.state == leaseStateQueued and lease.purpose == leasePurposeBenchmark:
       let rank = priorityRank(lease.priority)
       if rank < bestPriority or (rank == bestPriority and lease.queueOrder < bestOrder):
-        result = id
+        result = lease.id.value
         bestPriority = rank
         bestOrder = lease.queueOrder
 
@@ -7343,10 +7362,10 @@ proc reapLostLeases(daemon: var RunQuotaDaemon): int =
   ## The cost is one liveness probe per lost lease per decision, and a host
   ## whose clients exit cleanly has no lost leases to probe.
   var dead: seq[uint64] = @[]
-  for key, lease in daemon.leases.pairs:
+  for lease in daemon.leases.values:
     if lease.state == leaseStateSupervisorLost and
         lease.lostChildVerdict.childGone:
-      dead.add(key)
+      dead.add(lease.id.value)
   for id in dead:
     daemon.removeLeaseFromTable(id)
   daemon.lostLeasesReaped += uint64(dead.len)
@@ -8244,6 +8263,45 @@ proc noteGateTimerGrant(daemon: var RunQuotaDaemon; id: uint64; now: int64) =
   inc daemon.gateTimerGrants
   daemon.leases[id].grantedOnGateTimer = true
 
+const
+  PollPassIntervalMicros* = 50_000'i64
+    ## The least time between a pass and the next one a poll runs: what one
+    ## client waits between two of its polls.
+  PollPassRestFactor* = 4'i64
+    ## And at least this many times what the pass took, so passes run for
+    ## polls hold the daemon's lock at most a fifth of the time,
+  PollPassRestMaxMicros* = 500_000'i64
+    ## but never longer than this, so a slow pass cannot put off what only
+    ## time makes possible.
+
+proc pollPassDue*(daemon: RunQuotaDaemon): bool =
+  ## Whether a waiting client's poll (`GrantNext`) runs an admission pass.
+  ##
+  ## A pass costs more the longer the queue is, and each queued client polls
+  ## 20 times a second. When every poll ran a pass, 160 queued clients kept
+  ## the daemon's one lock busy for good, and every other request, a
+  ## `status` too, waited seconds for it.
+  ##
+  ## WHAT THIS MAY DELAY, AND WHAT NOT. Whatever changes the ledger, the
+  ## queue or the configuration (an offer, a finish, a release, a resize, a
+  ## reload, a client that went away) runs a pass itself, at once, whatever
+  ## this answers. Polls are for what changes with TIME alone: a request that
+  ## becomes starved, a gate that opens or whose timer runs out, the host's
+  ## load and memory, a lost lease whose child has ended, a bound that ends.
+  ## Those wait at most `PollPassRestMaxMicros` more, and the first poll of
+  ## ANY client after the interval runs the pass for all of them.
+  monoMicros() >= daemon.pollPassDueMicros
+
+proc notePassEnd(daemon: var RunQuotaDaemon; beganMicros: int64;
+                 stoppedEarly: bool) =
+  ## A pass ended. `stoppedEarly`: at its decision limit, so what it did not
+  ## reach may fit, and the next poll continues at once.
+  let now = monoMicros()
+  daemon.pollPassDueMicros =
+    if stoppedEarly: 0'i64
+    else: now + clamp(PollPassRestFactor * (now - beganMicros),
+      PollPassIntervalMicros, PollPassRestMaxMicros)
+
 proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
                           maxDecisions: uint32): seq[uint64] =
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
@@ -8252,7 +8310,11 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.memoryPass = HostMemoryPass(active: true,
     startGrantSeq: daemon.totalGranted)
   inc daemon.passesRun
-  defer: daemon.memoryPass.active = false
+  let beganMicros = monoMicros()
+  var stoppedEarly = false
+  defer:
+    daemon.memoryPass.active = false
+    daemon.notePassEnd(beganMicros, stoppedEarly)
   # WHAT THE HOST-LOAD CEILING HELD IN THIS PASS, reported as the last
   # pass's once it ends, however it ends.
   daemon.loadHeldIds.clear()
@@ -8265,6 +8327,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
+  daemon.memoryPass.benchmarkId = daemon.earliestQueuedBenchmarkId()
+  daemon.memoryPass.benchmarkKnown = true
   # A LEASE FILE THIS DAEMON CANNOT READ STOPS EVERY GRANT: what it records
   # may be capacity still in use. Each decision asks whether the file has
   # been removed (the administrator's way out), and grants again once it is.
@@ -8622,6 +8686,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   if promoted >= maxDecisions:
     # The pass stopped early; what it did not reach may be waiting too.
     waiting = true
+    stoppedEarly = true
   if daemon.backfillHeldId != 0'u64 and
       (daemon.backfillHeldId notin daemon.leases or
        daemon.leases[daemon.backfillHeldId].state != leaseStateQueued):
@@ -8644,11 +8709,9 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     daemon.memoryTotalShrunk = false
     daemon.denyQueuedThatCannotFit("the host's total memory is now " &
       humanBytes(daemon.hostMemoryTotalBytes), onlyHostMemory = true)
-  for id, lease in daemon.leases.pairs:
+  for lease in daemon.leases.mvalues:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
-      var updated = lease
-      updated.queueDiagnostic = daemon.waitingDiagnostic(lease)
-      daemon.leases[id] = updated
+      lease.queueDiagnostic = daemon.waitingDiagnostic(lease)
 
 proc runRequestedPasses(daemon: var RunQuotaDaemon;
                         maxDecisions: uint32 = high(uint32);
@@ -9092,16 +9155,16 @@ proc grantNextDecisions*(daemon: var RunQuotaDaemon;
   ## decided for this session's queued leases (`reloadHostConfig`) go out
   ## first: they are final, and a client waiting on one of them has nothing
   ## else to wait for. Then at most one grant not yet delivered.
-  discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+  if daemon.pollPassDue():
+    discard daemon.tryPromoteQueued(
+      defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
   if daemon.pendingDenials.hasKey(sessionId.value):
     result = daemon.pendingDenials[sessionId.value]
     daemon.pendingDenials.del(sessionId.value)
-  for id, row in daemon.leases.pairs:
-    if row.sessionId.value == sessionId.value and
-        row.state == leaseStateGranted and not row.delivered:
-      var lease = row
+  for lease in daemon.leases.mvalues:
+    if lease.sessionId.value == sessionId.value and
+        lease.state == leaseStateGranted and not lease.delivered:
       lease.delivered = true
-      daemon.leases[id] = lease
       result.add(lease.leaseDecision(leaseDecisionGranted))
       break
 

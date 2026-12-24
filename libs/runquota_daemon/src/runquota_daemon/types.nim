@@ -866,6 +866,11 @@ type
     ## two heavy requests into the same free memory.
     active*: bool
       ## Inside `tryPromoteQueued`. Outside a pass every judgement samples.
+    benchmarkKnown*: bool
+    benchmarkId*: uint64
+      ## The queued benchmark every other request waits for (0: none), found
+      ## once for the pass. Not known outside a pass, and no more once the
+      ## pass granted a benchmark.
     sampled*: bool
     sample*: HostAvailableMemorySample
     grantedBytes*: uint64
@@ -1239,6 +1244,10 @@ type
       ## end of the pass.
     passesRun*: uint64
       ## Admission passes run since start (`tryPromoteQueuedOnce`).
+    pollPassDueMicros*: int64
+      ## From when on (monotonic) a waiting client's poll runs an admission
+      ## pass of its own (`pollPassDue`). 0: at once, because the last pass
+      ## stopped at its decision limit.
     passesAbandoned*: uint64
       ## Times `runRequestedPasses` stopped with a pass still requested;
       ## reported in `status --json` and the metrics file.
