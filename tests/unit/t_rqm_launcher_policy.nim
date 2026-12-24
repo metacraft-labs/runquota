@@ -368,7 +368,24 @@ suite "memoryCapReport":
       "runquota: stopped at the memory free when it started: make (command id make-all)\n" &
       "  cap 6.5 GiB = the host budget 16.0 GiB minus 9.5 GiB granted to other work;\n" &
       "  no successful run of this command is recorded yet, so it had no learned\n" &
-      "  cap. This is not a regression. The next run waits for more free memory.\n"
+      "  cap. This is not a regression. The next run waits for more free memory.\n" &
+      "  Declare its memory until it has a successful run: runquota run --expect-mem 13GiB (twice the 6.5 GiB it reached; use its real peak plus a quarter if you know it).\n"
+
+  test "the figure a kill asks to declare is typeable and never low":
+    # Mutation: rounding down, or printing the byte count.
+    check expectMemFigure(1'u64) == "64MiB"
+    check expectMemFigure(13'u64 * GiB) == "13GiB"
+    check expectMemFigure(1300'u64 * MiB) == "1344MiB"
+    check expectMemFigure(615'u64 * MiB + 1'u64) == "640MiB"
+
+  test "a budget cap that only warned asks for no declaration":
+    let grant = GrantMemoryCap(known: true, capBytes: 6656'u64 * MiB,
+      basis: mcbBudget, factorMilli: 2_000'u32, budgetBytes: 16'u64 * GiB)
+    let report = memoryCapReport("make", "make-all", grant, FinishMemoryCap(
+      present: true, capBytes: 6656'u64 * MiB, basis: mcbBudget,
+      treePeakBytes: 7000'u64 * MiB, exceededAdvisory: true), killed = false)
+    checkpoint report
+    check "--expect-mem" notin report
 
   test "a budget cap over a recorded peak does not say nothing is recorded":
     # A state-dependent lease, or one whose row is not yet armed, is capped
@@ -386,7 +403,8 @@ suite "memoryCapReport":
       "  cap 6.5 GiB = the host budget 16.0 GiB minus 9.5 GiB granted to other work;\n" &
       "  its largest successful peak, 25.0 MiB, set no cap for it (too few runs\n" &
       "  recorded, or its peak depends on state outside the command).\n" &
-      "  This is not a regression. The next run waits for more free memory.\n"
+      "  This is not a regression. The next run waits for more free memory.\n" &
+      "  Declare its memory until it has a successful run: runquota run --expect-mem 13GiB (twice the 6.5 GiB it reached; use its real peak plus a quarter if you know it).\n"
 
   test "a learned cap the floor raised says so, not 2 × the peak":
     # The floor is tested against P, which the cap is computed from, not
