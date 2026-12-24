@@ -44,8 +44,22 @@ Cases:
 | `reprobuild-64` (default) | `benchmarks/fixtures/reprobuild-64-actions`: 64 independent CPU-bound actions, Reprobuild in-process, against the arm's daemon | implemented; needs a `reprobuild` engine built against this checkout (`REPRO_ENGINE`, see `scripts/run-overhead-gate.sh`) |
 | `run-64` | the same 64 actions, each started by its own `runquota run --width 1` and queued by the arm's daemon | implemented; the case for `--switch=cgroups` (below) |
 | `fleet-ship` | `run-64`'s workload, with capture on in both arms and shipping to the fleet store in the ON arm only (below) | implemented, Linux and macOS; `scripts/run-overhead-gate.sh fleet-ship` |
-| `cargo-jobserver` | a wide cargo test under `runquota jobserver` | unavailable until `runquota jobserver` exists; exits 4 |
+| `cargo-jobserver` | a wide cargo test under `runquota jobserver`: 16 independent crates that use the standard library alone, built and tested from an empty target directory every round, cargo's jobs taken from the bridge's tokens (`--cpu-milli` / 1000 slots) | implemented, Linux and macOS; every round must show that cargo took its tokens from that jobserver and from nowhere else (below); `scripts/run-overhead-gate.sh cargo-jobserver` |
 | `synthetic` | the gate's own instrument check: fixed CPU burns, with `--inject-percent` and a periodic `--disturbance-percent` | used by `tests/integration/t_overhead_gate_detects_overhead.nim` |
+
+**cargo under the jobserver (`cargo-jobserver`).** The gate's own binary
+is cargo's `RUSTC_WRAPPER` in both arms: it runs the real rustc and logs
+when each real compile starts and ends. A round is a measurement only when
+the bridge granted W >= 2 slots and served W - 1 tokens, every token came
+back, every expected compile ran, and the compiles overlapped (at least 2
+at once, so cargo took a token) without exceeding W (so it took job slots
+from nowhere else). Otherwise the run ends with exit 5. Before the first
+round, the same build with the jobserver removed from cargo's environment
+and `-j 16` must show more than W compiles at once, or the case is refused
+(exit 4): a witness that cannot see over-subscription would make the upper
+bound vacuous. The wrapper does not sleep, so it adds no wall time that
+would dilute the overhead. The test phase runs each test binary on one
+thread (`RUST_TEST_THREADS=1`).
 
 **Shipping to the fleet store (`fleet-ship`).** The ship journal's appends
 run in the daemon writer's transaction and the export runs in the daemon;

@@ -152,9 +152,13 @@
 ##   (`fleetShipConfigProblem`): two arms that both journal, or neither,
 ##   would pass vacuously. A cost over the budget is a defect in shipping to
 ##   find and fix, not a reason to turn it off.
-## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Not
-##   available until `runquota jobserver` exists; the case refuses with exit
-##   status 4 rather than passing.
+## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Each
+##   round builds and tests, from an empty target directory, 16 independent
+##   crates that use the standard library alone, with cargo's jobs taken
+##   from the bridge's tokens (`--cpu-milli` / 1000 slots). Every round must
+##   show that cargo took its tokens from that jobserver and from nowhere
+##   else, and the configuration check shows first that the witness can see
+##   a cargo that does not (the case's own header, `cargoCase`).
 ## * `synthetic`: the gate's own instrument check. Each run is a child that
 ##   burns a fixed number of iterations, with an optional injected overhead
 ##   in the ON arm and an optional periodic disturbance standing in for a
@@ -183,6 +187,7 @@
 ## same file. An arm's `extraArgs` come later and win.
 
 import std/[algorithm, cpuinfo, json, locks, monotimes, options, os, strutils, tempfiles, times]
+import std/osproc except Process, countProcessors
 
 when defined(posix):
   # `std/posix` on a non-POSIX target falls back to `posix_other` (its
@@ -272,6 +277,9 @@ type
     memoryBytes*: uint64
     keepScratch*: bool
     # fleet-ship
+    cargoBin*: string
+      ## `--cargo` (`cargo-jobserver`): the cargo to run; "" takes the first
+      ## on PATH that is not Reprobuild's recording shim (`findRealCargo`).
     shipCadenceSeconds*: float
       ## `--fleet-ship-cadence`: the shipper's period, in seconds of the ON
       ## arm's run time (`FleetShipDefaultCadenceSeconds`). A test shortens
@@ -2490,6 +2498,425 @@ proc fleetShipCase*(cfg: GateConfig; scratch: string): GateCase =
   handedBack = true
 
 # ---------------------------------------------------------------------------
+# cargo-jobserver case
+# ---------------------------------------------------------------------------
+#
+# The requirement's second workload: a wide cargo test under `runquota
+# jobserver`. Every round builds and tests, from an empty target directory, a
+# workspace of `cargoCrateCount` independent crates that use the standard
+# library alone (`writeCargoWorkspace`: no dependency, no registry, cargo
+# `--offline` with a `CARGO_HOME` of the arm's own). cargo is a jobserver
+# client: the bridge serves it the lease's slots as tokens, and the arm's
+# measurement switches reach the bridge, the launching client, as they reach
+# `runquota run` in run-64.
+#
+# CARGO REALLY TOOK ITS TOKENS FROM THE JOBSERVER, in every round, or the
+# round is not a measurement (exit 5). The gate's own binary is cargo's
+# `RUSTC_WRAPPER` (`serveRustcWrapper`, the same in both arms): it runs the
+# real rustc with the real arguments and logs, on the system-wide monotonic
+# clock, when each real compile starts and ends. From that log and the
+# bridge's `--verbose` lines (`cargoRoundProblem`), a round must show:
+#   - the bridge's grant: width W >= 2 and W - 1 tokens served;
+#   - every token back at the end ("returned T of T");
+#   - every expected compile run;
+#   - at most W compiles at once: no more than the lease, so cargo took no
+#     job slot from anywhere but this jobserver;
+#   - at least 2 at once: cargo ran a job beyond its implicit token, which
+#     it can only do by taking a token.
+# The width cap alone would pass a cargo that ignored the jobserver and ran
+# one job at a time, and concurrency alone would pass a cargo that ran its
+# own `-j`. The two bounds together leave only the jobserver.
+#
+# THE WITNESS IS SHOWN TO SEE OVER-SUBSCRIPTION before the first round (the
+# configuration check): the same build with the jobserver removed from
+# cargo's environment and `-j cargoCrateCount` must log more than W
+# compiles at once. A witness that could never see more than W would make
+# the upper bound above vacuous; the case is refused instead (exit 4).
+#
+# No `sleep` in the wrapper: a sleep would add wall time and no CPU to both
+# arms and dilute the wall-time overhead the gate judges. The crates are
+# sized (`cargoFunctionsPerCrate`) so that their real compiles overlap.
+
+const
+  CargoJobserverCaseName* = "cargo-jobserver"
+  cargoCrateCount* = 16
+  cargoFunctionsPerCrate* = 2560
+    ## Sized for about 10 s per round at width 4, the order of
+    ## `reprobuild-64`'s rounds (arch, 2026-12-24, 32 CPUs): 160 functions
+    ## gave 1.7 s and 6 CPU-s a round, mostly cargo's own start-up; 960 gave
+    ## 4.4 s and 17 CPU-s.
+  cargoTestsPerCrate* = 4
+  RustcLogEnvVar* = "RUNQUOTA_GATE_RUSTC_LOG"
+    ## Set in cargo's environment only: the log `serveRustcWrapper` writes.
+  cargoDroppedEnv = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS",
+    "RUNQUOTA_JOBSERVER_FIFO", "RUNQUOTA_BRIDGE_LEASE", "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_JOBS",
+    "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME",
+    "CARGO_INCREMENTAL", "RUST_TEST_THREADS", "REPRO_CARGO_RECORD",
+    RustcLogEnvVar]
+    ## Anything from whoever started the gate that would hand cargo another
+    ## jobserver, another wrapper, another job count or another directory.
+
+proc cargoCrateSource*(crate, functions, tests: int): string =
+  ## One crate's `src/lib.rs`: `functions` integer functions, each a short
+  ## loop for the compiler to lower and optimise, and `tests` unit tests
+  ## that call every function once. Standard library only.
+  result = "#![allow(dead_code)]\n"
+  for i in 0 ..< functions:
+    result.add "pub fn f" & $i & "(x: u64) -> u64 {\n" &
+      "    let mut a = x ^ " & $(crate * 100_000 + i) & ";\n" &
+      "    for j in 0..(" & $(i mod 7 + 3) & "u64) {\n" &
+      "        a = a.rotate_left(" & $(i mod 31 + 1) &
+      ").wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(j);\n" &
+      "    }\n" &
+      "    a\n" &
+      "}\n"
+  result.add "\n#[cfg(test)]\nmod tests {\n    use super::*;\n"
+  for t in 0 ..< tests:
+    result.add "\n    #[test]\n    fn t" & $t & "() {\n" &
+      "        let mut s = " & $t & "u64;\n"
+    for i in countup(t, functions - 1, tests):
+      result.add "        s = s.wrapping_add(f" & $i & "(s));\n"
+    result.add "        std::hint::black_box(s);\n    }\n"
+  result.add "}\n"
+
+proc writeCargoWorkspace*(dir: string; crates = cargoCrateCount;
+                          functions = cargoFunctionsPerCrate;
+                          tests = cargoTestsPerCrate) =
+  ## The fixture: a workspace of `crates` independent library crates, none
+  ## with a dependency, so every crate's compile can run beside every other.
+  createDir(dir)
+  var members: seq[string] = @[]
+  for k in 0 ..< crates:
+    let name = "gate_c" & $k
+    members.add "\"" & name & "\""
+    createDir(dir / name / "src")
+    writeFile(dir / name / "Cargo.toml",
+      "[package]\nname = \"" & name & "\"\nversion = \"0.1.0\"\n" &
+      "edition = \"2021\"\npublish = false\n\n" &
+      "[lib]\npath = \"src/lib.rs\"\ndoctest = false\n\n[dependencies]\n")
+    writeFile(dir / name / "src" / "lib.rs",
+      cargoCrateSource(k, functions, tests))
+  writeFile(dir / "Cargo.toml", "[workspace]\nresolver = \"2\"\n" &
+    "members = [" & members.join(", ") & "]\n")
+
+proc isRealCompile*(rustcArgs: openArray[string]): bool =
+  ## A compile of a crate, not one of cargo's probes (`rustc -vV`, and the
+  ## target-information run, whose crate is named `___`).
+  for i in 0 ..< rustcArgs.len - 1:
+    if rustcArgs[i] == "--crate-name":
+      return rustcArgs[i + 1] != "___"
+  false
+
+proc appendRustcMark(log: string; mark: char) =
+  ## One short line in append mode: one `write`, so the lines of concurrent
+  ## compiles do not interleave.
+  let f = open(log, fmAppend)
+  try:
+    f.write(mark & " " & $getMonoTime().ticks & "\n")
+  finally:
+    f.close()
+
+proc serveRustcWrapper*(args: openArray[string]; status: var int): bool =
+  ## If invoked as cargo's `RUSTC_WRAPPER` (`RUNQUOTA_GATE_RUSTC_LOG` set,
+  ## and cargo's `<rustc> ARGS...` as the arguments), run the real rustc
+  ## with the real arguments, log `+ ticks` / `- ticks` around a real
+  ## compile, set `status` to rustc's exit status and return true.
+  let log = getEnv(RustcLogEnvVar)
+  if log.len == 0 or args.len == 0 or
+      not args[0].extractFilename.startsWith("rustc"):
+    return false
+  let compile = isRealCompile(args[1 .. ^1])
+  if compile:
+    appendRustcMark(log, '+')
+  let child = osproc.startProcess(args[0], args = args[1 .. ^1],
+    options = {poParentStreams, poUsePath})
+  status = child.waitForExit()
+  child.close()
+  if compile:
+    appendRustcMark(log, '-')
+  true
+
+proc rustcConcurrency*(logText: string): tuple[peak, jobs: int] =
+  ## The deepest overlap of the logged compiles. An end sorts before a start
+  ## on a tie, so back-to-back compiles do not count as overlapping.
+  var events: seq[(int64, int)] = @[]
+  for line in logText.splitLines():
+    let parts = line.splitWhitespace()
+    if parts.len != 2: continue
+    let stamp = try: parseBiggestInt(parts[1]) except ValueError: continue
+    if parts[0] == "+":
+      events.add((int64(stamp), 1))
+      inc result.jobs
+    elif parts[0] == "-":
+      events.add((int64(stamp), -1))
+  events.sort(proc (a, b: (int64, int)): int =
+    if a[0] != b[0]: cmp(a[0], b[0]) else: cmp(a[1], b[1]))
+  var depth = 0
+  for (_, delta) in events:
+    depth += delta
+    result.peak = max(result.peak, depth)
+
+type
+  BridgeTokens* = object
+    width*: int      ## the lease's width, 0 when the grant line is missing
+    served*: int     ## tokens served at the grant
+    returned*: int   ## tokens back at the end, -1 when the line is missing
+    returnedOf*: int
+
+proc bridgeTokens*(bridgeLog: string): BridgeTokens =
+  ## The bridge's `--verbose` lines: `runquota jobserver: lease ID width W,
+  ## S tokens at FIFO: COMMAND` and `runquota jobserver: returned R of S
+  ## tokens`.
+  result.returned = -1
+  for line in bridgeLog.splitLines():
+    const grant = "runquota jobserver: lease "
+    const back = "runquota jobserver: returned "
+    if line.startsWith(grant):
+      let words = line[grant.len .. ^1].splitWhitespace()
+      # ID width W, S tokens ...
+      if words.len >= 5 and words[1] == "width" and words[4].startsWith("tokens"):
+        try:
+          result.width = parseInt(words[2].strip(chars = {','}))
+          result.served = parseInt(words[3])
+        except ValueError:
+          discard
+    elif line.startsWith(back):
+      let words = line[back.len .. ^1].splitWhitespace()
+      # R of S tokens
+      if words.len >= 4 and words[1] == "of":
+        try:
+          result.returned = parseInt(words[0])
+          result.returnedOf = parseInt(words[2])
+        except ValueError:
+          discard
+
+proc cargoRoundProblem*(tokens: BridgeTokens; compiles: tuple[peak, jobs: int];
+                        expectedJobs: int): string =
+  ## "" when a round shows that cargo took its job slots from the bridge's
+  ## jobserver and from nowhere else (the case header); otherwise what is
+  ## missing.
+  if tokens.width < 2:
+    return "the bridge reported no grant of two or more slots (width " &
+      $tokens.width & "); a one-slot lease serves no token to take"
+  if tokens.served != tokens.width - 1:
+    return "the bridge served " & $tokens.served & " tokens for width " &
+      $tokens.width & ", not " & $(tokens.width - 1)
+  if tokens.returned < 0:
+    return "the bridge did not report its tokens returned"
+  if tokens.returned != tokens.returnedOf:
+    return "the bridge got " & $tokens.returned & " of " &
+      $tokens.returnedOf & " tokens back"
+  if compiles.jobs != expectedJobs:
+    return $compiles.jobs & " compiles logged, " & $expectedJobs & " expected"
+  if compiles.peak > tokens.width:
+    return $compiles.peak & " compiles ran at once under a " &
+      $tokens.width & "-slot lease: cargo took job slots from somewhere " &
+      "other than the bridge's jobserver"
+  if compiles.peak < 2:
+    return "at most one compile ran at a time: cargo never took a token " &
+      "from the bridge's jobserver"
+  ""
+
+proc cargoEnv*(base: openArray[string]; armDir, wrapper: string):
+    seq[string] =
+  ## cargo's environment in one arm: `base` (the arm's client environment)
+  ## without anything in `cargoDroppedEnv`, plus the wrapper, its log and
+  ## the arm's own cargo home and target directory.
+  for entry in base:
+    let eq = entry.find('=')
+    let key = if eq < 0: entry else: entry[0 ..< eq]
+    if key notin cargoDroppedEnv:
+      result.add(entry)
+  result.add("RUSTC_WRAPPER=" & wrapper)
+  result.add(RustcLogEnvVar & "=" & armDir / "rustc.log")
+  result.add("CARGO_HOME=" & armDir / "cargo-home")
+  result.add("CARGO_TARGET_DIR=" & armDir / "target")
+  result.add("CARGO_INCREMENTAL=0")
+  result.add("CARGO_TERM_COLOR=never")
+  # The test binaries run one after another (cargo's order) and each on
+  # one thread, so the test phase never runs wider than the lease either.
+  result.add("RUST_TEST_THREADS=1")
+  # Reprobuild's cargo shim, if one is reached, records nothing.
+  result.add("REPRO_CARGO_RECORD=0")
+
+proc findRealCargo*(): string =
+  ## The first `cargo` on PATH that is not Reprobuild's recording shim
+  ## (`libexec/repro-cargo-shim/cargo`, which the development shell puts
+  ## first on Linux): the gate measures cargo, not the shim.
+  for dir in getEnv("PATH").split(PathSep):
+    if dir.len == 0 or dir.extractFilename == "repro-cargo-shim":
+      continue
+    let candidate = dir / addFileExt("cargo", ExeExt)
+    if fileExists(candidate):
+      return candidate
+  ""
+
+proc toolVersion(tool: string): string =
+  try:
+    let (output, code) = osproc.execCmdEx(quoteShell(tool) & " --version")
+    if code == 0: output.strip() else: ""
+  except OSError:
+    ""
+
+proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
+  requirePosixFanOut(CargoJobserverCaseName)
+  for (label, path) in [("runquotad", cfg.daemonBin), ("runquota", cfg.cliBin)]:
+    if path.len == 0 or not fileExists(path):
+      raise newException(CaseUnavailable, "the " & label &
+        " binary is missing: '" & path & "'")
+  let cargo = if cfg.cargoBin.len > 0: cfg.cargoBin else: findRealCargo()
+  if cargo.len == 0 or not fileExists(cargo):
+    raise newException(CaseUnavailable, "no cargo (it is in the " &
+      "development shell; or name one with --cargo): '" & cargo & "'")
+  let rustcVersion = toolVersion("rustc")
+  if rustcVersion.len == 0:
+    raise newException(CaseUnavailable, "no rustc on PATH (it is in the " &
+      "development shell)")
+  let width = cfg.cpuMilli div 1000
+  if width < 2:
+    raise newException(ValueError, "--case=" & CargoJobserverCaseName &
+      " needs --cpu-milli of 2000 or more: a one-slot lease serves no " &
+      "token, and the case could not show that cargo takes one")
+  let wrapper = getAppFilename()
+  var daemons: array[Arm, PrivateDaemon]
+  # THE CASE OWNS WHAT IT SET UP UNTIL IT RETURNS (`run64Case`).
+  var handedBack = false
+  defer:
+    if not handedBack:
+      for arm in Arm:
+        stopDaemon(daemons[arm])
+  var reported = newJObject()
+  var switches: array[Arm, string]
+  var dirs: array[Arm, string]
+  var workspaces: array[Arm, string]
+  # FLEET SHIPPING IS ON ONLY WITH A [fleet] TABLE. Under `--measure=all`
+  # (or `--measure=fleet-ship`) an arm that takes it gets the fleet-ship
+  # case's host file (`fleetShipHostConfig`), or its daemon would report
+  # the switch off and the check below would refuse the arm.
+  let owner =
+    when defined(posix): $getuid()
+    else: ""
+  var hostConfigs: array[Arm, string]
+  for arm in Arm:
+    switches[arm] = armSwitchText(cfg, arm)
+    let wanted = armMeasurementSet(cfg, arm)
+    hostConfigs[arm] =
+      if measureFleetShip in wanted: fleetShipHostConfig(owner) else: ""
+    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+      hostConfigText = hostConfigs[arm])
+    reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm, wanted)
+    dirs[arm] = scratch / $arm
+    workspaces[arm] = dirs[arm] / "workspace"
+    writeCargoWorkspace(workspaces[arm])
+  proc armEnv(arm: Arm): seq[string] =
+    cargoEnv(runEnv(daemons[arm].socket, switches[arm], "off"), dirs[arm],
+      wrapper)
+  let argv = @[cfg.cliBin, "jobserver", "--width", $width, "--verbose",
+    "--", cargo, "test", "--offline", "--workspace"]
+  proc resetArm(arm: Arm) =
+    removeDir(dirs[arm] / "target")
+    removeFile(dirs[arm] / "rustc.log")
+  proc rustcLogText(arm: Arm): string =
+    let path = dirs[arm] / "rustc.log"
+    if fileExists(path): readFile(path) else: ""
+  # THE CONFIGURATION CHECK, before the first round.
+  # 1. The witness sees over-subscription: the jobserver removed from
+  #    cargo's environment, its own `-j cargoCrateCount`, no bridge.
+  let controlLog = dirs[armOff] / "negative-control.log"
+  resetArm(armOff)
+  let control = runMeasured(@[cargo, "test", "--offline", "--workspace",
+    "--no-run", "-j", $cargoCrateCount], armEnv(armOff), workspaces[armOff],
+    controlLog)
+  let controlCompiles = rustcConcurrency(rustcLogText(armOff))
+  if control.exitStatus != 0:
+    raise newException(CaseUnavailable, "cargo-jobserver configuration " &
+      "check: the negative control's build failed (exit " &
+      $control.exitStatus & "); log " & controlLog)
+  if controlCompiles.peak <= width:
+    raise newException(CaseUnavailable, "cargo-jobserver configuration " &
+      "check: with the jobserver removed and -j " & $cargoCrateCount &
+      ", the witness saw at most " & $controlCompiles.peak &
+      " compiles at once, not more than the lease's " & $width &
+      "; it could not tell a cargo that ignores the jobserver from one " &
+      "that takes its tokens, so the case would pass vacuously")
+  # 2. One unmeasured round per arm: it must pass the round's own check,
+  #    and it fixes the number of compiles a round runs.
+  var expectedJobs = -1
+  var probes = newJObject()
+  for arm in Arm:
+    resetArm(arm)
+    let log = dirs[arm] / "probe.log"
+    let probe = runMeasured(argv, armEnv(arm), workspaces[arm], log)
+    let compiles = rustcConcurrency(rustcLogText(arm))
+    let tokens = bridgeTokens(readFile(log))
+    if probe.exitStatus != 0:
+      raise newException(CaseUnavailable, "cargo-jobserver configuration " &
+        "check: the " & $arm & " arm's probe build exited " &
+        $probe.exitStatus & "; log " & log)
+    if expectedJobs < 0:
+      expectedJobs = compiles.jobs
+    let problem = cargoRoundProblem(tokens, compiles, expectedJobs)
+    if problem.len > 0:
+      raise newException(CaseUnavailable, "cargo-jobserver configuration " &
+        "check, the " & $arm & " arm's probe: " & problem & "; log " & log)
+    probes[$arm] = %*{"width": tokens.width, "tokens": tokens.served,
+      "compiles": compiles.jobs, "peak_compiles": compiles.peak,
+      "wall_seconds": probe.wallSeconds}
+  if expectedJobs < cargoCrateCount:
+    raise newException(CaseUnavailable, "cargo-jobserver configuration " &
+      "check: a round logs " & $expectedJobs & " compiles, fewer than the " &
+      $cargoCrateCount & " crates")
+  var peaks = newJObject()
+  for arm in Arm:
+    peaks[$arm] = newJArray()
+  result.name = CargoJobserverCaseName
+  result.run = proc (arm: Arm; round: int): RunCost =
+    resetArm(arm)
+    let log = dirs[arm] / "run.log"
+    let before = processCpuSeconds(daemons[arm].pid)
+    result = runMeasured(argv, armEnv(arm), workspaces[arm], log)
+    let after = settledDaemonCpuSeconds(daemons[arm].pid)
+    result.daemonCpuSeconds = after - before
+    result.cpuSeconds += result.daemonCpuSeconds
+    let compiles = rustcConcurrency(rustcLogText(arm))
+    let tokens = bridgeTokens(readFile(log))
+    var problem =
+      if result.exitStatus != 0: "the build exited " & $result.exitStatus
+      else: cargoRoundProblem(tokens, compiles, expectedJobs)
+    if problem.len > 0:
+      raise newException(OSError, "the " & $arm & " run (round " & $round &
+        "): " & problem & "; log " & log)
+    peaks[$arm].add(%compiles.peak)
+  result.stop = proc () =
+    for arm in Arm:
+      stopDaemon(daemons[arm])
+  result.details = %*{
+    "cli": cfg.cliBin,
+    "daemon": cfg.daemonBin,
+    "cargo": cargo,
+    "cargo_version": toolVersion(cargo),
+    "rustc_version": rustcVersion,
+    "crates": cargoCrateCount,
+    "functions_per_crate": cargoFunctionsPerCrate,
+    "tests_per_crate": cargoTestsPerCrate,
+    "dependencies": 0,
+    "width": width,
+    "compiles_per_round": expectedJobs,
+    "cpu_milli": cfg.cpuMilli,
+    "daemon_reported_measurements": reported,
+    "host_config": {"off": hostConfigs[armOff], "on": hostConfigs[armOn]},
+    "config_check": {
+      "negative_control": {"jobs_flag": cargoCrateCount,
+        "peak_compiles": controlCompiles.peak,
+        "compiles": controlCompiles.jobs},
+      "probes": probes},
+    "peak_compiles_per_round": peaks,
+  }
+  handedBack = true
+
+# ---------------------------------------------------------------------------
 # The loop
 # ---------------------------------------------------------------------------
 
@@ -2647,6 +3074,13 @@ runquota_overhead_gate --case=reprobuild-64|run-64|fleet-ship|cargo-jobserver|sy
     --fleet-ship-cadence=30  seconds of the ON arm's run time between the
                              shipper's wake-ups
 
+  cargo-jobserver (Linux, macOS): 16 std-only crates, `cargo test` under
+  `runquota jobserver --width (cpu-milli / 1000)`, from an empty target
+  directory every round
+    --daemon=PATH --cli=PATH --cpu-milli=4000 --memory-bytes=8589934592
+    --cargo=PATH     the cargo to run (default: the first on PATH that is
+                     not Reprobuild's recording shim)
+
   synthetic:
     --burn-iterations=N --inject-percent=0
     --disturbance-percent=0 --disturbance-every=25
@@ -2698,6 +3132,7 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     of "--disturbance-every": result.disturbanceEvery = parseInt(value)
     of "--inject-percent": result.injectPercent = parseFloat(value)
     of "--fleet-ship-cadence": result.shipCadenceSeconds = parseFloat(value)
+    of "--cargo": result.cargoBin = value
     else:
       raise newException(ValueError, "unknown argument: " & arg)
   if result.caseName.len == 0:
@@ -2739,14 +3174,7 @@ proc makeCase*(cfg: GateConfig; scratch: string): GateCase =
   of "reprobuild-64": reprobuildCase(cfg, scratch)
   of "run-64": run64Case(cfg, scratch)
   of FleetShipCaseName: fleetShipCase(cfg, scratch)
-  of "cargo-jobserver":
-    # NOT YET, AND NEVER A PASS. The requirement names a wide cargo test
-    # under `runquota jobserver`; until that command exists there is
-    # nothing to run, and a case that reported success here would let a
-    # gate pass on half its workload.
-    raise newException(CaseUnavailable, "the cargo case runs a wide " &
-      "cargo test under `runquota jobserver`, which does not exist yet; " &
-      "this case is not available until it does")
+  of CargoJobserverCaseName: cargoCase(cfg, scratch)
   else:
     raise newException(ValueError, "unknown case: " & cfg.caseName)
 
@@ -2825,6 +3253,11 @@ proc stopOrError(err: ref CatchableError): string =
 
 proc main(): int =
   let args = commandLineParams()
+  # cargo's RUSTC_WRAPPER in the cargo-jobserver case: before anything else,
+  # so a compile pays for nothing of the gate's own start-up.
+  var rustcStatus = 0
+  if serveRustcWrapper(args, rustcStatus):
+    return rustcStatus
   if serveSyntheticChild(args):
     return 0
   if serveRun64Child(args):

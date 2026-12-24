@@ -97,7 +97,15 @@ case "${case_name}" in
       "--cli=$(pwd)/build/bin/runquota")
     run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
     ;;
-  cargo-jobserver|synthetic)
+  cargo-jobserver)
+    # A wide cargo test (16 std-only crates) under `runquota jobserver`:
+    # cargo and rustc come from the development shell; the gate skips
+    # Reprobuild's recording cargo shim (or name one with --cargo=PATH).
+    args+=("--daemon=$(pwd)/build/bin/runquotad"
+      "--cli=$(pwd)/build/bin/runquota")
+    run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
+    ;;
+  synthetic)
     run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
     ;;
   *)
