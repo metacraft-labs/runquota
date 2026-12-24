@@ -133,13 +133,13 @@ suite "the expected peak sizes admission, with or without a learned figure":
       check daemon.estimates[estimateTableKey(sessionScope(session),
         "known")].conservativeMemoryBytes == 900'u64 * MiB
 
-  test "the xps-nixos push: --mem 12 admits at 12 GiB over a learned 23.72":
-    # xps-nixos, 2026-12-10: `heavy/git-push@agent-harbor` had learned
+  test "a push: --mem 12 admits at 12 GiB over a learned 23.72":
+    # Measured 2026-12-10: `heavy/git-push@agent-harbor` had learned
     # 25 473 648 640 bytes (1.25 x a failed run's pooled tree peak), so
     # every push waited for 25.7 GiB of host memory although heavy-slot
     # passed --mem 12. The learned figure is clamped to this daemon's
     # 16 GiB budget; the declaration still wins.
-    withDaemon("xps-push"):
+    withDaemon("push"):
       daemon.seedLearned(session, "heavy/git-push@agent-harbor",
         25_473_648_640'u64)
       var applied = false

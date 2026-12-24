@@ -288,7 +288,7 @@ builtins.genList (i: builtins.derivation {
     fixture.nixSocket = root / "nix.sock"
     let store = root / "store"
     # The store directory exists before any client names it: the darwin
-    # client (Nix 2.35.2 on m3) opens the `?store=` directory itself and
+    # client (Nix 2.35.2 on macOS) opens the `?store=` directory itself and
     # fails with "opening file ...: No such file or directory" when the
     # daemon has not created it yet. Linux clients do not, and the
     # directory is the one the daemon would create.

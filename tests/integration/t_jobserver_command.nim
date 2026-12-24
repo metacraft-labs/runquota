@@ -781,7 +781,7 @@ when defined(posix):
     ## The master is closed BEFORE the blocking wait. On macOS a session
     ## leader that exits with output still queued on its terminal waits in
     ## the tty close for that output to drain, and nothing reads the master
-    ## any more, so a wait with the master open never returns (seen on m3:
+    ## any more, so a wait with the master open never returns (seen on macOS:
     ## a SIGKILLed bash sat in state `E` for two hours). Closing the master
     ## hangs the terminal up and discards the queue; Linux discards it at
     ## exit anyway.
@@ -846,8 +846,8 @@ when defined(posix):
     ## the `state` column EMPTY for `/bin/sh`, `/bin/sleep` and the like
     ## (Apple platform binaries; presumably it lacks the entitlement
     ## `/bin/ps` has to read their task), while `ppid` still prints, so a
-    ## split of "state ppid" yields one field: measured on m3 (macOS
-    ## 26.5.1), `ps -o state=,ppid= -p <pid of /bin/sh>` gives "S  70878"
+    ## split of "state ppid" yields one field: measured on macOS
+    ## 26.5.1, `ps -o state=,ppid= -p <pid of /bin/sh>` gives "S  70878"
     ## from `/bin/ps` and "     70878" from the nixpkgs one.
 
   proc psColumn(pid: int; column: string): string =
@@ -1283,7 +1283,7 @@ when defined(posix):
       ## the last component of `ps -o comm=` elsewhere. Not `ucomm`
       ## (`p_comm`): macOS takes that from the file the path resolves to,
       ## and nixpkgs' coreutils there are symlinks to one `coreutils`
-      ## binary (measured on m3, macOS 26.5.1, with `/bin/ps`: `exec sleep`
+      ## binary (measured on macOS 26.5.1, with `/bin/ps`: `exec sleep`
       ## reads `ucomm` "coreutils", `comm` "sleep").
       when defined(linux):
         try:
@@ -1486,7 +1486,7 @@ when defined(posix):
       # the subshell gone, and only then touches the terminal. With a
       # `sleep 1` in its place, a loaded host could let the command end
       # before the test read its parent ("cannot read the command's
-      # parent", m3 at load 52-86). The bridge is held back from reporting
+      # parent", a macOS host at load 52-86). The bridge is held back from reporting
       # its command running for 4 s (`RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS`),
       # longer than the command used to live, so a timed wait fails here
       # on every host, loaded or not.
@@ -1584,7 +1584,7 @@ when defined(posix):
       # THE READ IS RETRIED. On macOS a read of the terminal that the
       # background stop (SIGTTIN) interrupted fails once the job is
       # continued, rather than being restarted as on Linux: measured on
-      # macOS 26.5.1 (m3), `sh -c 'read x </dev/tty'` started with & in an
+      # macOS 26.5.1, `sh -c 'read x </dev/tty'` started with & in an
       # interactive bash, then `fg`, ends with status 128 and reads nothing,
       # with and without the bridge. A tool that wants its input reads
       # again; a bounded loop does that, and is a no-op on Linux.

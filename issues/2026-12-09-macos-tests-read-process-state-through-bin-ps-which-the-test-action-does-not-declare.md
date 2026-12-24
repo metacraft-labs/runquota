@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | runquota `agents` @ `b199bdc4` plus the test fix that pins `/bin/ps` on macOS, on m3 (macOS 26.5.1, arm64), 2026-12-09 |
+| Observed in | runquota `agents` @ `b199bdc4` plus the test fix that pins `/bin/ps` on macOS, on macOS 26.5.1 (arm64), 2026-12-09 |
 | Area | `tests/integration/t_jobserver_command.nim`, `tests/support/child_watchdog.nim`, `libs/runquota_process/tests/t_memory_cap_macos.nim`; `repro.nim` test-action tool identities |
 | Expectation | A test action names every tool it runs, so its identity changes when the tool does. Process state a test asserts on is read in a way that cannot come back empty without the test noticing |
 | Kind | defect (test infrastructure) |
@@ -14,7 +14,7 @@
 
 On the macOS CI runners, PATH puts nixpkgs `procps` (`procps-1003.1-2008`, an adv_cmds-235 `ps`) ahead of
 `/bin`. For a live Apple platform binary such as `/bin/sh` or `/bin/sleep`, that `ps` prints the `state`
-column empty while it still prints `ppid`. Measured on m3 for a `/bin/sh` blocked opening a FIFO:
+column empty while it still prints `ppid`. Measured on macOS 26.5.1 for a `/bin/sh` blocked opening a FIFO:
 `/bin/ps -o state=,ppid=` printed `S    70878`, the nixpkgs one `     70878`. It still prints `Z` for
 zombies.
 

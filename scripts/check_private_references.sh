@@ -115,8 +115,8 @@ patterns=(
   'milestone|--not -e Apple.M[[:digit:]] --and --not -e immutable.after.write.\(OS-3\) --and|(^|[^[:alnum:]_])(M[0-9]+[a-z]?|OS-[0-9]+|SM-[0-9]+|MS-[0-9]+|MV[0-9]+|MP[0-9]+)([^[:alnum:]_]|$)'
   # Internal hosts, the people behind them, and the agents that work on
   # them. Name a host by its role instead: "a 32-core Linux CI host".
-  'host|-i|high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|(^|[^[:alnum:]_])(bare|gpu-server)-[0-9]+|home-pc|wincibare|win-hms|eli-pc|zahary'
-  'host||(^|[^[:alnum:]_/-])m4([^[:alnum:]_-]|$)'
+  'host|-i|high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|(^|[^[:alnum:]_])(bare|gpu-server)-[0-9]+|home-pc|(^|[^[:alnum:]_])xps(-[a-z0-9]+)?([^[:alnum:]_]|$)|wincibare|win-hms|eli-pc|zahary'
+  'host||(^|[^[:alnum:]_/-])m[34]([^[:alnum:]_-]|$)'
   'agent|-i|(^|[^[:alnum:]_])(rq-[a-z0-9]+-mgr|rq-memcap(-win|-mac)?|rq-daemon|agent-upgrades|cg5-edges)([^[:alnum:]_-]|$)'
 )
 
@@ -222,6 +222,8 @@ printf 'asks (SM%s7) for it\n' "$dash" >"$scratch/milestone-4.txt"
 printf 'the (MS%s2 shape)\n' "$dash" >"$scratch/milestone-5.txt"
 printf 'load 24 on nixos-ci%sbare-002\n' "$dash" >"$scratch/host-1.txt"
 printf 'the bare%s003 case\n' "$dash" >"$scratch/host-4.txt"
+printf 'measured on %s3) once\n' "m" >"$scratch/host-5.txt"
+printf 'the xps%snixos push\n' "$dash" >"$scratch/host-6.txt"
 printf 'on Darwin 25.5.0, %s4).\n' "m" >"$scratch/host-2.txt"
 printf 'under /Users/%s/work\n' "zahary" >"$scratch/host-3.txt"
 printf 'flagged to rq-reform%smgr.\n' "$dash" >"$scratch/agent-1.txt"
@@ -245,7 +247,7 @@ control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
 for planted in repository-1 repository-2 repository-3 repository-4 document-1 \
   document-2 document-3 document-4 document-5 plan-1 id-1 id-2 id-3 id-4 \
   id-5 id-6 id-7 id-8 id-9 id-10 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5 host-1 host-2 \
-  host-3 host-4 agent-1 agent-2; do
+  host-3 host-4 host-5 host-6 agent-1 agent-2; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then
     echo "check_private_references: NEGATIVE CONTROL FAILED: the $want pattern does not find $planted.txt" >&2

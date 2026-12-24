@@ -3956,7 +3956,7 @@ static int rq_ho_accept(int lfd) {
    LOCAL_PEERCRED and LOCAL_PEERPID on darwin. 0, or -errno. */
 /* The peer's pid and uid. *uid is set (and *pid is -1) when only the pid
    cannot be read: darwin answers LOCAL_PEERPID with ENOTCONN once the peer
-   has closed its end, while LOCAL_PEERCRED still answers (measured on m3,
+   has closed its end, while LOCAL_PEERCRED still answers (measured on macOS,
    2026-11-29). */
 static int rq_ho_peer(int fd, int *pid, int *uid) {
 #ifdef __APPLE__
@@ -4594,7 +4594,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     ## identified: its uid is this hook's own, it has closed its end, and
     ## either its pid is no longer reported (darwin answers LOCAL_PEERPID,
     ## LOCAL_PEEREPID and LOCAL_PEERTOKEN with ENOTCONN once the peer has
-    ## closed, measured on m3) or its process has exited (Linux keeps the
+    ## closed, measured on macOS) or its process has exited (Linux keeps the
     ## pid: with SO_PEERPIDFD, Linux 6.5+, the peer's own process has
     ## exited, reaped or not; elsewhere no process has that pid, or it is a
     ## zombie).
