@@ -485,7 +485,10 @@ in
             "--idle-exit-after"
             (toString cfg.idleExitAfter)
           ]
-          ++ metricsExport.args cfg
+          ++ metricsExport.args {
+            inherit cfg;
+            systemd = true;
+          }
           ++ cfg.extraArgs
         );
         Restart = "on-failure";

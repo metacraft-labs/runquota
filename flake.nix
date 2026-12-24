@@ -255,6 +255,13 @@
           darwinMetricsBadEval = darwinWith metricsBadModule;
           # An interval with no file.
           nixosIntervalOnlyEval = nixosWith { services.runquotad.metricsIntervalMillis = 30000; };
+          # A `%` in the path: a systemd specifier unless doubled in ExecStart;
+          # a launchd job's script takes it as written.
+          percentModule = {
+            services.runquotad.metricsTextfile = "/var/lib/runquota/metrics/run%nquota.prom";
+          };
+          nixosPercentEval = nixosWith percentModule;
+          darwinPercentEval = darwinWith percentModule;
           # Socket activation (`services.runquotad.socketActivation`): the
           # `.socket` unit, and a service started only through it with the
           # idle period on its command line.
@@ -809,6 +816,8 @@
                   nixosMetricsBadFailures = builtins.toJSON (failedAssertions nixosMetricsBadEval);
                   darwinMetricsBadFailures = builtins.toJSON (failedAssertions darwinMetricsBadEval);
                   nixosIntervalOnlyFailures = builtins.toJSON (failedAssertions nixosIntervalOnlyEval);
+                  nixosPercentExecStart = builtins.unsafeDiscardStringContext nixosPercentEval.config.systemd.services.runquotad.serviceConfig.ExecStart;
+                  darwinPercentJobScript = builtins.unsafeDiscardStringContext darwinPercentEval.config.launchd.daemons.runquotad.script;
                   # Socket activation: the socket unit's values, and the
                   # service's wiring and arguments. `ExecStart` with its
                   # context discarded, for the reason given above.
@@ -1089,6 +1098,17 @@
                   done
                   printf '%s' "$nixosIntervalOnlyFailures" | grep -F 'metricsIntervalMillis requires services.runquotad.metricsTextfile' \
                     || { echo "interval-only failures: $nixosIntervalOnlyFailures" >&2; exit 1; }
+                  # A `%` in the path: doubled in the systemd ExecStart (where `%n`
+                  # would otherwise become the unit's name), as written in the
+                  # darwin job's script.
+                  printf '%s' "$nixosPercentExecStart" | grep -F -- '/var/lib/runquota/metrics/run%%nquota.prom' \
+                    || { echo "nixos percent ExecStart: $nixosPercentExecStart" >&2; exit 1; }
+                  printf '%s' "$darwinPercentJobScript" | grep -F -- '/var/lib/runquota/metrics/run%nquota.prom' \
+                    || { echo "darwin percent job: $darwinPercentJobScript" >&2; exit 1; }
+                  if printf '%s' "$darwinPercentJobScript" | grep -F -- 'run%%nquota'; then
+                    echo "the darwin job must not double the percent sign" >&2
+                    exit 1
+                  fi
 
                   mkdir -p $out
                 '';

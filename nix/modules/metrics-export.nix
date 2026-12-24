@@ -32,6 +32,10 @@ in
         directory of its own for the collector, or a link to the file from
         the collector's directory). Which of these fits is the host's choice.
 
+        A `%` in the path is passed through unchanged: on NixOS the module
+        writes it as `%%`, because systemd would otherwise read it as the
+        start of a specifier.
+
         Changing it changes the daemon's command line, so the switch
         RESTARTS `runquotad`, which drops every lease it holds. It does not
         reload.
@@ -51,11 +55,21 @@ in
   };
 
   # The arguments the two options add to `runquotad`'s command line.
+  #
+  # `systemd`: the arguments go into a systemd unit's ExecStart, where `%`
+  # starts a specifier (`%h`, `%n`, …) and `%%` is a literal `%`
+  # (https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Specifiers).
+  # A path with a `%` would otherwise reach the daemon changed, or make the
+  # unit fail to load, so the path's `%` is doubled there. A launchd job's
+  # script expands nothing, so on darwin the path is passed as written.
   args =
-    cfg:
+    {
+      cfg,
+      systemd ? false,
+    }:
     lib.optionals (cfg.metricsTextfile != null) [
       textfileFlag
-      cfg.metricsTextfile
+      (if systemd then lib.replaceStrings [ "%" ] [ "%%" ] cfg.metricsTextfile else cfg.metricsTextfile)
     ]
     ++ lib.optionals (cfg.metricsIntervalMillis != null) [
       intervalFlag

@@ -313,7 +313,7 @@ in
               "--observation-db"
               cfg.observationDb
             ]
-            ++ metricsExport.args cfg
+            ++ metricsExport.args { inherit cfg; }
             ++ cfg.extraArgs
           )
         }
