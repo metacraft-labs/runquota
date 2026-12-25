@@ -72,6 +72,7 @@ case "${case_name}" in
     reprobuild_root="${REPROBUILD_SRC:-$(cd .. && pwd)/reprobuild}"
     engine="${REPRO_ENGINE:-${reprobuild_root}/build/bin/reprobuild}"
     args+=("--daemon=$(pwd)/build/bin/runquotad"
+      "--cli=$(pwd)/build/bin/runquota"
       "--engine=${engine}"
       "--fixture=$(pwd)/benchmarks/fixtures/reprobuild-64-actions")
     gate_abs="$(pwd)/${gate_bin}"

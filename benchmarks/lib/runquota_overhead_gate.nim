@@ -22,6 +22,19 @@
 ## to run if the answer is not the arm's configuration: a gate that compared
 ## two identical daemons would pass every measurement, vacuously.
 ##
+## `memory-need` NEEDS A LEAF TO READ. The launcher reads it from the tree's
+## own cgroup, and a measurement run places no tree (`RUNQUOTA_CGROUP_ROOT`
+## off, the cap mode off): its two arms would do the same work and pass. So
+## with `memory-need` under test every arm is placed, under a root of its
+## own and with the cap mode `advisory`, and the arms differ by the readings
+## alone. Before the first round each arm runs a probe, and on `run-64` and
+## `reprobuild-64` an unmeasured round, and the gate reads the daemon's own
+## rows: the ON arm must have recorded a need and the OFF arm none, else the
+## case is unavailable (`memoryNeedConfigProblem`). `--measure=memory-need`
+## is refused where no tree can be placed. `--measure=all` leaves it out
+## there, and on `reprobuild-64`, whose engine does not send the need yet,
+## and says so.
+##
 ## THE MEMORY-CAP SWITCH (`--switch=memory-cap[:STAGE]`, `run-64`; plain
 ## `memory-cap` on `reprobuild-64` too, see that case).
 ## The per-task memory cap must add no measurable overhead, so it is judged
@@ -219,9 +232,14 @@ type
 
   CaseRun* = proc (arm: Arm; round: int): RunCost {.closure.}
   CaseStop* = proc () {.closure.}
+  CasePrepare* = proc () {.closure.}
+    ## A check to make once, after the case is set up and before its first
+    ## run. It raises `CaseUnavailable` to refuse the case.
 
   GateCase* = object
     name*: string
+    prepare*: CasePrepare
+      ## nil when the case has nothing left to check.
     run*: CaseRun
     stop*: CaseStop
     details*: JsonNode
@@ -260,6 +278,10 @@ type
       ## is judged on top of them. Needed for a measurement that only has
       ## something to do when another is on: ambient sampling writes into
       ## the observation store, so it samples only where capture is on.
+    cgroupParent*: string
+      ## Where the arms' cgroup roots go when `memory-need` places them; ""
+      ## is this user's delegated subtree. A test that runs inside a limited
+      ## cgroup, where the gate takes no root of its own, names one.
     outPath*: string
     # synthetic
     burnIterations*: int
@@ -732,14 +754,41 @@ proc armMeasurements*(measure: string; arm: Arm;
       "' is not implemented yet, so it has no cost to measure")
   baseline + {m}
 
+const MemoryNeedStored* = true
+  ## Whether this tree's daemon stores the need. With a daemon that does not,
+  ## no ON arm could show one, and under `--measure=all` the check would refuse
+  ## the whole run, the other measurements with it.
+  ## `t_overhead_gate_memory_need` fails when this and the store disagree.
+
+proc memoryNeedUnavailable*(cfg: GateConfig): string
+  ## Why no tree's need can be read here, or "".
+
+proc memoryNeedLeftOut*(cfg: GateConfig; stored = MemoryNeedStored): string =
+  ## Why `--measure=all` runs without `memory-need`, or "" when it takes it
+  ## (or is not what is asked for). The report says so
+  ## (`capabilityRecords`).
+  if cfg.measure != "all" or cfg.switch.len > 0 or cfg.cliOffBin.len > 0 or
+      measureMemoryNeed in cfg.baseline:
+    return ""
+  if not stored:
+    return "the store does not keep it yet"
+  if cfg.caseName == "reprobuild-64":
+    # The engine finishes its actions' leases itself, without the figures. So
+    # the ON arm would record no need, and the check before the first round
+    # would refuse the whole run.
+    return "Reprobuild's engine does not send it yet"
+  memoryNeedUnavailable(cfg)
+
 proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
   ## The measurements `arm` takes: the measurement under test on top of the
   ## baseline in the ON arm, or, when the gate judges an enforcement switch
   ## (`--switch`) or a launcher build (`--cli-off`), the baseline in both
   ## arms.
-  if cfg.switch.len > 0 or cfg.cliOffBin.len > 0: cfg.baseline
-  else: armMeasurements(cfg.measure, arm, cfg.baseline)
-
+  if cfg.switch.len > 0 or cfg.cliOffBin.len > 0:
+    return cfg.baseline
+  result = armMeasurements(cfg.measure, arm, cfg.baseline)
+  if memoryNeedLeftOut(cfg).len > 0:
+    result.excl(measureMemoryNeed)
 
 proc fleetTable*(owner: string): string
 proc fleetShipHostConfig*(owner: string): string
@@ -776,7 +825,7 @@ proc notImplemented(): seq[string] =
     if not measurementRegistry[m].implemented:
       result.add($m)
 
-proc capabilityRecords(): seq[JsonNode] =
+proc capabilityRecords*(cfg: GateConfig): seq[JsonNode] =
   ## A measurement this OS cannot take is reported as such, in the
   ## report and on stderr, so a verdict for "all" is never read as covering
   ## it. The CPU profile sampler reads the launcher's descendants from
@@ -790,6 +839,12 @@ proc capabilityRecords(): seq[JsonNode] =
         "for it"})
     stderr.writeLine "capability: profiles is unavailable on " & hostOS &
       " (Linux and macOS only); not covered by this verdict"
+  let reason = memoryNeedLeftOut(cfg)
+  if reason.len > 0:
+    result.add(%*{"measurement": $measureMemoryNeed, "os": hostOS,
+      "status": "unavailable", "reason": reason})
+    stderr.writeLine "capability: " & $measureMemoryNeed &
+      " is unavailable: " & reason & "; not covered by this verdict"
 
 # ---------------------------------------------------------------------------
 # Synthetic case
@@ -1206,8 +1261,239 @@ proc reprobuildMemoryCapLevel*(state: string;
     return mclTracked
   mclUnknown
 
+const GateCgroupPrefix* = "runquota-gate-"
+  ## Every cgroup root a gate makes is named `runquota-gate-<pid>.slice` or
+  ## `runquota-gate-<pid>-<what>.slice`, `<pid>` being the gate's own, so a
+  ## later gate can tell whose it is (`sweepDeadGateCgroups`).
+
+const
+  MemoryNeedCap* = "advisory"
+    ## Every arm's `RUNQUOTA_MEMORY_CAP` when `memory-need` is under test:
+    ## each tree gets a leaf of its own, and nothing is enforced.
+  MemoryNeedProbeStatsKey* = "gate.memory-need-probe"
+    ## The probe's own command id, so the rounds' key learns nothing from it.
+  MemoryNeedProbeBytes* = 64'u64 shl 20
+  memoryNeedProbeScript* = "cat /proc/self/cgroup >&2; { head -c 67108864 /dev/zero; sleep 1; } | " &
+    "tail -c 67108864 >/dev/null"
+    ## Says which cgroup it runs in, then holds 64 MiB for a second: `tail`
+    ## keeps the last bytes of a pipe in its own memory until the pipe ends.
+  MemoryNeedRoundActions* = 58
+    ## How many of a round's 64 actions (`run-64`, `reprobuild-64`) must have
+    ## a need of their own. Not all: a launcher that gets no CPU for the length of a short
+    ## action never reads it.
+  memoryNeedRowsWaitMillis = 15_000
+    ## How long the check waits for rows: the daemon writes them on a thread
+    ## of its own.
+  memoryNeedCaptureOpenMillis = 60_000
+
+type
+  MemoryNeedArms* = object
+    ## How `memory-need` is laid out over the arms. `active` false: no arm
+    ## takes it, and the case places its trees as it otherwise would.
+    active*: bool
+    wanted*: array[Arm, bool]
+    captures*: array[Arm, bool]
+      ## The arm's daemon writes rows, so its record can be read back.
+    roots*: array[Arm, string]
+
+  MemoryNeedRecord* = object
+    ## What an arm's daemon recorded.
+    rows*: int
+    known*: int
+      ## Rows with a need.
+    covered*: int
+      ## Rows whose need covers the run and reaches the floor.
+
+proc memoryNeedRecord*(exportText: string; floorBytes: uint64;
+                       statsKey = ""): MemoryNeedRecord =
+  ## The rows in the output of `runquota stats export`, one JSON object a
+  ## line (its status goes to stderr, so other lines are skipped); with
+  ## `statsKey`, that command's only, without it all but the probe's. A daemon that records no need has rows
+  ## without the field.
+  for line in exportText.splitLines():
+    if not line.startsWith("{"):
+      continue
+    let row = try: parseJson(line) except ValueError: continue
+    let key = row{"command_stats_id"}.getStr("")
+    if (if statsKey.len > 0: key != statsKey
+        else: key == MemoryNeedProbeStatsKey):
+      continue
+    if row{"peak_rss_bytes"}.isNil:
+      continue
+    inc result.rows
+    let need = row{"need_bytes"}
+    if need.isNil or need.kind != JInt:
+      continue
+    inc result.known
+    let covers = row{"need_covers_run"}
+    let coversRun = not covers.isNil and
+      ((covers.kind == JBool and covers.getBool()) or
+       (covers.kind == JInt and covers.getInt() == 1))
+    if coversRun and need.getBiggestInt() >= int64(floorBytes):
+      inc result.covered
+
+proc memoryNeedConfigProblem*(arms: MemoryNeedArms;
+                              records: array[Arm, MemoryNeedRecord];
+                              minCovered: int): string =
+  ## "" when each arm's daemon recorded what its configuration names: an arm
+  ## that takes `memory-need` at least `minCovered` needs, the other none.
+  ## Otherwise why not: arms that both read, or neither, would make the
+  ## comparison vacuous.
+  for arm in Arm:
+    let name = "the " & ($arm).toUpperAscii & " arm"
+    if not arms.captures[arm]:
+      if arms.wanted[arm]:
+        return name & " takes memory-need without capture, so nothing " &
+          "shows that it does"
+      continue
+    let got = records[arm]
+    if got.rows == 0:
+      return name & "'s daemon recorded no run of the probe"
+    if arms.wanted[arm] and got.covered < minCovered:
+      return name & " recorded no need (" & $got.covered & " of " &
+        $minCovered & " in " & $got.rows & " rows): its launchers read " &
+        "nothing, its actions end before the first reading, or its daemon " &
+        "does not record it, and the comparison would be vacuous"
+    if not arms.wanted[arm] and got.known > 0:
+      return name & " recorded a need, so the arms do not differ by it"
+  ""
+
 proc gateCgroupRoot(): string
 proc removeGateCgroups(root: string)
+proc runEnv*(socket, switches, cgroupRoot: string; qos = "";
+            memoryCap = MemoryCapArm()): seq[string]
+proc waitForCaptureOpen*(socket: string; budgetMillis: int): string
+
+proc memoryNeedRoot(cfg: GateConfig): string =
+  ## The gate-owned root the arms' roots are named after, or "".
+  if cfg.cgroupParent.len > 0:
+    if not dirExists(cfg.cgroupParent):
+      return ""
+    cfg.cgroupParent / (GateCgroupPrefix & $getCurrentProcessId() & ".slice")
+  else:
+    gateCgroupRoot()
+
+proc memoryNeedUnavailable*(cfg: GateConfig): string =
+  when defined(linux):
+    if memoryNeedRoot(cfg).len == 0:
+      return "it needs a delegated cgroup v2 subtree for this user, and " &
+        "there is none, or the gate itself runs in a limited cgroup"
+    # The arms' roots are made beside this one, and have memory files only
+    # where their parent enables the controller for its children.
+    let controllers = try: readFile(memoryNeedRoot(cfg).parentDir /
+        "cgroup.subtree_control")
+      except IOError: ""
+    if "memory" notin controllers.splitWhitespace():
+      return "the cgroup subtree delegated to this user has no memory " &
+        "controller"
+    var lag = 0'u64
+    var unbounded = ""
+    if not hostMemoryStatLag(lag, unbounded):
+      return unbounded
+    ""
+  else:
+    "a tree's need is read from its Linux cgroup"
+
+proc memoryNeedArms*(cfg: GateConfig): MemoryNeedArms =
+  ## `cfg`'s arms, and a cgroup root for each when one takes `memory-need`.
+  if cfg.switch.len > 0:
+    return     # `parseGateArgs` refuses `memory-need` beside a switch.
+  for arm in Arm:
+    let taken = armMeasurementSet(cfg, arm)
+    result.wanted[arm] = measureMemoryNeed in taken
+    result.captures[arm] = measureCapture in taken
+    if result.wanted[arm]: result.active = true
+  if not result.active:
+    return
+  let reason = memoryNeedUnavailable(cfg)
+  if reason.len > 0:
+    raise newException(CaseUnavailable, "memory-need: " & reason)
+  for arm in Arm:
+    result.roots[arm] = memoryNeedRoot(cfg).changeFileExt("") & "-need-" &
+      $arm & ".slice"
+
+proc cap(arms: MemoryNeedArms): MemoryCapArm =
+  ## The cap setting of both arms' launchers.
+  if arms.active: MemoryCapArm(cap: MemoryNeedCap) else: MemoryCapArm()
+
+proc removeRoots(arms: MemoryNeedArms) =
+  for arm in Arm: removeGateCgroups(arms.roots[arm])
+
+proc checkMemoryNeed(arms: MemoryNeedArms; clis: array[Arm, string];
+                     daemons: array[Arm, PrivateDaemon];
+                     envs: array[Arm, seq[string]]; scratch: string;
+                     floorBytes: uint64; statsKey: string; minCovered: int;
+                     exercise: proc (arm: Arm) {.closure.}): JsonNode =
+  ## THE CONFIGURATION CHECK: `exercise` makes an arm launch something, and
+  ## its daemon's rows must show what the arm's configuration names.
+  var records: array[Arm, MemoryNeedRecord]
+  for arm in Arm:
+    if arms.captures[arm]:
+      let notOpen = waitForCaptureOpen(daemons[arm].socket,
+        memoryNeedCaptureOpenMillis)
+      if notOpen.len > 0:
+        raise newException(CaseUnavailable, "memory-need configuration " &
+          "check: the " & $arm & " arm's daemon: " & notOpen)
+    exercise(arm)
+    if not arms.captures[arm]:
+      continue
+    var argv = @[clis[arm], "stats", "export"]
+    if statsKey.len > 0: argv.add(statsKey)
+    argv.add(["--limit", "500"])
+    let log = scratch / ("memory-need-rows-" & $arm & ".log")
+    let expected = max(1, minCovered)
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = memoryNeedRowsWaitMillis)
+    while true:
+      discard runMeasured(argv, envs[arm], scratch, log)
+      records[arm] = memoryNeedRecord(
+        (try: readFile(log) except IOError: ""), floorBytes, statsKey)
+      # Rows of other launches do not end the wait for the ones that count.
+      let there = if arms.wanted[arm]: records[arm].covered
+                  else: records[arm].rows
+      if there >= expected or getMonoTime() >= deadline:
+        break
+      sleep(200)
+  let problem = memoryNeedConfigProblem(arms, records, minCovered)
+  if problem.len > 0:
+    raise newException(CaseUnavailable, "memory-need configuration check: " &
+      problem)
+  result = newJObject()
+  for arm in Arm:
+    result[$arm] = %*{"taken": arms.wanted[arm],
+      "checked": arms.captures[arm], "rows": records[arm].rows,
+      "needs": records[arm].known, "covering": records[arm].covered}
+
+proc probeMemoryNeed(arms: MemoryNeedArms; clis: array[Arm, string];
+                     daemons: array[Arm, PrivateDaemon];
+                     envs: array[Arm, seq[string]]; scratch: string;
+                     launcher: openArray[string]): JsonNode =
+  ## `checkMemoryNeed` with one launch per arm that holds
+  ## `MemoryNeedProbeBytes`, by `launcher`: the CLI verb the case measures,
+  ## with its flags. The probe must also have run in a leaf of its own under
+  ## its arm's root, in BOTH arms: only then do they differ by the readings
+  ## alone.
+  let verb = @launcher
+  checkMemoryNeed(arms, clis, daemons, envs, scratch, MemoryNeedProbeBytes,
+    MemoryNeedProbeStatsKey, 1, proc (arm: Arm) =
+      let log = scratch / ("memory-need-probe-" & $arm & ".log")
+      let cost = runMeasured(@[clis[arm]] & verb & @["--stats-key",
+        MemoryNeedProbeStatsKey, "--", "/bin/sh", "-c",
+        memoryNeedProbeScript], envs[arm], scratch, log)
+      if cost.exitStatus != 0:
+        raise newException(CaseUnavailable, "memory-need probe action " &
+          "failed in the " & $arm & " arm (exit " & $cost.exitStatus &
+          "); log " & log)
+      let root = "0::" & arms.roots[arm]["/sys/fs/cgroup".len .. ^1] & "/"
+      var placed = false
+      for line in readFile(log).splitLines():
+        if line.startsWith(root) and
+            line.extractFilename.startsWith(CapLeafPrefix):
+          placed = true
+      if not placed:
+        raise newException(CaseUnavailable, "memory-need configuration " &
+          "check: the " & $arm & " arm's probe did not run in a leaf of " &
+          "its own under " & arms.roots[arm] & "; log " & log))
 
 proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   let memoryCapOn = isMemoryCapSwitch(cfg.switch)
@@ -1243,6 +1529,14 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     memoryArms = [MemoryCapArm(cap: GateNoMemoryCap, stage: "",
       level: mclNone), MemoryCapArm(cap: ReprobuildGateMemoryCap, stage: "",
       level: mclTracked)]
+  let need = memoryNeedArms(cfg)
+  if need.active and (cfg.cliBin.len == 0 or not fileExists(cfg.cliBin)):
+    raise newException(CaseUnavailable, "memory-need on reprobuild-64 " &
+      "reads the arms' rows with the runquota CLI: --cli is missing: '" &
+      cfg.cliBin & "'")
+  if need.active:
+    # An action has a leaf of its own only with a cap mode on.
+    for arm in Arm: memoryArms[arm] = need.cap
   # LINUX: each arm's engine gets a gate-owned cgroup root of its own, as
   # run-64's arms do, so a capped action's memory-only leaf is placed (the
   # engine says "not enforced: no cgroup root" without one, and the check
@@ -1262,6 +1556,8 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
       for arm in Arm:
         engineRoots[arm] = (gateRoot.changeFileExt("") & "-engine-" & $arm &
           ".slice")
+    if need.active:
+      engineRoots = need.roots
   for (label, path) in [("runquotad", cfg.daemonBin),
                         ("reprobuild engine", cfg.engineBin)]:
     if path.len == 0 or not fileExists(path):
@@ -1382,6 +1678,19 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     "memory_bytes": $cfg.memoryBytes,
     "daemon_reported_measurements": reported,
   }
+  if need.active:
+    # The engine makes the launches, so an unmeasured build per arm is the
+    # probe. The engine may lease more than the fixture's actions, so this
+    # counts needs, and does not say which action each belongs to.
+    let build = result.run
+    let details = result.details
+    result.prepare = proc () =
+      var envs: array[Arm, seq[string]]
+      for arm in Arm:
+        envs[arm] = runEnv(daemons[arm].socket, switches[arm], "off")
+      details["memory_need"] = checkMemoryNeed(need,
+        [cfg.cliBin, cfg.cliBin], daemons, envs, scratch, 1'u64, "",
+        MemoryNeedRoundActions, proc (arm: Arm) = discard build(arm, -2))
   if memoryCapOn:
     result.details["memory_cap"] = %*{
       "arms": {
@@ -1434,11 +1743,6 @@ proc run64Script*(cli: string; statsKey = ""; turns = run64LoopTurns;
 
 const MigrationProbeGroup* = "migration-probe"
   ## The session group `migrationProbe` places its children in.
-
-const GateCgroupPrefix* = "runquota-gate-"
-  ## Every cgroup root a gate makes is named `runquota-gate-<pid>.slice` or
-  ## `runquota-gate-<pid>-<what>.slice`, `<pid>` being the gate's own, so a
-  ## later gate can tell whose it is (`sweepDeadGateCgroups`).
 
 when defined(linux):
   proc defaultCgroupRoot(): CgroupRoot =
@@ -1910,6 +2214,9 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   # The memory-cap switch places BOTH arms, each under a root of its own:
   # the first stage is the memory controller on the root, and a root
   # shared by the arms would give the OFF arm the ON arm's controller.
+  let need = memoryNeedArms(cfg)
+  if need.active:
+    cgroupRoots = need.roots
   var armRoots: array[Arm, string]
   if memoryCapOn and gateRoot.len > 0:
     for arm in Arm:
@@ -1930,6 +2237,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       try:
         removeGateCgroups(gateRoot)
         for arm in Arm: removeGateCgroups(armRoots[arm])
+        need.removeRoots()
       except CatchableError: discard
   if cfg.switch == "cgroups":
     if gateRoot.len == 0:
@@ -1984,7 +2292,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   proc armEnv(arm: Arm): seq[string] =
     runEnv(daemons[arm].socket, switches[arm], cgroupRoots[arm],
       (if cfg.switch == "qos": (if arm == armOn: "on" else: "off") else: ""),
-      (if memoryCapOn: memoryArms[arm] else: MemoryCapArm()))
+      (if memoryCapOn: memoryArms[arm] else: need.cap))
   # THE MEMORY-CAP CONFIGURATION CHECK, before the first round: each arm's
   # launch must show the level its configuration names, or the run is
   # refused (never a pass).
@@ -2092,6 +2400,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     removeGateCgroups(gateRoot)
     for arm in Arm:
       removeGateCgroups(armRoots[arm])
+    need.removeRoots()
   result.details = %*{
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
@@ -2109,6 +2418,20 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "memory_cap": memoryCapJson,
     "memory_fit": memoryFitJson,
   }
+  if need.active:
+    let details = result.details
+    let round = result.run
+    result.prepare = proc () =
+      let clis = [(if cfg.cliOffBin.len > 0: cfg.cliOffBin else: cfg.cliBin),
+        cfg.cliBin]
+      let envs = [armEnv(armOff), armEnv(armOn)]
+      details["memory_need"] = probeMemoryNeed(need, clis, daemons, envs,
+        scratch, ["run", "--width", "1", "--adapter", "none"])
+      # The probe lasts a second. The round's own actions must be long
+      # enough to be read as well.
+      details["memory_need_round"] = checkMemoryNeed(need, clis, daemons,
+        envs, scratch, 1'u64, "", MemoryNeedRoundActions,
+        proc (arm: Arm) = discard round(arm, -2))
   handedBack = true
 
 # ---------------------------------------------------------------------------
@@ -2806,6 +3129,7 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
       " needs --cpu-milli of 2000 or more: a one-slot lease serves no " &
       "token, and the case could not show that cargo takes one")
   let wrapper = getAppFilename()
+  let need = memoryNeedArms(cfg)
   var daemons: array[Arm, PrivateDaemon]
   # THE CASE OWNS WHAT IT SET UP UNTIL IT RETURNS (`run64Case`).
   var handedBack = false
@@ -2813,6 +3137,8 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
     if not handedBack:
       for arm in Arm:
         stopDaemon(daemons[arm])
+      try: need.removeRoots()
+      except CatchableError: discard
   var reported = newJObject()
   var switches: array[Arm, string]
   var dirs: array[Arm, string]
@@ -2830,8 +3156,9 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
     workspaces[arm] = dirs[arm] / "workspace"
     writeCargoWorkspace(workspaces[arm])
   proc armEnv(arm: Arm): seq[string] =
-    cargoEnv(runEnv(daemons[arm].socket, switches[arm], "off"), dirs[arm],
-      wrapper)
+    cargoEnv(runEnv(daemons[arm].socket, switches[arm],
+      (if need.active: need.roots[arm] else: "off"),
+      memoryCap = need.cap), dirs[arm], wrapper)
   let argv = @[cfg.cliBin, "jobserver", "--width", $width, "--verbose",
     "--", cargo, "test", "--offline", "--workspace"]
   proc resetArm(arm: Arm) =
@@ -2911,6 +3238,7 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
   result.stop = proc () =
     for arm in Arm:
       stopDaemon(daemons[arm])
+    need.removeRoots()
   result.details = %*{
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
@@ -2933,6 +3261,12 @@ proc cargoCase*(cfg: GateConfig; scratch: string): GateCase =
       "probes": probes},
     "peak_compiles_per_round": peaks,
   }
+  if need.active:
+    let details = result.details
+    result.prepare = proc () =
+      details["memory_need"] = probeMemoryNeed(need,
+        [cfg.cliBin, cfg.cliBin], daemons, [armEnv(armOff), armEnv(armOn)],
+        scratch, ["jobserver", "--width", $width])
   handedBack = true
 
 # ---------------------------------------------------------------------------
@@ -2951,6 +3285,8 @@ proc runGate*(cfg: GateConfig; gateCase: GateCase;
   let started = getMonoTime()
   let loadStart = loadAverage()
   let psiStart = cpuPressureSomeAvg10()
+  if gateCase.prepare != nil:
+    gateCase.prepare()
   discard gateCase.run(armOff, -1)
   discard gateCase.run(armOn, -1)
   var rounds: seq[RoundSample]
@@ -3013,7 +3349,7 @@ proc runGate*(cfg: GateConfig; gateCase: GateCase;
       "off": armSwitchText(cfg, armOff),
       "on": armSwitchText(cfg, armOn)},
     "not_implemented_not_measured": notImplemented(),
-    "capabilities": capabilityRecords(),
+    "capabilities": capabilityRecords(cfg),
     "host": {"cpus": countProcessors(), "os": hostOS, "arch": hostCPU,
       "load_start": loadStart, "load_end": loadAverage(),
       "cpu_psi_some_avg10_start": psiStart,
@@ -3039,7 +3375,8 @@ runquota_overhead_gate --case=reprobuild-64|run-64|fleet-ship|cargo-jobserver|sy
 
   --measure=all|NAME          ON arm: every implemented measurement, or one
   --baseline=NAME[,NAME...]   on in BOTH arms (e.g. capture, under which
-                              ambient-sampling has a store to write to)
+                              ambient-sampling has a store to write to;
+                              memory-need requires it)
   --switch=cgroups|qos        judge an ENFORCEMENT switch instead: the arms
                               differ only by the client's RUNQUOTA_CGROUP_ROOT
                               (off / a gate-owned root), or, for qos (macOS),
@@ -3073,6 +3410,7 @@ runquota_overhead_gate --case=reprobuild-64|run-64|fleet-ship|cargo-jobserver|sy
 
   reprobuild-64:
     --daemon=PATH --engine=PATH --fixture=DIR
+    --cli=PATH       reads the rows back; needed when memory-need is taken
     --cpu-milli=4000 --memory-bytes=8589934592
 
   run-64:
@@ -3161,6 +3499,27 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     raise newException(ValueError, "--cli-off compares two launcher " &
       "builds on --case=run-64 alone: no --switch with it, so the arms " &
       "differ only by the build")
+  let needInBaseline = measureMemoryNeed in result.baseline
+  if needInBaseline and (result.switch.len > 0 or
+      result.caseName == FleetShipCaseName):
+    raise newException(ValueError, "--baseline=memory-need needs both arms " &
+      "placed in cgroups, which --switch and --case=" & FleetShipCaseName &
+      " decide themselves")
+  if (needInBaseline or (result.measure == $measureMemoryNeed and
+      result.switch.len == 0 and result.cliOffBin.len == 0)) and
+      measureCapture notin result.baseline:
+    raise newException(ValueError, "memory-need is checked against what " &
+      "each arm's daemon recorded: add --baseline=capture")
+  if result.switch.len == 0 and result.cliOffBin.len == 0 and
+      result.caseName notin [FleetShipCaseName, "synthetic"]:
+    # An unknown or unimplemented name is reported where it is used.
+    let same =
+      try: armMeasurementSet(result, armOn) == armMeasurementSet(result, armOff)
+      except ValueError, CaseUnavailable: false
+    if same:
+      raise newException(ValueError, "--measure=" & result.measure &
+        " adds nothing to --baseline here, and the gate would compare two " &
+        "identical arms")
   if result.caseName == FleetShipCaseName:
     # THE CASE JUDGES ONE MEASUREMENT, ON TOP OF CAPTURE. The journal is
     # kept only where the store is, so capture is on in both arms; the ON
@@ -3303,6 +3662,14 @@ proc main(): int =
         stderr.writeLine("overhead gate: removed " & root &
           ", left by a gate that no longer runs")
   let scratch = createTempDir("rqgate", "")
+  proc unavailable(reason: string): int =
+    let report = %*{"gate": "runquota-measurement-overhead",
+      "case": cfg.caseName, "verdict": "unavailable", "reason": reason}
+    echo report.pretty
+    if cfg.outPath.len > 0:
+      writeFile(cfg.outPath, report.pretty & "\n")
+    stderr.writeLine("UNAVAILABLE: " & reason)
+    exitUnavailable
   var gateCase: GateCase
   var started = false
   try:
@@ -3319,17 +3686,14 @@ proc main(): int =
       if err of ValueError:
         stderr.writeLine(err.msg & "\n" & usageText)
         return exitUsage
-      let report = %*{"gate": "runquota-measurement-overhead",
-        "case": cfg.caseName, "verdict": "unavailable", "reason": err.msg}
-      echo report.pretty
-      if cfg.outPath.len > 0:
-        writeFile(cfg.outPath, report.pretty & "\n")
-      stderr.writeLine("UNAVAILABLE: " & err.msg)
-      return exitUnavailable
+      return unavailable(err.msg)
     var outcome: GateResult
     try:
       outcome = runGate(cfg, gateCase)
     except CatchableError as err:
+      # Refused by the case's own check before its first round.
+      if err of CaseUnavailable and stopRequested() == 0:
+        return unavailable(err.msg)
       stderr.writeLine(stopOrError(err))
       return exitError
     echo outcome.report.pretty

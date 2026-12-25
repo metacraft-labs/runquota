@@ -61,6 +61,21 @@ bound vacuous. The wrapper does not sleep, so it adds no wall time that
 would dilute the overhead. The test phase runs each test binary on one
 thread (`RUST_TEST_THREADS=1`).
 
+**The memory a tree needs (`memory-need`, Linux).** The launcher reads it
+from the tree's own cgroup, and a measurement run otherwise places no tree,
+so both arms would read nothing. With `memory-need` under test each arm gets
+a cgroup root of its own and the cap mode `advisory`. Before the first round
+each arm runs a probe that holds 64 MiB for a second, and on `run-64` one
+unmeasured round too (on `reprobuild-64` only an unmeasured build), and the gate reads the daemons' rows back with the CLI:
+the ON arm must have recorded a need and the OFF arm none, else the case is
+unavailable (exit 4). `--measure=memory-need` needs `--baseline=capture`, and
+`reprobuild-64` also `--cli=PATH`. Where the user has no delegated cgroup
+subtree with the memory controller, or the gate itself runs in a limited
+cgroup, the name alone is refused and `--measure=all` leaves it out, with an
+entry in the report's `capabilities`. So does `all` on `reprobuild-64`:
+Reprobuild's engine does not send the need yet. The default actions last about 0.3 s and see only the first
+readings; `--action-turns=1500000` also covers the one a second.
+
 **Shipping to the fleet store (`fleet-ship`).** The ship journal's appends
 run in the daemon writer's transaction and the export runs in the daemon;
 the `fleet-ship` measurement switch covers both. The case judges that
