@@ -1788,6 +1788,18 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
   # no-op without a link.
   noteHostLinkGranted(daemon.totalGrantedCpuMilli())
 
+proc recordedCpuMilli(daemon: RunQuotaDaemon; id: uint64;
+                      charge: uint32): uint32 =
+  ## The CPU a lease's RECORD charges. A virtual machine's is its full
+  ## shape: its lowered charge is what its LINKED guest holds, and the link
+  ## ends with this daemon, so the next one must charge the VM unlinked --
+  ## at its shape -- until the guest links again. Every other lease's record
+  ## charges what the lease charges.
+  if daemon.virtualMachines.hasKey(id):
+    daemon.virtualMachines[id].shapeCpuMilli
+  else:
+    charge
+
 proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
                     charge: uint32) =
   ## Change what a granted host lease charges the ledger, in place: the
@@ -1843,7 +1855,8 @@ proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
   # The record charges what the lease charges: one atomic store, so a
   # crash between two resizes leaves a valid record.
   if lease.fileSlot != 0:
-    daemon.leaseFile.setSlotCharge(lease.fileSlot - 1, charge)
+    daemon.leaseFile.setSlotCharge(lease.fileSlot - 1,
+      daemon.recordedCpuMilli(id, charge))
   daemon.leases[id] = lease
   noteHostLinkGranted(daemon.totalGrantedCpuMilli())
 
@@ -1901,7 +1914,8 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
     sessionId: lease.sessionId.value,
     childPid: lease.childProcessId,
     childStartStamp: lease.childStartStamp,
-    cpuMilli: lease.resources.cpu.value,
+    cpuMilli: daemon.recordedCpuMilli(lease.id.value,
+      lease.resources.cpu.value),
     memoryBytes: lease.resources.memory.value,
     hardMemoryLimit: lease.resources.hardMemoryLimit.value,
     ownerId: lease.peer.userId,
