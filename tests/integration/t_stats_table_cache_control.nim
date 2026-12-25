@@ -262,7 +262,67 @@ proc emptyTheTable(path: string) =
   file.setFilePos(StatsEntriesOff)
   file.write(newString(size - StatsEntriesOff))
 
+proc reservedByAcquire(memoryArgs: openArray[string]; key: string): uint64 =
+  ## What the daemon reserves for a shipped `runquota acquire` with these
+  ## memory arguments, as the daemon itself lists it: the leased command is
+  ## `runquota leases --json`, so the lease in question is held while it is
+  ## listed. 0 when the lease is not in the list, which is echoed.
+  const Label = "acquire-stated-memory"
+  let (output, code) = execCmdEx(quoteShellCommand(@[cliPath(), "acquire",
+    "--cpu", "1000"] & @memoryArgs & @["--label", Label, "--stats-key", key,
+    "--", cliPath(), "leases", "--json"]))
+  let at = output.find('{')
+  if code == 0 and at >= 0:
+    for lease in parseJson(output[at .. output.rfind('}')])["leases"]:
+      if lease{"label"}.getStr() == Label:
+        return uint64(lease["resources"]["memory_bytes"].getBiggestInt())
+  echo "  no lease labelled " & Label & " (exit " & $code & "): " & output
+
 suite "stats_table_cache_control":
+
+  test "acquire: a recorded peak raises a stated --mem and never lowers it":
+    ## The table and the socket answer the largest RECORDED peak of a key.
+    ## A recorded peak can be too low, so it must not take away memory the
+    ## caller asked for. Without `--mem` the estimate stands alone, as before.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("stated")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let endpointDir = rendezvousDir(root, endpointPolicy)
+    let socketPath = endpointDir / "d.sock"
+    let state = hostStateDir(root)
+    require fileExists(daemonPath())
+    require fileExists(cliPath())
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id",
+       "--memory-bytes", $(4096'u64 * MiB),
+       "--ambient-sample-interval-millis", "0"])
+    try:
+      var client = connectDefault()
+      completeCorroboratedExecutions(client, CacheKey, ObservedPeakBytes)
+      check readStoreGates(client, CacheKey).peakRssBytesMax ==
+        ObservedPeakBytes
+      # Above the recorded peak: the stated size stands.
+      check reservedByAcquire(["--mem", "2GiB"], CacheKey) == 2048'u64 * MiB
+      # Below it: the recorded peak raises it.
+      check reservedByAcquire(["--mem", "1MiB"], CacheKey) ==
+        ObservedPeakBytes
+      # Not stated: the recorded peak alone, above and below the default.
+      check reservedByAcquire([], CacheKey) == ObservedPeakBytes
+      const SmallKey = CacheKey & "-small"
+      completeCorroboratedExecutions(client, SmallKey, 64'u64 * MiB)
+      check readStoreGates(client, SmallKey).peakRssBytesMax == 64'u64 * MiB
+      check reservedByAcquire([], SmallKey) == 64'u64 * MiB
+      # No history: the stated size.
+      check reservedByAcquire(["--mem", "2GiB"], CacheKey & "-new") ==
+        2048'u64 * MiB
+      client.close()
+    finally:
+      daemon.stop()
+      delEnv("RUNQUOTA_SOCKET")
 
   test "EMPTIED: every store gate and every client gate still passes, unchanged":
     let privateOwner = bindPrivateBrokerOwnerToCaller()

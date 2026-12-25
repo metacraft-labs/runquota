@@ -1242,7 +1242,12 @@ proc runDebugAcquire(args: seq[string]): int =
     estimateSource = table.resolveAdmissionEstimate(statsKey,
       socketEstimateFallback(addr client), estimateBytes)
     if estimateSource != esNone:
-      request = request.withEstimate(estimateBytes)
+      # A STATED `--mem` IS A RESERVATION: history may raise it and never
+      # lowers it. The estimate is the largest recorded peak, which can be
+      # too low, and the daemon charges an estimate exactly as sent. Without
+      # `--mem` the memory is only a default, and the estimate stands alone.
+      request = request.withEstimate(
+        if memoryGiven: max(memory, estimateBytes) else: estimateBytes)
     if getEnv("RUNQUOTA_REPORT_ESTIMATE_SOURCE").len > 0:
       # Not decoration: the emptied-table control has to show that the
       # SOURCE changed while the ANSWER did not, and neither fact is
