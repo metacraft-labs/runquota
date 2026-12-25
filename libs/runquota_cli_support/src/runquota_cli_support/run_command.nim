@@ -245,6 +245,51 @@ when defined(posix):
     signal(SIGHUP, forwardTerminationSignal)
     signal(SIGINT, ignoreInterruptHere)
 
+when defined(posix):
+  proc installAcquireForwarding() =
+    # A signal this process was started with ignored (`nohup`, a background
+    # job) stays ignored, for it and for the command. `acquire` starts its
+    # command in a process group of its own, so a terminal's Ctrl-C reaches
+    # `acquire` alone: it goes on to the whole group, as the terminal would
+    # have sent it.
+    for sig in [SIGTERM, SIGHUP]:
+      signal(sig, if ignoredAtStart(sig): SIG_IGN else: forwardStop)
+    signal(SIGINT, if ignoredAtStart(SIGINT): SIG_IGN else: forwardStopToGroup)
+
+proc keepInterruptIgnored*() =
+  ## Nim's runtime installs a SIGINT handler of its own at start-up, also
+  ## over a SIGINT this process was started with ignored. Ignores it again,
+  ## so that a background `acquire` does not end while its request waits.
+  when defined(posix):
+    if ignoredAtStart(SIGINT): signal(SIGINT, SIG_IGN)
+
+proc endAcquireForwarding*() =
+  ## The command has ended and its lease is given back: a signal is
+  ## `acquire`'s own again. Kept for a command that is gone, it would leave
+  ## an `acquire` whose output nobody reads impossible to stop.
+  when defined(posix):
+    for sig in [SIGTERM, SIGHUP, SIGINT]:
+      if not ignoredAtStart(sig): signal(sig, SIG_DFL)
+
+proc acquireTerminationHooks*(): TerminationHooks =
+  ## `runquota acquire -- CMD` passes SIGTERM and SIGHUP to its command and
+  ## SIGINT to the command's process group, from the moment the lease is
+  ## granted until the command is reaped. Before that a signal ends
+  ## `acquire`, which withdraws its request. On Windows there is nothing to
+  ## pass on.
+  when defined(posix):
+    result.beforeLaunch = proc (): int {.gcsafe, raises: [].} =
+      installAcquireForwarding()
+      int(pendingStop())
+    result.launch = proc (spec: CommandSpec): LaunchedProcess {.gcsafe.} =
+      launchForwarding(spec)
+
+proc stoppedBeforeStart*(verb: string; signal: int): int =
+  ## Says that `signal` came before the command was started; the exit status.
+  stderr.writeLine("runquota " & verb & ": stopped by signal " & $signal &
+    " before the command started")
+  128 + signal
+
 proc cExit(status: cint) {.importc: "exit", header: "<stdlib.h>", noreturn.}
 
 proc exitWithStatus*(status: int) {.noreturn.} =
@@ -1143,9 +1188,7 @@ proc runRun*(args: seq[string];
         # given back as it was granted.
         lease.release()
         session.closeSession()
-        stderr.writeLine("runquota run: stopped by signal " & $early &
-          " before the command started")
-        return 128 + int(early)
+        return stoppedBeforeStart("run", int(early))
     lease.markStarting()
     var child: LaunchedProcess
     try:

@@ -335,6 +335,12 @@ proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
   getEnv(MemoryCapEnvVar)
 
+proc launchCommand*(signals: TerminationHooks;
+                    spec: CommandSpec): LaunchedProcess =
+  ## Launches `spec` through the caller's hook, or plainly without one.
+  if signals.launch.isNil: launchProcess(spec)
+  else: signals.launch(spec)
+
 proc runWithGrantedLease*(session: var RunQuotaSession;
                           lease: var RunQuotaLease; commandStatsId: string;
                           command: CommandSpec; releaseAfterFinish = true;
@@ -345,7 +351,8 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
                           qosOn = currentQosOn();
                           memoryCapMode = mcmOff;
                           memoryCapEnv = memoryCapFromEnvironment();
-                          memoryCapModeReason = ""):
+                          memoryCapModeReason = "";
+                          signals = TerminationHooks()):
     LeaseExecutionResult =
   ## `runWithLease` for a lease the caller already holds: a sub-lease of an
   ## inherited parent, say, which is not asked for with a `ResourceRequest`.
@@ -363,6 +370,10 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
   ## § `runquota acquire`). Before the command ended, a lost daemon still
   ## raises: the command never ran, or was ended because its report went
   ## unanswered.
+  ##
+  ## `signals` is for a launcher that passes its own termination signals on to
+  ## the command (`TerminationHooks`). The wait for the command has no limit,
+  ## and the lease is given back only after it.
   result = LeaseExecutionResult(
     state: esWaitingForLease
   )
@@ -376,6 +387,10 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       modeReason = memoryCapModeReason)
     if cap.error.len > 0:
       raise newException(ValueError, cap.error)
+    if not signals.beforeLaunch.isNil:
+      result.stoppedBySignal = signals.beforeLaunch()
+      if result.stoppedBySignal != 0:
+        return # the `finally` below gives the lease back
     result.state = esStarting
     lease.markStarting()
     var spec = command
@@ -389,7 +404,7 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       spec.env.add(lease.parentLeaseEnvEntry())
       spec.env.add(lease.parentCpuEnvEntry())
       spec.env.add(lease.parentMemoryEnvEntry())
-    var child = launchProcess(spec)
+    var child = signals.launchCommand(spec)
     result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
     result.backend = child.info.backend
     result.cgroupPath = child.info.cgroupPath
@@ -469,7 +484,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    qosOn = currentQosOn();
                    memoryCapMode = mcmOff;
                    memoryCapEnv = memoryCapFromEnvironment();
-                   memoryCapModeReason = ""):
+                   memoryCapModeReason = "";
+                   signals = TerminationHooks()):
     LeaseExecutionResult =
   ## `exportParentLease` gives the child `RUNQUOTA_PARENT_LEASE` naming the
   ## lease it runs under. It is layered over `command.env`, so it also
@@ -502,7 +518,7 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
     exportParentLease = exportParentLease, placeTree = placeTree,
     cgroupRoot = cgroupRoot, jobPriorityOn = jobPriorityOn, qosOn = qosOn,
     memoryCapMode = memoryCapMode, memoryCapEnv = memoryCapEnv,
-    memoryCapModeReason = memoryCapModeReason)
+    memoryCapModeReason = memoryCapModeReason, signals = signals)
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    argv: openArray[string]; cwd = ""; env: openArray[string] = [];
@@ -514,7 +530,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    qosOn = currentQosOn();
                    memoryCapMode = mcmOff;
                    memoryCapEnv = memoryCapFromEnvironment();
-                   memoryCapModeReason = ""):
+                   memoryCapModeReason = "";
+                   signals = TerminationHooks()):
     LeaseExecutionResult =
   session.runWithLease(
     request,
@@ -531,5 +548,6 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
     qosOn = qosOn,
     memoryCapMode = memoryCapMode,
     memoryCapEnv = memoryCapEnv,
-    memoryCapModeReason = memoryCapModeReason
+    memoryCapModeReason = memoryCapModeReason,
+    signals = signals
   )

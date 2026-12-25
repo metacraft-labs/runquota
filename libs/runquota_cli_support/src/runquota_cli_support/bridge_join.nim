@@ -181,7 +181,7 @@ when defined(posix):
     ## `sigaction(2)` with a null new action: asks without changing.
     ## `std/posix` binds no form that takes a null one.
 
-  proc ignoredAtStart(sig: cint): bool =
+  proc ignoredAtStart*(sig: cint): bool =
     ## Whether `sig` was ignored when this process started. SIGINT and
     ## SIGQUIT are asked of `runquota_process.inheritedIgnored`, recorded
     ## before the Nim runtime replaced SIGINT with its own handler. The

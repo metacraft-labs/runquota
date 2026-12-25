@@ -841,9 +841,17 @@ proc runStandaloneAcquire(label, statsKey: string;
   var exitCode = 0
   if command.len > 0:
     let startedAt = standaloneUnixMillis()
-    var child = launchProcess(commandSpec(command))
+    # A stopped `acquire` ends its command, with or without a daemon. The
+    # hooks are nil on Windows.
+    let signals = acquireTerminationHooks()
+    if not signals.beforeLaunch.isNil:
+      let early = signals.beforeLaunch()
+      if early != 0:
+        return stoppedBeforeStart("acquire", early)
+    var child = signals.launchCommand(commandSpec(command))
     let completion = child.waitForCompletion()
     child.close()
+    endAcquireForwarding()
     stdout.write(completion.stdout)
     stderr.write(completion.stderr)
     capture.record(deferredRecord(
@@ -1042,6 +1050,9 @@ proc printAcquireExecution(execution: LeaseExecutionResult): int =
   ## What `acquire -- CMD` says once its command has run under a lease: the
   ## command's captured output, then its status. A daemon lost at the finish
   ## or the release changes neither; it is said once, after the output.
+  if execution.stoppedBySignal != 0:
+    return stoppedBeforeStart("acquire", execution.stoppedBySignal)
+  endAcquireForwarding()
   if execution.memoryCapNote.len > 0:
     stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
   stdout.write(execution.process.stdout)
@@ -1071,6 +1082,7 @@ proc runDebugAcquire(args: seq[string]): int =
   ## the command; `--mem` is ignored there, the bridge's lease holding the
   ## memory. A `--benchmark` request and the form without a command
   ## keep asking the host in both places.
+  keepInterruptIgnored()
   var cpu = 1000'u32
   var memory = 128'u64 * 1024'u64 * 1024'u64
   var memoryGiven = false
@@ -1321,7 +1333,8 @@ proc runDebugAcquire(args: seq[string]): int =
             jobPriorityOn = launcherJobPriorityOn(),
             qosOn = launcherQosOn(),
             memoryCapMode = capMode.mode,
-            memoryCapModeReason = capMode.reason)
+            memoryCapModeReason = capMode.reason,
+            signals = acquireTerminationHooks())
           result = printAcquireExecution(execution)
           if execution.daemonLost.len == 0:
             discard session.closeSessionAfterCommand("runquota acquire")
@@ -1355,7 +1368,8 @@ proc runDebugAcquire(args: seq[string]): int =
           jobPriorityOn = launcherJobPriorityOn(),
           qosOn = launcherQosOn(),
           memoryCapMode = capMode.mode,
-          memoryCapModeReason = capMode.reason)
+          memoryCapModeReason = capMode.reason,
+          signals = acquireTerminationHooks())
       result = printAcquireExecution(execution)
       if execution.daemonLost.len == 0:
         discard session.closeSessionAfterCommand("runquota acquire")

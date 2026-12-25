@@ -582,7 +582,10 @@ const
     "    --benchmark         a benchmark lease\n" &
     "  output: 'lease ID granted', then (after COMMAND) 'lease ID released'\n" &
     "  exit status: 0 granted and released, or COMMAND's; 1 no lease;\n" &
-    "    2 usage error\n"),
+    "    2 usage error\n" &
+    "  signals: SIGTERM and SIGHUP are passed to COMMAND, SIGINT to its\n" &
+    "    process group (inside a jobserver the terminal sends it); acquire\n" &
+    "    then waits for COMMAND to end\n"),
     VerbHelp(verb: "bench", subVerb: "record",
       synopsis: benchUsage.replace("usage: runquota ", "  runquota ") & "\n" &
         "    records a benchmark run's results through the daemon, with the CI\n" &

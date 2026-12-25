@@ -275,6 +275,23 @@ existing pipeline without changing its meaning. Without a command it takes the
 lease, prints `lease <id> granted` / `lease <id> released`, and returns 0. A
 bad flag returns **2**.
 
+**Stopping `acquire` stops your command.** SIGTERM and SIGHUP are passed on to
+the command, and SIGINT (Ctrl-C) to the command's process group. `acquire`
+then waits for the command to end, gives the lease back and exits with the
+command's status. It sets no time limit: a command that ignores the signal runs
+on under its lease. SIGTERM and SIGHUP go to the command alone: processes that
+it leaves behind run on, and the lease no longer covers them. A signal that
+`acquire` was started with ignored, as under `nohup`, stays ignored. A signal
+that arrives while the request still waits ends `acquire`, and nothing is run.
+
+An `acquire` that joined a `runquota jobserver` leaves its command in its own
+process group. A terminal's Ctrl-C then reaches both, so `acquire` does not
+send it a second time; SIGTERM and SIGHUP are passed on as above.
+
+SIGKILL cannot be passed on, and SIGQUIT (Ctrl-\) is not. The command then runs
+on without `acquire`, and the daemon holds its lease until the command has
+ended.
+
 **A daemon lost while the command runs does not change its result.** If the
 daemon stops after your command has started, the command runs to its end,
 `acquire` prints everything it wrote and exits with its status, and says once

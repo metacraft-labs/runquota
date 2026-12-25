@@ -19,6 +19,10 @@
 ##   nothing: through a real private `runquotad`, `runRun` returns 128 + the
 ##   signal and its command never ran. Mutation: dropping the check before
 ##   the launch (the command then runs and the run returns 0).
+## * `runquota acquire` has one rule with one dividing line, its look for a
+##   signal directly before the launch. A signal that came before it: nothing
+##   is started. One that comes after it, while the command is being started:
+##   the command gets it as soon as it exists. Both sides have a case.
 ##
 ## WHY THE HANDLER IS CALLED DIRECTLY. The window is the launch itself, a
 ## few milliseconds that no test can aim a real signal into reliably. The
@@ -29,10 +33,16 @@
 import reasoned_skip
 
 when defined(posix):
-  import std/[os, osproc, posix, strtabs, times]
+  import std/[os, osproc, posix, strtabs, strutils, times]
 
+  import runquota_client
   import runquota_core
+  import runquota_exec
+  import runquota_process
+  import runquota_process/stop_forwarding
+  from runquota_ipc import endpointForPath
   import runquota_cli_support/run_command
+  from runquota_cli_support/bridge_join import ignoredAtStart
   import daemon_binary
   import private_daemon_fixture
 
@@ -46,6 +56,28 @@ when defined(posix):
 
   proc sleeper(): Process =
     startProcess(findExe("sleep", followSymlinks = false), args = ["60"])
+
+  proc signalledDuringLaunch(signalNumber: cint): TerminationHooks =
+    ## The hooks of `runquota acquire`, with `signalNumber` raised in this
+    ## process right after `acquire` looked for a signal and found none.
+    let hooks = acquireTerminationHooks()
+    result = hooks
+    result.beforeLaunch = proc (): int {.gcsafe, raises: [].} =
+      result = hooks.beforeLaunch()
+      discard posix.kill(getpid(), signalNumber)
+
+  template usePrivateEndpoint(env: StringTableRef) =
+    ## Until the end of the test, a client in THIS process finds the test's
+    ## own daemon by the private policy. Otherwise the host's applies, and on
+    ## a host with a `runquota` account it refuses a directory this user owns.
+    var saved: seq[(string, string, bool)]
+    for key in ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_SOCKET",
+                "RUNQUOTA_MEMORY_CAP"]:
+      saved.add((key, getEnv(key), existsEnv(key)))
+      putEnv(key, env[key])
+    defer:
+      for (key, value, existed) in saved:
+        if existed: putEnv(key, value) else: delEnv(key)
 
   suite "a termination signal before the command starts":
     test "one that finds no child is sent to the child when it starts":
@@ -110,6 +142,109 @@ when defined(posix):
       resetTerminationForTests()
       check code == 128 + SIGTERM
       check not fileExists(marker)
+
+    test "acquire with one pending at its launch starts nothing":
+      # `runWithLease` with the hooks `runquota acquire` passes it. Mutation:
+      # `beforeLaunch` not reporting the signal.
+      let root = scratchDir("rqacqpend")
+      let socket = root / "d.sock"
+      let env = privateEnv(socket)
+      let daemon = launchOwned(root, socket, env, daemonArgs(root, socket))
+      defer:
+        stopOwned(daemon)
+        removeDir(root)
+      usePrivateEndpoint(env)
+      var client = connect(endpointForPath(socket))
+      defer: client.close()
+      var session = client.registerSession("acquire-pending", "0")
+      let marker = root / "ran"
+      resetStopForTests()
+      forwardStop(SIGTERM)
+      let execution = session.runWithLease(
+        resourceRequest("pending", milliCpu(1000), bytes(1'u64 shl 26)),
+        commandSpec(["/bin/sh", "-c", "touch '" & marker & "'"]),
+        waitForQueued = true, signals = acquireTerminationHooks())
+      resetStopForTests()
+      signal(SIGTERM, SIG_DFL)
+      signal(SIGHUP, SIG_DFL)
+      signal(SIGINT, SIG_DFL)
+      check execution.stoppedBySignal == SIGTERM
+      check not fileExists(marker)
+      check execution.leaseReleased
+      check cli(env, ["leases", "--json"]).output.strip() ==
+        "{\"leases\":[]}"
+
+    for signalNumber in [SIGTERM, SIGINT]:
+      test "acquire, signal " & $signalNumber &
+          " during the launch: sent to the command once it exists":
+        # The other side of the same line: the signal comes after `acquire`
+        # looked for one and before there is a command to send it to. It is
+        # raised in this process at exactly that point. Mutation: the start
+        # not sending a kept signal; the command then runs its 20 s.
+        if ignoredAtStart(signalNumber):
+          echo "SKIPPED: this process was started with signal ",
+            signalNumber, " ignored, and `acquire` keeps it ignored"
+          skip()
+        else:
+          let root = scratchDir("rqacqrace")
+          let socket = root / "d.sock"
+          let env = privateEnv(socket)
+          let daemon = launchOwned(root, socket, env, daemonArgs(root, socket))
+          defer:
+            stopOwned(daemon)
+            removeDir(root)
+          usePrivateEndpoint(env)
+          var client = connect(endpointForPath(socket))
+          defer: client.close()
+          var session = client.registerSession("acquire-race", "0")
+          resetStopForTests()
+          let started = epochTime()
+          let execution = session.runWithLease(
+            resourceRequest("race", milliCpu(1000), bytes(1'u64 shl 26)),
+            commandSpec([findExe("sleep", followSymlinks = false), "20"]),
+            waitForQueued = true, signals = signalledDuringLaunch(signalNumber))
+          let seconds = epochTime() - started
+          resetStopForTests()
+          signal(SIGTERM, SIG_DFL)
+          signal(SIGHUP, SIG_DFL)
+          signal(SIGINT, SIG_DFL)
+          checkpoint "ended after " & $seconds & " s"
+          # The command was started, and ended by the signal.
+          check execution.stoppedBySignal == 0
+          check seconds < 10.0
+          check execution.leaseReleased
+          check cli(env, ["leases", "--json"]).output.strip() ==
+            "{\"leases\":[]}"
+
+    test "acquire, once its command is reaped: no signal goes to its old pid":
+      # The pid may name another process by then. SIGCONT, so that the
+      # mutation signals a stranger with nothing that could harm it.
+      # Mutation: `launchForwarding` leaving its target set at the reap.
+      let root = scratchDir("rqacqreap")
+      let socket = root / "d.sock"
+      let env = privateEnv(socket)
+      let daemon = launchOwned(root, socket, env, daemonArgs(root, socket))
+      defer:
+        stopOwned(daemon)
+        removeDir(root)
+      usePrivateEndpoint(env)
+      var client = connect(endpointForPath(socket))
+      defer: client.close()
+      var session = client.registerSession("acquire-reaped", "0")
+      for handler in [forwardStop, forwardStopToGroup]:
+        resetStopForTests()
+        let execution = session.runWithLease(
+          resourceRequest("reaped", milliCpu(1000), bytes(1'u64 shl 26)),
+          commandSpec(["/bin/sh", "-c", "exit 3"]),
+          waitForQueued = true, signals = acquireTerminationHooks())
+        check execution.process.exitCode == 3
+        check pendingStop() == 0
+        handler(SIGCONT)
+        check pendingStop() == SIGCONT
+      resetStopForTests()
+      signal(SIGTERM, SIG_DFL)
+      signal(SIGHUP, SIG_DFL)
+      signal(SIGINT, SIG_DFL)
 else:
   platformUnavailable("t_run_signal_before_launch", "POSIX",
     "SIGTERM and SIGHUP forwarding is POSIX-only")
