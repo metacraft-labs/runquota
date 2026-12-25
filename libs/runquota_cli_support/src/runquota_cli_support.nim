@@ -233,6 +233,13 @@ proc statusMemoryCapMode(root: CgroupRoot; unitUnsafe: string):
     placementReason: root.reason,
     unitUnsafe: unitUnsafe)).mode
 
+proc printWarnings(statusJson: string) =
+  ## The daemon's `warnings`, one line each; an older daemon sends none.
+  let warnings = parseJson(statusJson){"warnings"}
+  if not warnings.isNil and warnings.kind == JArray:
+    for warning in warnings:
+      echo "warning: " & warning.getStr().replace('\n', ' ')
+
 proc printStatus(json: bool): int =
   var client = connectDefault()
   defer: client.close()
@@ -295,6 +302,11 @@ proc printStatus(json: bool): int =
     echo "total_granted: " & $status.totalGranted
     echo "total_finished: " & $status.totalFinished
     if statusJson.len > 0:
+      try:
+        printWarnings(statusJson)
+      except JsonParsingError, ValueError:
+        stderr.writeLine("runquota status: could not read the warnings: " &
+          getCurrentExceptionMsg())
       try:
         printAdmissionCounters(statusJson)
       except JsonParsingError, KeyError, ValueError:

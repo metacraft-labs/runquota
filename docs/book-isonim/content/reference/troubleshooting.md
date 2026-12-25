@@ -49,6 +49,14 @@ conclude from a broken instrument that the system is fast.*
 
 ## The daemon starts but capture is off
 
+`runquota status` prints a `warning:` line, and `runquota status --json` and
+`runquota leases --json` carry it in `warnings`, when the daemon was asked to
+record and cannot use its store. In `runquota leases --json`, `warnings` is
+present only when there is a warning; `runquota status --json` always has the
+list. Leases are granted all the same. A store that a newer release has migrated
+is refused and left as it is: go back to that release, or put back the copy made
+before the upgrade.
+
 Capture is on by default, so a daemon that is not recording says why in its
 startup lines. The common reason:
 

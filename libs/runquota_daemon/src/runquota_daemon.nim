@@ -2436,6 +2436,24 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
         ",\"problem\":" & jsonEscape(problems.join("; ")) & "}")
   "{\"affected\":" & $affected & ",\"leases\":[" & named.join(",") & "]}"
 
+proc storeWarning(daemon: RunQuotaDaemon): string =
+  ## That this daemon records nothing although it was asked to, or "". Leases
+  ## are granted without a store as with one, so nothing else shows it: after
+  ## a return to a release that does not know the store's schema it could go
+  ## on for months. An operator who turned recording off needs no warning, and
+  ## a check still running has no verdict yet.
+  if daemon.observationStore.isNil: return ""
+  case daemon.observationStore.status
+  of ssOpen, ssDisabled, ssVerifying: ""
+  of ssNoSqliteTool, ssCorrupt, ssUnwritable, ssRefusedNewer:
+    "this daemon cannot use its observation store, so nothing is recorded: " &
+      observationStoreReport(daemon.observationStore)
+
+proc warningsJson(daemon: RunQuotaDaemon): string =
+  ## `warnings`: what the caller should be told whatever it asked for.
+  let store = daemon.storeWarning()
+  "[" & (if store.len > 0: jsonEscape(store) else: "") & "]"
+
 proc leaseFileJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   let file = daemon.leaseFile
   let state =
@@ -4346,7 +4364,8 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     # THIS RUN, and the lease file that carries its running leases to the
     # next one: a file it refused is named here with the version found.
     ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
-    ",\"lease_file\":" & daemon.leaseFileJson(viewer) & "}"
+    ",\"lease_file\":" & daemon.leaseFileJson(viewer) &
+    ",\"warnings\":" & daemon.warningsJson() & "}"
 
 proc planJson(plan: openArray[LeasePlanPhase]): string =
   ## A declared plan as inspected: `null` when none, else its phases.
@@ -4491,7 +4510,10 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
         ",\"message\":" & jsonEscape(lease.queueDiagnostic.message) &
         ",\"detail\":" & jsonEscape(lease.queueDiagnostic.detail) & "}" &
     "}")
-  result.add("]}")
+  # Only when there is one: scripts compare the empty answer as a text.
+  let warnings = daemon.warningsJson()
+  result.add("]" & (if warnings != "[]": ",\"warnings\":" & warnings else: "") &
+    "}")
 
 proc pinnedKeys*(config: DaemonConfig): seq[string] =
   ## The host-file keys a flag overrides for this launch, in the file's own

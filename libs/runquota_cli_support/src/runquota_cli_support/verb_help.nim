@@ -93,7 +93,8 @@ const
     "    {min_milli, preferred_milli, granted_milli, target_milli, ...},\n" &
     "    reclaimed, virtual_machine, diagnostic {code, message, detail}};\n" &
     "    another owner's lease shows only id, other_owner, state, purpose,\n" &
-    "    resources and width\n"
+    "    resources and width; and \"warnings\": [...], one text each,\n" &
+    "    only when there is one\n"
   InspectionDetails =
     "  flags:\n" &
     "    --json   required: the answer is the daemon's inspection JSON\n" &

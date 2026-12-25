@@ -121,6 +121,9 @@ when defined(posix):
       "--cpu-milli", $BudgetCpuMilli,
       "--memory-bytes", $BudgetMemoryBytes] &
       pinnedCpuPressureArgs(scene.root / "pressure")
+    # A scene records nothing, unless its caller names a store.
+    if "--observation-db" in extra:
+      result.delete(result.find("--no-write-stats"))
     for arg in extra: result.add(arg)
 
   proc describePath*(path: string): string =
