@@ -38,11 +38,13 @@
 #   milestone   a private plan's milestone or invariant id (`M13a`, `OS-4`,
 #               `MV3`). Say what the milestone delivered or what the
 #               invariant requires instead.
-#   host        an internal host or a person's account name. Name the role
-#               instead: "a 32-core Linux CI host", "a macOS workstation".
-#   agent       the name of an agent session that worked on the code.
+#   host, agent an internal host, a person's account name, or the name of an
+#               agent session that worked on the code. Name the role instead:
+#               "a 32-core Linux CI host", "a macOS workstation". The names
+#               are NOT in this script (PRIVATE NAMES below).
 #   path        a tracked FILE NAME carrying a milestone id (`_m13_`,
-#               `-m5-`) or a host name. Name the file for what it holds.
+#               `-m5-`) or one of the private names. Name the file for what
+#               it holds.
 #   issue       a dated issue path (`issues/YYYY-MM-DD-...`) that names none of
 #               this repository's own `issues/` files. Issues recorded in a
 #               private repository use the same layout, so a bare path is
@@ -51,11 +53,32 @@
 #               of a tracked `issues/` file, so a path wrapped across two
 #               comment lines still resolves.
 #
+# PRIVATE NAMES. A list of internal names in a public script would publish
+# them, so the check reads them from a file outside this repository:
+#   RUNQUOTA_PRIVATE_NAMES_FILE      the file's absolute path
+#   RUNQUOTA_PRIVATE_NAMES_REQUIRED  not empty: a file that is not set,
+#                                    missing, unreadable or without a
+#                                    pattern of each kind fails the check
+# Without the file, as in public CI, the check says that these names were NOT
+# CHECKED and goes on with everything else. pre-commit hides the output of a
+# check that passes, so a commit does not show this: set the second variable
+# wherever the file should be. The file is read as lines and
+# never executed; `#` starts a comment line:
+#   host||REGEX   agent|-i|REGEX   a content pattern; `-i` or nothing
+#   path||REGEX                    a pattern for file names, any case
+#   sample|KIND|TEXT               a text the KIND's patterns must find
+#   clean|TEXT                     a text that no content pattern may match
+# KIND is host, agent or path. Every pattern must find a sample of its kind,
+# and every sample must be found by a pattern of its kind, or the check
+# fails: a pattern that matches nothing checks nothing, and a sample that
+# nothing finds shows that a pattern was lost.
+#
 # ZERO TOLERANCE. Every such reference was rewritten when this check was
 # added, so there is no baseline to ratchet: one match fails the check.
 #
 # TWO EXCLUSIONS: this script, which has to spell the patterns to search for
-# them (its self-test assembles its samples from parts at run time); and a
+# them (its self-test assembles its samples from parts at run time; it is
+# still scanned for the private names); and a
 # library's vendored third-party sources (`libs/*/src/*/vendor/`), which
 # are another project's unmodified code, not this repository's writing:
 # zstd's `MEM_write64(dt, D4)` is C, not a cited decision. Each vendored
@@ -113,11 +136,6 @@ patterns=(
   # every existing store's schema and of its canonical digest, so changing
   # it would make identical stores of two builds digest differently.
   'milestone|--not -e Apple.M[[:digit:]] --and --not -e immutable.after.write.\(OS-3\) --and|(^|[^[:alnum:]_])(M[0-9]+[a-z]?|OS-[0-9]+|SM-[0-9]+|MS-[0-9]+|MV[0-9]+|MP[0-9]+)([^[:alnum:]_]|$)'
-  # Internal hosts, the people behind them, and the agents that work on
-  # them. Name a host by its role instead: "a 32-core Linux CI host".
-  'host|-i|high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|(^|[^[:alnum:]_])(bare|gpu-server)-[0-9]+|home-pc|(^|[^[:alnum:]_])xps(-[a-z0-9]+)?([^[:alnum:]_]|$)|wincibare|win-hms|eli-pc|zahary'
-  'host||(^|[^[:alnum:]_/-])m[34]([^[:alnum:]_-]|$)'
-  'agent|-i|(^|[^[:alnum:]_])(rq-[a-z0-9]+-mgr|rq-memcap(-win|-mac)?|rq-daemon|agent-upgrades|cg5-edges)([^[:alnum:]_-]|$)'
 )
 
 # Files whose bytes are not prose: vector path data (`M200-520q...`) and
@@ -132,11 +150,74 @@ vendored=(':(exclude,glob)libs/*/src/*/vendor/**/*.[ch]'
 # in content they are fixture labels and one wire token, `m1-lease`, which
 # every client has sent in its handshake capabilities since the first
 # release and which therefore stays as it is.
-path_pattern='(^|[/_.-])m[0-9]+[a-z]?([/_.-]|$)|high-mem-server|-ci-bare|eli-pc|zahary|(^|[/_.-])m4([/_.-]|$)'
+path_pattern='(^|[/_.-])m[0-9]+[a-z]?([/_.-]|$)'
 
-# bad_paths <file listing>: the listed paths that name a plan id or a host.
+# --- Private names ---------------------------------------------------------
+private_patterns=()
+private_paths=()
+private_samples=()
+private_clean=()
+# read_private_names <file>: fills the four arrays. A line of any other form
+# is an error, so a misspelled entry cannot silently check nothing. The flag
+# is limited to `-i`: `git grep` has options that start a program.
+read_private_names() {
+  local line n=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    # With a CR kept from a file with CRLF line ends, a pattern would find
+    # its sample, which ends the same way, and nothing in the tree.
+    line=${line%$'\r'}
+    case $line in
+    '' | '#'*) ;;
+    'host||'?* | 'host|-i|'?* | 'agent||'?* | 'agent|-i|'?*) private_patterns+=("$line") ;;
+    'path||'?*) private_paths+=("${line#path||}") ;;
+    'sample|host|'?* | 'sample|agent|'?* | 'sample|path|'?*) private_samples+=("${line#sample|}") ;;
+    'clean|'?*) private_clean+=("${line#clean|}") ;;
+    *)
+      # The line itself is not printed: it may hold a private name.
+      echo "check_private_references: line $n of the private names file has no known form" >&2
+      return 1
+      ;;
+    esac
+  done <"$1"
+}
+names_file=${RUNQUOTA_PRIVATE_NAMES_FILE:-}
+names_problem=
+if [[ -z $names_file ]]; then
+  names_problem="RUNQUOTA_PRIVATE_NAMES_FILE is not set"
+elif [[ $names_file != /* ]]; then
+  names_problem="RUNQUOTA_PRIVATE_NAMES_FILE is not an absolute path"
+elif [[ ! -f $names_file || ! -r $names_file ]]; then
+  names_problem="the private names file is missing or unreadable"
+else
+  read_private_names "$names_file" || exit 1
+  # The message at the end speaks for all three kinds, so none may be absent.
+  kinds=$(printf '%s\n' "${private_patterns[@]%%|*}" "${private_paths[@]/#*/path}")
+  for kind in host agent path; do
+    if ! grep -q -x "$kind" <<<"$kinds"; then
+      names_problem="the private names file holds no $kind pattern"
+      private_patterns=()
+      private_paths=()
+      private_samples=()
+      private_clean=()
+      break
+    fi
+  done
+fi
+if [[ -n $names_problem ]]; then
+  if [[ -n ${RUNQUOTA_PRIVATE_NAMES_REQUIRED:-} ]]; then
+    echo "check_private_references: $names_problem, and RUNQUOTA_PRIVATE_NAMES_REQUIRED demands it" >&2
+    exit 1
+  fi
+  echo "check_private_references: host and agent names NOT CHECKED: $names_problem"
+fi
+
+# bad_paths <file listing>: the listed paths that name a plan id or one of
+# the private names.
 bad_paths() {
-  grep -i -E -e "$path_pattern" <<<"$1" | sed 's/^/path\t/' || true
+  local args=(-e "$path_pattern") extra
+  for extra in "${private_paths[@]}"; do args+=(-e "$extra"); done
+  grep -i -E "${args[@]}" <<<"$1" | sed 's/^/path\t/' || true
 }
 
 # scan <extra git-grep options...> -- <pathspec...>: every match of every
@@ -220,21 +301,12 @@ printf 'invariant (OS%s4) holds\n' "$dash" >"$scratch/milestone-2.txt"
 printf 'the %s3 table\n' "MV" >"$scratch/milestone-3.txt"
 printf 'asks (SM%s7) for it\n' "$dash" >"$scratch/milestone-4.txt"
 printf 'the (MS%s2 shape)\n' "$dash" >"$scratch/milestone-5.txt"
-printf 'load 24 on nixos-ci%sbare-002\n' "$dash" >"$scratch/host-1.txt"
-printf 'the bare%s003 case\n' "$dash" >"$scratch/host-4.txt"
-printf 'measured on %s3) once\n' "m" >"$scratch/host-5.txt"
-printf 'the xps%snixos push\n' "$dash" >"$scratch/host-6.txt"
-printf 'on Darwin 25.5.0, %s4).\n' "m" >"$scratch/host-2.txt"
-printf 'under /Users/%s/work\n' "zahary" >"$scratch/host-3.txt"
-printf 'flagged to rq-reform%smgr.\n' "$dash" >"$scratch/agent-1.txt"
-printf 'found by rq-memcap%swin, 2026\n' "$dash" >"$scratch/agent-2.txt"
 printf '%s\n' \
   'issues/2026-09-29-windows-daemon.md and docs/usage_guide/daemon.md' \
   'nim-cli-spec, the 9-pm run, README.md, socket-baseline.md' \
   'libs/runquota_spec/x and a spec/ dir and RQE without a dash' \
   'nix/infra/docs is a path inside this repository' \
   'an Apple M3 Max, MiB, MAX_M, OSX, the m1-lease token' \
-  'rq-memcap-sleeper-1 and rq-daemon-start-x in a temp dir, a m4a file' \
   'a 32-core Linux CI host and a macOS workstation' \
   'XFS-4, OFS-2, a 3D view, a G12x7 grid, GPT-4, D2D, 2 GiB, UTF-8 and SHA-256' \
   'docs/database.md §"Provisioning" and RFC 3986 § 3.1' \
@@ -246,8 +318,7 @@ printf '<path d="M200-520q-33,0-56.5" />\n' >"$scratch/icon.svg"
 control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
 for planted in repository-1 repository-2 repository-3 repository-4 document-1 \
   document-2 document-3 document-4 document-5 plan-1 id-1 id-2 id-3 id-4 \
-  id-5 id-6 id-7 id-8 id-9 id-10 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5 host-1 host-2 \
-  host-3 host-4 host-5 host-6 agent-1 agent-2; do
+  id-5 id-6 id-7 id-8 id-9 id-10 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then
     echo "check_private_references: NEGATIVE CONTROL FAILED: the $want pattern does not find $planted.txt" >&2
@@ -266,13 +337,13 @@ fi
 control=$(bad_paths "$(printf '%s\n' \
   'benchmarks/lib/runquota_m13_bench.nim' \
   'scripts/run-m5-benchmark.sh' \
-  'issues/2026-12-02-five-tests-fail-on-macos-m4.md' \
+  'issues/2026-12-02-five-tests-fail-on-macos-m7.md' \
   'benchmarks/lib/runquota_lease_bench.nim' \
   'libs/runquota_mmap/src/x.nim')")
 if [[ $control != "$(printf 'path\t%s\n' \
   'benchmarks/lib/runquota_m13_bench.nim' \
   'scripts/run-m5-benchmark.sh' \
-  'issues/2026-12-02-five-tests-fail-on-macos-m4.md')" ]]; then
+  'issues/2026-12-02-five-tests-fail-on-macos-m7.md')" ]]; then
   echo "check_private_references: NEGATIVE CONTROL FAILED: the file-name rule reported:" >&2
   printf '%s\n' "${control:-<nothing>}" >&2
   exit 1
@@ -287,6 +358,57 @@ if [[ $control != "$(printf 'issue\tc:3:issues/2026-01-02-recorded-elsewhere.md'
   exit 1
 fi
 
+# The private names' own control: every pattern finds a sample of its kind,
+# every sample is found, and no content pattern finds a clean text. Messages
+# count, and never print a name; so the search's own error text, which
+# quotes the pattern, is dropped, and an error counts as "not found".
+# finds <kind> <flag> <regex> <text>: with the tool that searches the tree.
+finds() {
+  if [[ $1 == path ]]; then
+    grep -q -i -E -e "$3" <<<"$4" 2>/dev/null
+  else
+    printf '%s\n' "$4" >"$scratch/private/text"
+    # shellcheck disable=SC2086  # the flag is -i or nothing
+    (cd "$scratch/private" && git grep --no-index -q -a -E $2 -e "$3" -- text) 2>/dev/null
+  fi
+}
+mkdir "$scratch/private"
+sample_found=()
+control_number=0
+for entry in "${private_patterns[@]}" "${private_paths[@]/#/path|-i|}"; do
+  control_number=$((control_number + 1))
+  kind=${entry%%|*}
+  entry=${entry#*|}
+  flag=${entry%%|*}
+  pattern=${entry#*|}
+  hit=0
+  for i in "${!private_samples[@]}"; do
+    sample=${private_samples[i]}
+    if [[ $sample == "$kind|"* ]] && finds "$kind" "$flag" "$pattern" "${sample#*|}"; then
+      hit=1
+      sample_found[i]=1
+    fi
+  done
+  if ((hit == 0)); then
+    echo "check_private_references: NEGATIVE CONTROL FAILED: private $kind pattern $control_number finds none of its samples" >&2
+    exit 1
+  fi
+  [[ $kind != path ]] || continue
+  for sample in "${private_clean[@]}" "$(<"$scratch/clean.txt")"; do
+    if finds "$kind" "$flag" "$pattern" "$sample"; then
+      echo "check_private_references: NEGATIVE CONTROL FAILED: private $kind pattern $control_number matches a clean text" >&2
+      exit 1
+    fi
+  done
+done
+for i in "${!private_samples[@]}"; do
+  if [[ -z ${sample_found[i]:-} ]]; then
+    echo "check_private_references: NEGATIVE CONTROL FAILED: no pattern finds private ${private_samples[i]%%|*} sample $((i + 1))" >&2
+    exit 1
+  fi
+done
+patterns+=("${private_patterns[@]}")
+
 # --- The tree --------------------------------------------------------------
 tracked=$(git ls-files | wc -l)
 if ((tracked < TRACKED_FILE_FLOOR)); then
@@ -296,6 +418,13 @@ fi
 
 found=$(scan -- . ":(exclude,literal)$self" "${not_prose[@]}" \
   "${vendored[@]}") || exit 1
+# This script is excluded above because it spells the public patterns. The
+# private ones are not in it, so for them it is a file like any other.
+patterns=("${private_patterns[@]}")
+own=$(scan -- ":(literal)$self") || exit 1
+if [[ -n $own ]]; then
+  found=$(printf '%s\n%s' "$found" "$own" | grep -v '^$' || true)
+fi
 named=$(bad_paths "$(git ls-files)")
 if [[ -n $named ]]; then
   found=$(printf '%s\n%s' "$found" "$named" | grep -v '^$' || true)
@@ -319,4 +448,8 @@ if [[ -n $found ]]; then
   printf '%s\n' "$found" | sort -t$'\t' -k2 | sed 's/^/  /' >&2
   exit 1
 fi
-echo "check_private_references: $tracked tracked files, no private references."
+if [[ -n $names_problem ]]; then
+  echo "check_private_references: $tracked tracked files, no private references; host and agent names NOT CHECKED."
+else
+  echo "check_private_references: $tracked tracked files, no private references, host and agent names included."
+fi
