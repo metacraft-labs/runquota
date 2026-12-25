@@ -832,6 +832,9 @@ type
       ## ``declaredRepositories`` at most
       ## ``MaxDeclaredIdentitiesPerConnection`` entries.
     insideAnswer*: InsideAnswer
+      ## The `inside_lease` answer for the host-lease request frame being
+      ## handled, walked on this connection's worker BEFORE the frame took
+      ## the daemon-wide lock. Set and consumed by the same frame.
     insideStored*: seq[uint64]
       ## The leases this frame stored an `inside_lease` answer on, counted
       ## and logged once the frame's admission pass has run, under the same
@@ -839,9 +842,6 @@ type
     peerStartStamp*: uint64
       ## The peer's start stamp, read at `Hello`, so the walk starts only
       ## from the process that said it; 0 when it could not be read.
-      ## The `inside_lease` answer for the host-lease request frame being
-      ## handled, walked on this connection's worker BEFORE the frame took
-      ## the daemon-wide lock. Set and consumed by the same frame.
     preparedDeclaration*: PreparedDeclaration
       ## The store half of the `DeclareExtension` frame being handled, done
       ## on this connection's worker BEFORE the request took the daemon-wide

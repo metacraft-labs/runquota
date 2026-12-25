@@ -193,8 +193,24 @@ suite "the leases a walk can match":
     daemon.leases[2] = LeaseRow(id: leaseId(2), state: leaseStateRunning,
       peer: me, childProcessId: 41, childStartStamp: 410)
     let children = daemon.runningLeaseChildren(me)
-    check children.len == 1 and children[0].leaseId == 2'u64
+    check children.len == 2
     check walkAncestors(40, 400, Me, children, chain).kind == iaNotInside
+
+  test "a process its in-process holder launched is inside that lease":
+    # 40 holds lease 1 in-process and launched 50, which holds nothing and
+    # asks: 50 runs in lease 1's tree. The skip is at hop 0 only.
+    # Mutation: the in-process lease skipped at every hop.
+    var daemon: RunQuotaDaemon
+    let holder = PeerIdentity(processId: 40, userId: Me)
+    daemon.leases[1] = LeaseRow(id: leaseId(1), state: leaseStateRunning,
+      peer: holder, childProcessId: 40, childStartStamp: 400)
+    let tree = table([(50'u64, hop(40, 500)), (40'u64, hop(30, 400)),
+      (30'u64, hop(20, 300)), (20'u64, hop(1, 200)), (1'u64, hop(0, 1))])
+    let answer = walkAncestors(50, 500, Me,
+      daemon.runningLeaseChildren(PeerIdentity(processId: 50, userId: Me)),
+      tree)
+    check answer.kind == iaInside
+    check answer.leaseId == 1'u64
 
   test "a child its client launched under a second lease is still inside it":
     # The client 40 holds lease 1 in-process and launched 41 under lease 2;
@@ -236,11 +252,22 @@ suite "the walk runs outside the daemon lock":
         else:
           inc held
         chain(processId)
-    let answer = answerInsideOffLock(PeerIdentity(processId: 40, userId: Me),
-      400, false, reader)
+    # AT THE CALL SITE: the frame loop's own call, as a host-lease request
+    # makes it. A frame of any other kind walks nothing.
+    var context = ConnectionContext(peer: PeerIdentity(processId: 40,
+      userId: Me), peerStartStamp: 400)
+    context.walkBeforeTheLock(rqStatusRequest, reader)
+    check hops == 0
+    check context.insideAnswer.kind == iaPending
+    context.walkBeforeTheLock(rqRequestLease, reader)
     check hops == 3
     check held == 0
-    check answer.kind == iaInside and answer.leaseId == 7'u64
+    check context.insideAnswer.kind == iaInside
+    check context.insideAnswer.leaseId == 7'u64
+    hops = 0
+    context.walkBeforeTheLock(rqOfferCandidates, reader)
+    check hops == 3
+    check held == 0
     sharedDaemon.daemon.leases.del(7)
 
 suite "reading one hop":

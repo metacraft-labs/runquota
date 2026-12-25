@@ -64,10 +64,14 @@ type
 
   LeaseChild* = object
     ## A running lease's child as recorded at `LeaseRunning`, copied under the
-    ## daemon lock for the walk: three numbers, nothing else.
+    ## daemon lock for the walk: three numbers and one flag, nothing else.
     leaseId*: uint64
     processId*: uint64
     startStamp*: uint64
+    inProcess*: bool
+      ## HELD IN-PROCESS: the lease's client reported itself as the child.
+      ## Skipped at hop 0 only: a request its own process makes is not made
+      ## from inside it, but a process it launched is in its tree.
 
   ProcessHop* = object
     ## What the walk reads of one process.
@@ -127,6 +131,8 @@ proc walkAncestors*(requester, requesterStamp: uint64; requesterUid: uint64;
     if seen.userId != requesterUid:
       crossed = true
     for child in children:
+      if hop == 0 and child.inProcess:
+        continue
       if child.processId == pid and child.startStamp != 0'u64 and
           child.startStamp == seen.startStamp:
         if crossed:

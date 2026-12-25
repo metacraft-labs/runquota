@@ -3631,17 +3631,34 @@ proc runningLeaseChildren(daemon: RunQuotaDaemon;
   ## The children of the running host leases of the requester's owner, as
   ## recorded at `LeaseRunning`, copied for the walk (`inside_lease`). A
   ## lease whose client runs in another pid namespace is left out: its pid
-  ## names nothing here. So is a lease HELD IN-PROCESS, whose client
-  ## reported itself as the child: it has no tree of its own, one process
-  ## can hold several such leases at once, and a request that process makes
-  ## next is not made from inside any of them.
+  ## names nothing here. A lease HELD IN-PROCESS, whose client reported
+  ## itself as the child, is copied with `inProcess`: the walk skips it at
+  ## hop 0 only, since a request that process makes is not made from inside
+  ## any of the leases it holds, but a process it launched is in its tree.
   let owner = ownerKeyOf(requester)
   for id, lease in daemon.leases.pairs:
     if lease.state == leaseStateRunning and lease.childProcessId != 0'u64 and
-        lease.childProcessId != lease.peer.processId and
         not lease.foreignPidNamespace and ownerKeyOf(lease.peer) == owner:
       result.add(LeaseChild(leaseId: id, processId: lease.childProcessId,
-        startStamp: lease.childStartStamp))
+        startStamp: lease.childStartStamp,
+        inProcess: lease.childProcessId == lease.peer.processId))
+
+proc insideStillHolds(daemon: RunQuotaDaemon; answer: InsideAnswer): bool =
+  ## An `inside` answer holds while the lease it names is still in the table
+  ## and running with the child it matched.
+  answer.kind == iaInside and daemon.leases.hasKey(answer.leaseId) and
+    daemon.leases[answer.leaseId].state == leaseStateRunning and
+    daemon.leases[answer.leaseId].childProcessId == answer.childProcessId and
+    daemon.leases[answer.leaseId].childStartStamp == answer.childStartStamp
+
+proc currentInside(daemon: RunQuotaDaemon; answer: InsideAnswer): InsideAnswer =
+  ## The answer as it reads NOW: an `inside` whose lease has left, or no
+  ## longer runs with that child, reads `unknown` / `gone`, and is neither
+  ## shown as inside nor counted.
+  if answer.kind == iaInside and not daemon.insideStillHolds(answer):
+    unknownAnswer(iuGone)
+  else:
+    answer
 
 proc storeInsideLease(daemon: var RunQuotaDaemon; id: uint64;
                       answer: InsideAnswer) =
@@ -3650,16 +3667,9 @@ proc storeInsideLease(daemon: var RunQuotaDaemon; id: uint64;
   ## lease it names is still in the table and running with the child it
   ## matched; otherwise it is `unknown` / `gone`, never `not-inside`. Never
   ## read by admission; counted and logged by `noteSelfWaits`.
-  var stored = answer
-  if answer.kind == iaInside:
-    let named = answer.leaseId
-    if daemon.leases.hasKey(named) and
-        daemon.leases[named].state == leaseStateRunning and
-        daemon.leases[named].childProcessId == answer.childProcessId and
-        daemon.leases[named].childStartStamp == answer.childStartStamp:
-      stored.label = daemon.leases[named].label
-    else:
-      stored = unknownAnswer(iuGone)
+  var stored = daemon.currentInside(answer)
+  if stored.kind == iaInside:
+    stored.label = daemon.leases[stored.leaseId].label
   daemon.leases[id].insideLease = stored
 
 proc noteSelfWaits(daemon: var RunQuotaDaemon; ids: openArray[uint64]) =
@@ -3674,8 +3684,7 @@ proc noteSelfWaits(daemon: var RunQuotaDaemon; ids: openArray[uint64]) =
     let request = daemon.leases[id]
     let named = request.insideLease.leaseId
     if request.state != leaseStateQueued or
-        request.insideLease.kind != iaInside or
-        not daemon.leases.hasKey(named):
+        not daemon.insideStillHolds(request.insideLease):
       continue
     inc daemon.selfWaitsTotal
     let session = request.sessionId.value
@@ -3690,12 +3699,14 @@ proc noteSelfWaits(daemon: var RunQuotaDaemon; ids: openArray[uint64]) =
         ") and names no parent: it waits for capacity its own ancestor holds")
 
 proc selfWaitCounts(daemon: RunQuotaDaemon): tuple[inside, unknown: int] =
-  ## Queued host-lease requests answered `inside`, and those `unknown`.
+  ## Queued host-lease requests answered `inside`, and those `unknown`, as
+  ## they read now (`currentInside`).
   for lease in daemon.leases.values:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
-      if lease.insideLease.kind == iaInside:
+      let inside = daemon.currentInside(lease.insideLease)
+      if inside.kind == iaInside:
         inc result.inside
-      elif lease.insideLease.isUnknown:
+      elif inside.isUnknown:
         inc result.unknown
 
 proc leaseDecision(lease: LeaseRow; kind: LeaseDecisionKind;
@@ -4595,7 +4606,8 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
         # TREE while naming no parent, as decided when it was queued. A
         # sub-lease named its parent and carries no member.
       (if lease.parentLeaseId == 0'u64:
-        "\"inside_lease\":" & lease.insideLease.insideLeaseJson & ","
+        "\"inside_lease\":" &
+          daemon.currentInside(lease.insideLease).insideLeaseJson & ","
       else: "") &
       # A BUILD ENGINE'S SUB-LEASE and the figure it is judged by (0 when
       # the action has none); what it holds is `resources.memory_bytes`.
@@ -13838,6 +13850,17 @@ proc answerInsideOffLock(peer: PeerIdentity; peerStamp: uint64;
   insideLeaseAnswer(peer.processId, peerStamp, peer.userId,
     foreignPidNamespace, children, read)
 
+proc walkBeforeTheLock(context: var ConnectionContext; kind: RqspMessageKind;
+                       read: HopReader = nil) =
+  ## THE FRAME LOOP'S CALL, before the frame takes the daemon lock: a
+  ## host-lease request's `inside_lease` answer, walked off the lock
+  ## (`answerInsideOffLock`) and stored on the context for `handleRequest`
+  ## to store on the request under it. Any other frame walks nothing. Shown
+  ## only: admission never reads it.
+  if kind in {rqOfferCandidates, rqRequestLease}:
+    context.insideAnswer = answerInsideOffLock(context.peer,
+      context.peerStartStamp, context.foreignPidNamespace, read)
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -13936,14 +13959,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
             continue
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
-        if frame.header.messageKind in {rqOfferCandidates, rqRequestLease}:
-          # OUTSIDE THE LOCK: whether this host-lease request comes from
-          # inside a running lease's own tree reads one /proc entry per
-          # ancestor. Only the running leases' children are copied under the
-          # lock; the answer is stored on the request under it, by
-          # `handleRequest`. Shown only: admission never reads it.
-          context.insideAnswer = answerInsideOffLock(context.peer,
-            context.peerStartStamp, context.foreignPidNamespace)
+        # OUTSIDE THE LOCK: whether a host-lease request comes from inside
+        # a running lease's own tree reads one /proc entry per ancestor.
+        context.walkBeforeTheLock(frame.header.messageKind)
         if frame.header.messageKind in {rqExportSince, rqAckExport,
                                         rqBackfillJournal}:
           # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an

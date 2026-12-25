@@ -19,12 +19,13 @@
 ## NO MOCKS: a real `RunQuotaDaemon`, its real lease table and the real
 ## removal path (`removeLeaseFromTable`).
 
-import std/[os, sets, tables, unittest]
+import std/[os, sets, strutils, tables, unittest]
 
 import runquota_core
 import runquota_ipc
 import runquota_protocol
 import runquota_daemon {.all.}
+import runquota_daemon/host_administrator
 import runquota_daemon/inside_lease
 
 const GiB = 1024'u64 * 1024'u64 * 1024'u64
@@ -140,5 +141,26 @@ suite "the self-wait log is bounded by the live leases":
     check daemon.leases[request].insideLease.kind == iaInside
     check daemon.selfWaitsTotal == 0'u64
     check daemon.selfWaitsLogged.len == 0
+
+  test "an inside request whose lease has left is no longer shown or counted":
+    # Stored while its lease ran; the lease then finishes, or leaves the
+    # table. Mutation: the stored answer is read as it was stored.
+    var daemon = testDaemon()
+    let outerSession = daemon.session(1)
+    let innerSession = daemon.session(2)
+    let outer = daemon.running(outerSession, "outer", 4001, 70)
+    let waiting = daemon.ask(innerSession, "waiting", daemon.insideOf(outer))
+    check daemon.leases[waiting].state == leaseStateQueued
+    check daemon.selfWaitCounts().inside == 1
+    check "\"answer\":\"inside\"" in daemon.leasesJson(
+      Viewer(administrator: true))
+    daemon.leases[outer].state = leaseStateFinished
+    check daemon.selfWaitCounts().inside == 0
+    check daemon.selfWaitCounts().unknown == 1
+    let shown = daemon.leasesJson(Viewer(administrator: true))
+    check "\"answer\":\"inside\"" notin shown
+    check "\"reason\":\"gone\"" in shown
+    daemon.removeLeaseFromTable(outer)
+    check daemon.selfWaitCounts().inside == 0
 
 removeDir(root)
