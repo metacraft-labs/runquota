@@ -36,7 +36,7 @@ const
 
 # Nothing here, or anywhere in RunQuota's libraries and executables, starts
 # the ``sqlite3`` command-line tool: a tool named without a directory is
-# found through the PATH, and the daemon runs as a service (SEC-1026).
+# found through the PATH, and the daemon runs as a service.
 # ``tests/unit/t_sqlite_library_candidates`` scans the sources for it.
 
 type

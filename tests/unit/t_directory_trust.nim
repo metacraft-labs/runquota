@@ -1,6 +1,6 @@
 ## The rule that decides whether a Windows directory, and every directory
 ## above it, can be changed only by the system's own principals
-## (`runquota_core/directory_trust`, SEC-1026).
+## (`runquota_core/directory_trust`).
 ##
 ## The rule is a pure function of a directory's owner and DACL, so it is
 ## checked here on every host. The DACLs below are written out as

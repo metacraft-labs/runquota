@@ -131,7 +131,7 @@ try {
     # daemon's pipe (by default only the service's account and a
     # `runquota` group may). SQLite is the system's winsqlite3, which a
     # service finds in the system directory without being told: a service
-    # ignores `RUNQUOTA_SQLITE_LIBRARY` (SEC-1026).
+    # ignores `RUNQUOTA_SQLITE_LIBRARY`.
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\runquotad'
     New-ItemProperty -Path $key -Name Environment -PropertyType MultiString -Force -Value @(
       'RUNQUOTA_ENDPOINT_GROUP=Administrators') | Out-Null

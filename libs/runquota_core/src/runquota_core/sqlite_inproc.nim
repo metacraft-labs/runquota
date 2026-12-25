@@ -41,7 +41,7 @@
 ## 3. The platform's usual names (``libsqlite3.so.0``, ``libsqlite3.dylib``),
 ##    resolved by the system loader.
 ##
-## ON WINDOWS NO CANDIDATE IS A BARE NAME (SEC-1026). The loader would look
+## ON WINDOWS NO CANDIDATE IS A BARE NAME. The loader would look
 ## for a bare ``sqlite3.dll`` in the current directory and on the PATH, and
 ## the daemon runs as a service. So every Windows candidate is an absolute
 ## path, loaded by ``library_search.loadLibraryByPath`` without a search:

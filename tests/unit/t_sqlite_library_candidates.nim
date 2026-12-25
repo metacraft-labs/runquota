@@ -1,5 +1,5 @@
-## Where the stores' SQLite comes from, decided without loading anything
-## (SEC-1026).
+## Where the stores' SQLite comes from, decided without
+## loading anything.
 ##
 ## `sqlite_inproc.sqliteCandidatePlan` is the pure half of the library
 ## lookup: given the platform, the override variable, whether this process

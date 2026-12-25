@@ -1,5 +1,5 @@
 # First, so that on Windows the library search is restricted before any
-# other module loads a library (SEC-1026); see the module. Its initialisation
+# other module loads a library; see the module. Its initialisation
 # does that; the call below asserts it again.
 import runquota_core/library_search
 

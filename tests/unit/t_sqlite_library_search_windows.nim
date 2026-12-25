@@ -1,5 +1,5 @@
 ## On WINDOWS, the observation store's SQLite never comes from the current
-## directory or the PATH (SEC-1026).
+## directory or the PATH.
 ##
 ## The test builds two decoys with the compiler that built it: a DLL whose
 ## initialisation writes a marker file, copied in as `sqlite3.dll` and

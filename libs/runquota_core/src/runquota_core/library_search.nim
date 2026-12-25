@@ -1,5 +1,5 @@
 ## Loading a shared library by its full path, and limiting the directories
-## the Windows loader searches for this process (SEC-1026).
+## the Windows loader searches for this process.
 ##
 ## On Windows a library named without a directory is looked for in a list of
 ## directories that, by default, ends with the process's current directory

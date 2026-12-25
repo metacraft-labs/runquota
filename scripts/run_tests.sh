@@ -348,7 +348,8 @@ done < <(
       find "${RUNQUOTA_TEST_ROOT}" -type f -name 't*.nim' -print0 ||
         printf 'DISCOVERY_FAILED\0'
     else
-      find tests -type f -name 't*.nim' ! -name 't_windows_pipe_group_access.nim' -print0 || printf 'DISCOVERY_FAILED\0' # SEC-1024
+      # Not collected: this one creates a local group and services on its host.
+      find tests -type f -name 't*.nim' ! -name 't_windows_pipe_group_access.nim' -print0 || printf 'DISCOVERY_FAILED\0'
       find libs -path '*/tests/t*.nim' -type f -print0 || printf 'DISCOVERY_FAILED\0'
     fi
   } | LC_ALL=C sort -z

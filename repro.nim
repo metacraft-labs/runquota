@@ -325,7 +325,7 @@ package runquota:
         let normalized = source.replace('\\', '/')
         if normalized.endsWith(".nim") and normalized.extractFilename.startsWith("t") and
             (root == "tests" or "/tests/t" in normalized) and
-            not normalized.endsWith("/t_windows_pipe_group_access.nim"): # SEC-1024
+            not normalized.endsWith("/t_windows_pipe_group_access.nim"): # not collected: it creates a local group and services on its host
           testSources.add(normalized)
     testSources.sort()
     const measurementTests = [
@@ -416,7 +416,7 @@ package runquota:
       # own `winsqlite3.dll` is the library every Windows host has; naming it
       # makes it the only candidate, and `sqlite_inproc` reads a bare file name
       # in this variable as that file in the system directory, never as a
-      # name to search for (SEC-1026). It is the OPERATING SYSTEM's SQLite, not one the
+      # name to search for. It is the OPERATING SYSTEM's SQLite, not one the
       # tool store pins: pinning a library (naming a provisioned package's
       # file in an action's environment) needs Reprobuild DSL features that do
       # not exist yet, so its version is whatever the Windows build ships.

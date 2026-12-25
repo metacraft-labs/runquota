@@ -243,7 +243,7 @@ when defined(windows):
     result = 0
 
   proc enterServiceDirectory() =
-    ## A service's library search and current directory (SEC-1026).
+    ## A service's library search and current directory.
     ##
     ## The search is restricted when `runquota_core/library_search` is
     ## initialised, before any library is loaded; it is asserted again here,

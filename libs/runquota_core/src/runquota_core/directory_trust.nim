@@ -1,5 +1,5 @@
 ## Whether a Windows directory, and every directory above it, can be changed
-## only by the operating system's own principals (SEC-1026).
+## only by the operating system's own principals.
 ##
 ## A library loaded from a directory is only as trustworthy as the set of
 ## accounts that can put a file there. An installation directory that lets

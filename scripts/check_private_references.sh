@@ -30,6 +30,7 @@
 #               way the specs cite one another.
 #   plan        a private milestone plan (`*.milestones.org`).
 #   id          a private requirement or milestone id (`RQE-...`, `AREQ<n>`),
+#               a number of the private issue register (`SEC-<n>`),
 #               and the ids of the fleet store's private plan: requirements
 #               (`FS-<n>`), milestones (`RFS-...`), threat-model goals,
 #               flows and checks (`G<n>`, `FLOW-<n>`, `EVID-<n>`, `CONF-<n>`,
@@ -123,6 +124,8 @@ patterns=(
   'document||(^|[^[:alnum:]_-])RunQuota(-[A-Z][[:alnum:]]*)+([^-.[:alnum:]_]|$)'
   'plan|-i|\.milestones\.org'
   'id||(^|[^[:alnum:]_])(RQE-[A-Z0-9]|AREQ[0-9])'
+  # The private issue register's numbers.
+  'id||(^|[^[:alnum:]_])SEC-[0-9]'
   # The fleet store plan's ids.
   'id||(^|[^[:alnum:]_-])(FS-[0-9]+[a-z]?|RFS-[A-Z0-9]+|FLOW-[0-9]+|EVID-[0-9]+|CONF-[0-9]+|DET-[0-9]+)([^[:alnum:]_]|$)'
   # Its threat-model goals (`G15`) and operator decisions (`D2`) are cited
@@ -296,6 +299,7 @@ printf 'kept as evidence (EVID%s6)\n' "$dash" >"$scratch/id-7.txt"
 printf 'egress policy (CONF%s6)\n' "$dash" >"$scratch/id-8.txt"
 printf 'reaches the sink (DET%s2)\n' "$dash" >"$scratch/id-9.txt"
 printf 'extensions (G%s, approved)\n' "16" >"$scratch/id-10.txt"
+printf 'by full path (SEC%s4711).\n' "$dash" >"$scratch/id-11.txt"
 printf 'as %s13a measured\n' "M" >"$scratch/milestone-1.txt"
 printf 'invariant (OS%s4) holds\n' "$dash" >"$scratch/milestone-2.txt"
 printf 'the %s3 table\n' "MV" >"$scratch/milestone-3.txt"
@@ -309,6 +313,7 @@ printf '%s\n' \
   'an Apple M3 Max, MiB, MAX_M, OSX, the m1-lease token' \
   'a 32-core Linux CI host and a macOS workstation' \
   'XFS-4, OFS-2, a 3D view, a G12x7 grid, GPT-4, D2D, 2 GiB, UTF-8 and SHA-256' \
+  'SEC_PER_MIN, a 30-SEC pause, sec-3, PARSEC-9 and X.509 SEC 1' \
   'docs/database.md §"Provisioning" and RFC 3986 § 3.1' \
   'charts drawn with D3.js, the JVM G1 collector, PCI D3 sleep, G2 hardware' \
   'Apache-License § 4, POSIX-Shell §2.3, grid cell G7.' \
@@ -318,7 +323,7 @@ printf '<path d="M200-520q-33,0-56.5" />\n' >"$scratch/icon.svg"
 control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
 for planted in repository-1 repository-2 repository-3 repository-4 document-1 \
   document-2 document-3 document-4 document-5 plan-1 id-1 id-2 id-3 id-4 \
-  id-5 id-6 id-7 id-8 id-9 id-10 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5; do
+  id-5 id-6 id-7 id-8 id-9 id-10 id-11 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then
     echo "check_private_references: NEGATIVE CONTROL FAILED: the $want pattern does not find $planted.txt" >&2

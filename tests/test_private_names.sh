@@ -130,6 +130,14 @@ rm files/walrus-3.txt
 echo "# seen on walrus-3" >>scripts/check_private_references.sh
 expect "a host name in the check itself" 1 "check_private_references.sh:" "$file=$good"
 
+git checkout-index -f scripts/check_private_references.sh
+# A number of the private issue register, spelled from parts so that the check
+# does not find it here. It needs no file of names.
+echo "loaded by its full path (SEC""-4711)." >files/f7.txt
+expect "a private issue number in a file" 1 "files/f7.txt:1:loaded by its full path" A=1
+echo "loaded by its full path. A 30-SEC pause, SEC_PER_MIN." >files/f7.txt
+expect "the same sentence without the number" 0 "no private references" A=1
+
 if ((failures > 0)); then
   echo "test_private_names: $failures case(s) FAILED"
   exit 1
