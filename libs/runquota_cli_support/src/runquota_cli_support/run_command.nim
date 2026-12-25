@@ -187,6 +187,9 @@ type
       ## does not name; its lease gets no learned memory cap (STATE-DEPENDENT
       ## PEAK above).
     lane*: string
+    stopGraceMillis*: int
+      ## `--stop-grace SECONDS` (or `RUNQUOTA_STOP_GRACE`), in milliseconds;
+      ## -1 until given, and then the default (`DefaultStopGraceMillis`).
       ## `--lane NAME`: the session group this step runs in, or "" to keep
       ## the inherited `RUNQUOTA_SESSION` (LANE above).
     verbose*: bool
@@ -241,9 +244,16 @@ when defined(posix):
     discard
 
   proc installSignalForwarding() =
+    # Under `nohup` a SIGHUP is passed on, and the command ignores it: it
+    # is no stop of this launcher, and starts no stop grace.
+    setHangupNotAStop(ignoredAtStart(SIGHUP))
     signal(SIGTERM, forwardTerminationSignal)
     signal(SIGHUP, forwardTerminationSignal)
     signal(SIGINT, ignoreInterruptHere)
+
+  proc installSignalForwardingForTests*() =
+    ## `run`'s own handlers, as it installs them, for tests.
+    installSignalForwarding()
 
 when defined(posix):
   proc installAcquireForwarding() =
@@ -271,7 +281,7 @@ proc endAcquireForwarding*() =
     for sig in [SIGTERM, SIGHUP, SIGINT]:
       if not ignoredAtStart(sig): signal(sig, SIG_DFL)
 
-proc acquireTerminationHooks*(): TerminationHooks =
+proc acquireTerminationHooks*(stopGraceMillis = -1): TerminationHooks =
   ## `runquota acquire -- CMD` passes SIGTERM and SIGHUP to its command and
   ## SIGINT to the command's process group, from the moment the lease is
   ## granted until the command is reaped. Before that a signal ends
@@ -283,6 +293,10 @@ proc acquireTerminationHooks*(): TerminationHooks =
       int(pendingStop())
     result.launch = proc (spec: CommandSpec): LaunchedProcess {.gcsafe.} =
       launchForwarding(spec)
+    # A stop of `acquire` ends the step (protocol spec, "A step ends with
+    # its launcher's stop").
+    result.stopEndsLeaf = true
+    result.stopGraceGiven = stopGraceMillis
 
 proc stoppedBeforeStart*(verb: string; signal: int): int =
   ## Says that `signal` came before the command was started; the exit status.
@@ -343,7 +357,7 @@ proc resourcesAsked*(options: RunOptions): bool =
 
 proc parseRunArgs*(args: seq[string]; options: var RunOptions;
                    error: var string): bool =
-  options = RunOptions(minWidth: 1)
+  options = RunOptions(minWidth: 1, stopGraceMillis: -1)
   var i = 0
   while i < args.len:
     let arg = args[i]
@@ -418,6 +432,17 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--state-dependent-peak":
       options.stateDependentPeak = true
       inc i
+    of "--stop-grace":
+      if i + 1 >= args.len:
+        error = "--stop-grace needs a number of seconds"
+        return false
+      let millis = parseStopGrace(args[i + 1])
+      if millis < 0:
+        error = "--stop-grace: '" & args[i + 1] & "' is not a number of " &
+          "seconds (0 to 3600)"
+        return false
+      options.stopGraceMillis = millis
+      i += 2
     of "--lane":
       # THE GROUP-NAME RULE, checked here rather than at registration: a
       # name the daemon would refuse must stop the step before its command
@@ -446,7 +471,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
       "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
       "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
-      "[--lane NAME] -- COMMAND [ARG...]"
+      "[--lane NAME] [--stop-grace SECONDS] -- COMMAND [ARG...]"
     return false
   true
 
@@ -1203,6 +1228,16 @@ proc runRun*(args: seq[string];
       spec.applyPlacement(placement)
       spec.requirePlacement = requirePlacement
       spec.applyMemoryCap(memoryCap)
+      # A STOP OF THIS LAUNCHER ENDS THE STEP: after the stop grace its own
+      # leaf is killed, and the lease is finished only once the leaf is
+      # empty (protocol spec, "A step ends with its launcher's stop").
+      spec.stopEndsLeaf = true
+      spec.stopVerb = "runquota run"
+      var graceProblem = ""
+      spec.stopGraceMillis = stopGraceMillisFor(options.stopGraceMillis,
+        graceProblem)
+      if graceProblem.len > 0:
+        stderr.writeLine("runquota run: " & graceProblem)
       child = launchForwarding(spec)
     except CatchableError as failure:
       lease.finish(outcome = launchFailed())
@@ -1261,11 +1296,34 @@ proc runRun*(args: seq[string];
     var completion = child.waitForCompletion()
     when defined(posix):
       childEnded()
+    # THE OWN LEAF, settled before the lease is finished: after a stop it
+    # must read empty (killed when the grace ran out); after a normal end,
+    # what the command left behind is named.
+    let settle = child.settleOwnLeaf()
+    # The guard is retired AT ONCE, before anything here can fail: past this
+    # point the launcher settled the leaf itself, and a later error (a
+    # closed stderr, say) must not let the guard end what a normal end
+    # leaves running.
+    when defined(linux):
+      child.stopLeafGuard()
+    try:
+      for line in leafSettleLines("runquota run", settle,
+          child.stopGraceMillis, verbose = options.verbose):
+        stderr.writeLine(line)
+    except IOError:
+      discard
     child.close()
     # The command's verdict, settled before anything that talks to the
     # daemon: a daemon lost at the finish must not change it.
     code = exitCodeOf(completion)
     ran = true
+    if not settle.leafEmpty:
+      # Processes of the stopped step are still there: the lease is NOT
+      # finished, and the session is not closed either (the daemon refuses
+      # to close a session that still owns a lease). The connection ends
+      # with this process, so the daemon holds the lease (supervisor lost)
+      # while the leaf it was told of (the witness) is populated.
+      return code
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
     # a command's shape from, and predictive admission reads that shape.

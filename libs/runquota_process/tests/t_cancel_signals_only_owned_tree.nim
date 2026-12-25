@@ -25,7 +25,7 @@
 ##   (a leaf that holds that tree alone) has the whole leaf killed by
 ##   `killNow` through `cgroup.kill`, so a descendant that left the child's
 ##   session and group dies too, and the launcher survives. Mutation: no
-##   `killCapLeaf` in `killNow` (the descendant outlives the kill).
+##   `killOwnLeafOf` in `killNow` (the descendant outlives the kill).
 ##
 ## The launcher is a fork of this test that leads a process group of its
 ## own, so that the mutation, which signals the launcher's group, can never

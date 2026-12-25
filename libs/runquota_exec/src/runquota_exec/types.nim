@@ -28,9 +28,24 @@ type
       ## (`runquota_process/stop_forwarding`), which must be the program's
       ## choice, because a process has one set of signal handlers and may run
       ## many commands.
+    stopEndsLeaf*: bool
+      ## The launcher forwards its stop signals and takes the stop rule: a
+      ## SIGTERM or SIGHUP ends the step's own leaf after the stop grace
+      ## (`RUNQUOTA_STOP_GRACE`), and the lease is finished only once that
+      ## leaf is empty (protocol spec, "A step ends with its launcher's
+      ## stop"). Only with `launch` set to `launchForwarding`.
+    stopGraceGiven*: int
+      ## With `stopEndsLeaf`: the launcher's `--stop-grace` in milliseconds,
+      ## or -1 when it was not given (`stopGraceMillisFor`).
 
   LeaseExecutionResult* = object
     state*: ExecutionState
+    leafLines*: seq[string]
+      ## The launcher's lines about the step's own leaf (`leafSettleLines`),
+      ## for it to print with its other reports.
+    leafHeld*: bool
+      ## A stopped step's leaf still held processes: the lease was not
+      ## finished, the daemon holds it until the leaf is empty.
     leaseId*: uint64
     process*: ProcessCompletion
     backend*: ProcessBackendProfile

@@ -294,6 +294,75 @@ proc parentLeaseEnvEntry*(lease: RunQuotaLease): string =
   ## own leases.
   ParentLeaseEnvVar & "=" & lease.parentLeaseValue()
 
+const
+  StopGraceEnvVar* = "RUNQUOTA_STOP_GRACE"
+    ## Seconds a stopped step may take to end before its own leaf is killed,
+    ## for a launcher given no `--stop-grace` (protocol spec, "A step ends
+    ## with its launcher's stop").
+  DefaultStopGraceMillis* = 5000
+    ## Fits inside a systemd unit's default stop timeout (90 s) and a kit's
+    ## short one alike.
+  MaxStopGraceSeconds = 3600.0
+
+proc parseStopGrace*(text: string): int =
+  ## Milliseconds for a `--stop-grace` / `RUNQUOTA_STOP_GRACE` text: a
+  ## number of seconds from 0 to 3600, whole or decimal; -1 when it is not.
+  try:
+    let seconds = parseFloat(text.strip())
+    if seconds != seconds or seconds < 0.0 or seconds > MaxStopGraceSeconds:
+      -1
+    else:
+      int(seconds * 1000.0)
+  except ValueError:
+    -1
+
+proc stopGraceMillisFor*(given: int; problem: var string): int =
+  ## The stop grace a launcher uses: `given` (from `--stop-grace`) when it is
+  ## 0 or more; else `RUNQUOTA_STOP_GRACE`; else the default. A variable that
+  ## is not a number of seconds leaves the default, with `problem` saying so.
+  problem = ""
+  if given >= 0:
+    return given
+  let text = getEnv(StopGraceEnvVar)
+  if text.strip().len == 0:
+    return DefaultStopGraceMillis
+  let millis = parseStopGrace(text)
+  if millis < 0:
+    problem = StopGraceEnvVar & "='" & text & "' is not a number of " &
+      "seconds (0 to 3600); the default " & $(DefaultStopGraceMillis div 1000) &
+      " s applies"
+    return DefaultStopGraceMillis
+  millis
+
+proc graceText(millis: int): string =
+  if millis mod 1000 == 0: $(millis div 1000) & " s"
+  else: formatFloat(float(millis) / 1000.0, ffDecimal, 1) & " s"
+
+proc leafSettleLines*(verb: string; settle: LeafSettle;
+                      graceMillis: int; verbose = false): seq[string] =
+  ## The launcher's stderr lines for what `settleOwnLeaf` found (protocol
+  ## spec, "A step ends with its launcher's stop", What a user sees): a stop
+  ## whose grace ran out, and a normal end that left processes behind.
+  ## Nothing when the step ended within its grace, or left nothing.
+  if settle.leafLost:
+    result.add(verb & ": the step's own cgroup could not be opened, so a " &
+      "stop of this launcher cannot end it")
+  if settle.stopped and settle.killedCount > 0:
+    result.add(verb & ": stopped; " & $settle.killedCount &
+      " processes of the step were still running after the " &
+      graceText(graceMillis) & " stop grace and were ended (" &
+      settle.killedNames & ")")
+  if settle.leftoverCount > 0:
+    result.add(verb & ": the command exited and left " &
+      $settle.leftoverCount & " processes running (" & settle.leftoverNames &
+      "); they go on without a lease")
+  if verbose and settle.byFreeze:
+    result.add(verb & ": this kernel has no cgroup.kill; the step's " &
+      "cgroup was frozen and its processes killed one by one")
+  if not settle.leafEmpty:
+    result.add(verb & ": the step's cgroup still holds processes after " &
+      "the stop; the lease stays held until they end")
+
 const LostDaemonGraceMillis* = 2000
   ## How long a child whose `LeaseRunning` went unanswered is given to end
   ## on SIGTERM before it is killed. The bridges' leftover grace, so every
@@ -404,6 +473,14 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       spec.env.add(lease.parentLeaseEnvEntry())
       spec.env.add(lease.parentCpuEnvEntry())
       spec.env.add(lease.parentMemoryEnvEntry())
+    var graceProblem = ""
+    if signals.stopEndsLeaf:
+      spec.stopEndsLeaf = true
+      spec.stopVerb = "runquota acquire"
+      spec.stopGraceMillis = stopGraceMillisFor(signals.stopGraceGiven,
+        graceProblem)
+      if graceProblem.len > 0:
+        result.leafLines.add("runquota acquire: " & graceProblem)
     var child = signals.launchCommand(spec)
     result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
     result.backend = child.info.backend
@@ -424,6 +501,13 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       child.close()
       raise
     let completion = child.waitForCompletion()
+    # The own leaf, settled before the lease is finished (`settleOwnLeaf`).
+    let settle = child.settleOwnLeaf()
+    # Retired at once: from here the launcher settled the leaf itself.
+    when defined(linux):
+      child.stopLeafGuard()
+    result.leafLines.add(leafSettleLines("runquota acquire", settle,
+      child.stopGraceMillis))
     child.close()
     # The command's verdict, settled before anything that talks to the
     # daemon: a daemon lost at the finish must not change it.
@@ -437,6 +521,11 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
     result.stdoutBytes = completion.stdoutBytes
     result.stderrBytes = completion.stderrBytes
     commandEnded = true
+    if not settle.leafEmpty:
+      # Not finished: the daemon holds the lease while the leaf it was told
+      # of (the witness) still has processes.
+      result.leafHeld = true
+      return
     try:
       lease.finish(
         outcome = outcome,
@@ -461,7 +550,9 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
     raise
   finally:
     # Nothing is released over a connection already lost at the finish.
-    if releaseAfterFinish and lease.active and result.daemonLost.len == 0:
+    # Nor a lease whose stopped step still has processes in its leaf.
+    if releaseAfterFinish and lease.active and result.daemonLost.len == 0 and
+        not result.leafHeld:
       if commandEnded:
         try:
           lease.release()

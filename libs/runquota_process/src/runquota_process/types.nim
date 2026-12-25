@@ -87,6 +87,19 @@ type
       ## `memoryCapBytes` is 0 (a run whose cap is lifted by
       ## `RUNQUOTA_MEMORY_CAP=off`), so that a success can record it. Implied
       ## by a non-zero `memoryCapBytes`.
+    stopEndsLeaf*: bool
+      ## Linux: a stop of the LAUNCHER (a SIGTERM or SIGHUP that reached its
+      ## forwarding handler, `stop_forwarding`) ends the tree's own leaf
+      ## after `stopGraceMillis`, and the launch is settled only once that
+      ## leaf reads `populated 0` (`settleOwnLeaf`). Off by default: only a
+      ## launcher that forwards its stop signals (`runquota run`, `runquota
+      ## acquire`) asks for it.
+    stopGraceMillis*: int
+      ## How long a stopped tree may take to end before its own leaf is
+      ## killed (`--stop-grace`, `RUNQUOTA_STOP_GRACE`; 5000 by default).
+    stopVerb*: string
+      ## How the launcher names itself in the leaf guard's line on stderr
+      ## (`runquota run`, `runquota acquire`).
     memoryUnmeasured*: bool
       ## The memory-cap mode is OFF for this launch (`RUNQUOTA_MEMORY_CAP=none`
       ## or the host file's `memoryCap = "off"`): nothing is measured. On
@@ -427,6 +440,47 @@ type
     cgroupTarget*: CgroupTarget
       ## The placement this launch made, released (its leaf and group
       ## directory removed when empty) by `close`.
+    ownLeafFd*: int
+      ## Linux: the tree's own leaf (a cap leaf), opened `O_DIRECTORY |
+      ## O_CLOEXEC` when the launch created it and kept until `close`; -1
+      ## when the tree has no leaf of its own. Every later kill and every
+      ## `populated` read of that leaf goes through it (`own_leaf`), never
+      ## through its path, which another launch may have taken by then.
+    ownLeafInode*: uint64
+      ## The inode `ownLeafFd` named when it was opened; checked before each
+      ## use (`own_leaf.namesLeaf`). 0 when there is no own leaf.
+    stopEndsLeaf*: bool
+      ## `CommandSpec.stopEndsLeaf`, kept only for a tree placed in a leaf
+      ## of its own OUTSIDE its caller's unit, whose descriptor was taken: a
+      ## tree inside the unit is ended by the unit's own stop.
+    ownLeafLost*: bool
+      ## Linux: the tree went into a leaf of its own outside its caller, but
+      ## the leaf's descriptor could not be taken (a descriptor limit): no
+      ## stop can end it, and after a stop its lease is kept (`settleOwnLeaf`).
+    stopBaseNs*: int64
+      ## CLOCK_MONOTONIC ns when the launch began: a stop grace never starts
+      ## before it.
+    stopGraceMillis*: int
+      ## `CommandSpec.stopGraceMillis`, kept for the wait.
+    stopLeafKilled*: bool
+      ## The launcher's stop grace ran out and the own leaf was killed.
+    stopKilledCount*: int
+      ## How many processes the leaf held when it was killed for a stop.
+    stopKilledNames*: string
+      ## Up to five of them, `pid:command, ...`, for the launcher's line.
+    stopByFreeze*: bool
+      ## The kernel had no `cgroup.kill`: the leaf was ended by the freeze
+      ## fallback (`own_leaf`).
+    stopVerb*: string
+      ## `CommandSpec.stopVerb`.
+    leafGuardPid*: int
+      ## Linux: the leaf guard (`startLeafGuard`), 0 when none: a helper
+      ## that ends the own leaf if this launcher dies without settling it.
+    leafGuardLifeline*: int
+      ## The write end of the guard's lifeline this process holds; the guard
+      ## acts when it closes. Only meaningful while `leafGuardPid > 0`.
+    leafGuardLeaf*: string
+      ## The guard's own leaf, beside the step's; "" when it has none.
     memoryCap*: MemoryCapWatch
       ## The launcher's readings and judgement of the tree's memory cap
       ## (macOS; inactive elsewhere and when the launch has no cap).

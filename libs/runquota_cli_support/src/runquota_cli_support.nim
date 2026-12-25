@@ -1084,6 +1084,8 @@ proc printAcquireExecution(execution: LeaseExecutionResult): int =
   stdout.write(execution.process.stdout)
   stderr.write(execution.process.stderr)
   printMemoryCapReport(execution.memoryCapReport)
+  for line in execution.leafLines:
+    stderr.writeLine(line)
   if execution.process.leafCpuProblem.len > 0:
     stderr.writeLine("runquota acquire: " & execution.process.leafCpuNote())
   if execution.daemonLost.len > 0:
@@ -1116,6 +1118,7 @@ proc runDebugAcquire(args: seq[string]): int =
   var machineId = ""
   var statsKey = ""
   var benchmark = false
+  var stopGrace = -1 # --stop-grace in milliseconds; -1 when not given
   var project = ""
   var entryPoint = ""
   var command: seq[string] = @[]
@@ -1159,6 +1162,17 @@ proc runDebugAcquire(args: seq[string]): int =
     of "--benchmark":
       benchmark = true
       i += 1
+    of "--stop-grace":
+      if i + 1 >= args.len:
+        stderr.writeLine("runquota acquire: --stop-grace needs a number " &
+          "of seconds")
+        return 2
+      stopGrace = parseStopGrace(args[i + 1])
+      if stopGrace < 0:
+        stderr.writeLine("runquota acquire: --stop-grace: '" & args[i + 1] &
+          "' is not a number of seconds (0 to 3600)")
+        return 2
+      i += 2
     of "--project":
       if i + 1 >= args.len: return 2
       project = args[i + 1]
@@ -1365,9 +1379,10 @@ proc runDebugAcquire(args: seq[string]): int =
             qosOn = launcherQosOn(),
             memoryCapMode = capMode.mode,
             memoryCapModeReason = capMode.reason,
-            signals = acquireTerminationHooks())
+            signals = acquireTerminationHooks(stopGrace))
           result = printAcquireExecution(execution)
-          if execution.daemonLost.len == 0:
+          # A held lease keeps the session: the daemon holds it (witness).
+          if execution.daemonLost.len == 0 and not execution.leafHeld:
             discard session.closeSessionAfterCommand("runquota acquire")
           return result
         echo "lease " & $lease.id & " granted"
@@ -1400,9 +1415,10 @@ proc runDebugAcquire(args: seq[string]): int =
           qosOn = launcherQosOn(),
           memoryCapMode = capMode.mode,
           memoryCapModeReason = capMode.reason,
-          signals = acquireTerminationHooks())
+          signals = acquireTerminationHooks(stopGrace))
       result = printAcquireExecution(execution)
-      if execution.daemonLost.len == 0:
+      # A held lease keeps the session: the daemon holds it (witness).
+      if execution.daemonLost.len == 0 and not execution.leafHeld:
         discard session.closeSessionAfterCommand("runquota acquire")
       return result
     # The no-command form waits for a queued grant too, for the same reason.

@@ -44,8 +44,38 @@ when defined(posix):
     ## Handlers between reading a target and finishing their `kill`.
   var sentCount: int32
     ## How many signals were forwarded (`stopsSentForTests`).
+  var stopArrivedNs: int64
+    ## CLOCK_MONOTONIC, in nanoseconds, when the first SIGTERM or SIGHUP
+    ## reached a forwarding handler, or 0. The start of a launcher's stop
+    ## grace (`stopArrivedMonoNs`): after it, the launch's own leaf is ended.
+
+  var hangupNotAStop: int32
+    ## 1 when a SIGHUP is passed on but is no stop of the launcher: `run`
+    ## started under `nohup` (`setHangupNotAStop`).
+
+  proc setHangupNotAStop*(notAStop: bool) =
+    ## A launcher that was started with SIGHUP ignored (`nohup`) and still
+    ## passes a SIGHUP on (to a command that ignores it too) says so here: a
+    ## SIGHUP then starts no stop grace, and the command runs on.
+    atomicStoreN(addr hangupNotAStop, int32(ord(notAStop)), ATOMIC_SEQ_CST)
+
+  proc noteStop(sig: cint) =
+    ## Records the first SIGTERM or SIGHUP. `clock_gettime` is
+    ## async-signal-safe (signal-safety(7)).
+    if sig == SIGHUP and atomicLoadN(addr hangupNotAStop, ATOMIC_SEQ_CST) == 1:
+      return
+    if sig == SIGTERM or sig == SIGHUP:
+      if atomicLoadN(addr stopArrivedNs, ATOMIC_SEQ_CST) == 0:
+        var ts: Timespec
+        if clock_gettime(CLOCK_MONOTONIC, ts) == 0:
+          let ns = max(1'i64, int64(ts.tv_sec) * 1_000_000_000'i64 +
+            int64(ts.tv_nsec))
+          var expected = 0'i64
+          discard atomicCompareExchangeN(addr stopArrivedNs, addr expected,
+            ns, false, ATOMIC_SEQ_CST, ATOMIC_SEQ_CST)
 
   proc forwardTo(which: ptr cint; negate: bool; sig: cint) =
+    noteStop(sig)
     discard atomicAddFetch(addr inFlight, 1, ATOMIC_SEQ_CST)
     let t = atomicLoadN(which, ATOMIC_SEQ_CST)
     if t > 0:
@@ -106,6 +136,12 @@ when defined(posix):
     while atomicLoadN(addr inFlight, ATOMIC_SEQ_CST) != 0:
       cpuRelax()
 
+  proc stopArrivedMonoNs*(): int64 =
+    ## When the first SIGTERM or SIGHUP reached a forwarding handler
+    ## (CLOCK_MONOTONIC nanoseconds), or 0: a launcher's stop grace starts
+    ## there.
+    atomicLoadN(addr stopArrivedNs, ATOMIC_SEQ_CST)
+
   proc pendingStop*(): cint =
     ## The stop signal that found no target, or 0.
     atomicLoadN(addr pending, ATOMIC_SEQ_CST)
@@ -123,3 +159,5 @@ when defined(posix):
     atomicStoreN(addr pending, 0, ATOMIC_SEQ_CST)
     atomicStoreN(addr pendingForGroup, 0, ATOMIC_SEQ_CST)
     atomicStoreN(addr sentCount, 0, ATOMIC_SEQ_CST)
+    atomicStoreN(addr stopArrivedNs, 0, ATOMIC_SEQ_CST)
+    atomicStoreN(addr hangupNotAStop, 0, ATOMIC_SEQ_CST)

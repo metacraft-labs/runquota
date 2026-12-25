@@ -470,6 +470,7 @@ proc cpuMaxFor*(grantedMilli: uint64): string =
 proc capLeafName*(launcherPid: int; sequence: int): string =
   CapLeafPrefix & $launcherPid & "-" & $sequence
 
+
 proc parseMemoryCapStage*(text: string; stage: var MemoryCapStage): bool =
   ## The stage `RUNQUOTA_MEMORY_CAP_STAGE` names: unset or empty is the
   ## whole mechanism (`mcsClassify`). False for any other text, and `stage`
@@ -721,6 +722,68 @@ proc cgroupComponents(path: string): seq[string] =
   for component in path.split('/'):
     if component.len > 0:
       result.add(component)
+
+proc callerUnitDir*(procSelfCgroup: string): string =
+  ## The caller's systemd unit, from the launcher's `/proc/self/cgroup` text:
+  ## the deepest directory of its cgroup v2 path (the `0::` line) whose name
+  ## ends in `.service` or `.scope`, as an absolute path under the mount; the
+  ## launcher's own cgroup when no ancestor is a unit; "" when the text names
+  ## no cgroup v2 path. Pure. A UNIT, not the launcher's own cgroup, because
+  ## a caller's limited cgroup that holds the root moves the launcher into
+  ## `L/caller` and its trees into `L/runquota/...` (`prepareHolder`): both
+  ## are inside the unit L, which one stop of the unit ends.
+  ##
+  ## NEVER THE USER'S SERVICE MANAGER (`user@<uid>.service`): it holds every
+  ## user unit, `runquota.slice` too, so a launcher with no unit of its own
+  ## below it (a launcher started inside a placed step, its cap leaf its
+  ## cgroup) would find every default leaf "inside its caller". It counts as
+  ## no unit: the launcher's own cgroup is the caller then.
+  var rel = ""
+  var found = false
+  for line in procSelfCgroup.splitLines():
+    if line.startsWith("0::"):
+      rel = line[3 .. ^1].strip()
+      found = true
+      break
+  if not found:
+    return ""
+  let parts = cgroupComponents(rel)
+  var depth = parts.len
+  while depth > 0:
+    let name = parts[depth - 1]
+    if (name.endsWith(".service") or name.endsWith(".scope")) and
+        not (name.startsWith("user@") and name.endsWith(".service")):
+      break
+    dec depth
+  if depth == 0:
+    depth = parts.len
+  if depth == 0:
+    return CgroupMountPoint
+  CgroupMountPoint & "/" & parts[0 ..< depth].join("/")
+
+proc leafWithinCaller*(leafPath, callerUnit: string): bool =
+  ## Whether `leafPath` lies in or below `callerUnit` (`callerUnitDir`). Pure.
+  ## An unknown caller ("") or the mount itself contains nothing: a tree is
+  ## then treated as outside its caller, the safe direction.
+  if callerUnit.len == 0 or callerUnit == CgroupMountPoint:
+    return false
+  let unit = cgroupComponents(callerUnit)
+  let leaf = cgroupComponents(leafPath)
+  leaf.len >= unit.len and leaf[0 ..< unit.len] == unit
+
+proc ownLeafTarget*(target: CgroupTarget; launcherPid, sequence: int):
+    CgroupTarget =
+  ## `target` with a leaf of its own, `cap-<launcherPid>-<sequence>`, created
+  ## by the launch (`freshLeaf`) and carrying no limit of its own. Pure. A
+  ## target that is not placed, or already has a leaf of its own, is
+  ## returned as it is. For a tree placed OUTSIDE its caller's unit: the
+  ## group's shared leaf holds other launches' trees, so nothing could end
+  ## this tree alone or tell the daemon which processes are its (the
+  ## `LeaseRunning` witness is a leaf of the tree's own).
+  result = target
+  if target.placed and not target.isCapLeaf:
+    result.leafName = capLeafName(launcherPid, sequence)
+    result.freshLeaf = true
 
 proc cgroupParent(path: string): string =
   ## `path`'s parent, split on a literal ``/`` -- the same reason
@@ -1952,22 +2015,6 @@ proc removeEmptyCgroup*(path: string): bool =
       return true
     errno == ENOENT
   else:
-    false
-
-proc killCapLeaf*(target: CgroupTarget): bool =
-  ## SIGKILL every process in `target`'s leaf through its `cgroup.kill`
-  ## (Linux 5.14 and later), when `target` is a placed cap leaf: a cap leaf
-  ## holds exactly one tree (`freshLeaf`), so this ends that tree and
-  ## nothing else, including descendants that left the root's process
-  ## group. A shared leaf holds other launches' trees and is never killed.
-  ## False, and nothing done, otherwise or when the kernel refused.
-  when defined(linux):
-    if not target.placed or not target.isCapLeaf:
-      return false
-    var problem = ""
-    writeCgroupFile(target.leafPath / "cgroup.kill", "1", problem)
-  else:
-    discard target
     false
 
 proc waitUntilEmpty*(dir: string; timeoutMillis: int): bool =

@@ -512,7 +512,7 @@ const
     "    {p50,p90,max}, peak_rss_bytes, ended, last_pass, last_fail\n"),
     VerbHelp(verb: "run",
       synopsis:
-    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--verbose] -- COMMAND [ARG...]\n" &
+    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
@@ -545,12 +545,17 @@ const
     "    --adapter NAME|none|list how the grant reaches COMMAND\n" &
     "    --cap                    enforce the granted width\n" &
     "    --lane NAME              the session group the step runs in\n" &
+    "    --stop-grace SECONDS     how long a stopped step may take to end\n" &
+    "                             before its cgroup is killed (default 5;\n" &
+    "                             RUNQUOTA_STOP_GRACE)\n" &
     "    --verbose, -v            say what was granted and passed\n" &
     "  exit status: COMMAND's; 1 no lease; 2 usage error; 127 COMMAND\n" &
     "    cannot start. --help after -- is COMMAND's, not runquota's\n" &
     "  signals: SIGTERM and SIGHUP are passed to COMMAND. Started in the\n" &
     "    background by a script (runquota run ... &), COMMAND keeps SIGINT\n" &
-    "    ignored, as it would without run: Ctrl-C does not end it, SIGTERM does\n"),
+    "    ignored, as it would without run: Ctrl-C does not end it, SIGTERM does.\n" &
+    "    On Linux, a step in a cgroup of its own that is still running after\n" &
+    "    the stop grace is ended with its cgroup; so is it when run is killed\n"),
     VerbHelp(verb: "jobserver",
       synopsis:
     "  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
@@ -570,7 +575,7 @@ const
     "    cannot start\n"),
     VerbHelp(verb: "acquire",
       synopsis:
-    "  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
+    "  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [--stop-grace SECONDS] [-- COMMAND [ARG...]]\n" &
     "    --project/--entry-point declare what the session works for (sizing);\n" &
     "    they override RUNQUOTA_PROJECT/RUNQUOTA_ENTRY_POINT\n",
       details:
@@ -584,12 +589,17 @@ const
     "    --project P         the project the session works for\n" &
     "    --entry-point E     the entry point it runs\n" &
     "    --benchmark         a benchmark lease\n" &
+    "    --stop-grace SECONDS how long a stopped COMMAND may take to end\n" &
+    "                        before its cgroup is killed (default 5;\n" &
+    "                        RUNQUOTA_STOP_GRACE)\n" &
     "  output: 'lease ID granted', then (after COMMAND) 'lease ID released'\n" &
     "  exit status: 0 granted and released, or COMMAND's; 1 no lease;\n" &
     "    2 usage error\n" &
     "  signals: SIGTERM and SIGHUP are passed to COMMAND, SIGINT to its\n" &
     "    process group (inside a jobserver the terminal sends it); acquire\n" &
-    "    then waits for COMMAND to end\n"),
+    "    then waits for COMMAND to end. On Linux, a COMMAND in a cgroup of its\n" &
+    "    own that is still running after the stop grace is ended with its\n" &
+    "    cgroup; so is it when acquire is killed\n"),
     VerbHelp(verb: "bench", subVerb: "record",
       synopsis: benchUsage.replace("usage: runquota ", "  runquota ") & "\n" &
         "    records a benchmark run's results through the daemon, with the CI\n" &

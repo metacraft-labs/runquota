@@ -27,6 +27,9 @@ when defined(windows):
 import runquota_process/types as processTypes
 when defined(posix):
   import runquota_process/stop_forwarding
+when defined(linux):
+  import runquota_process/own_leaf
+  export own_leaf
 import runquota_process/enforcement
 import runquota_process/job_priority
 import runquota_process/qos_priority
@@ -2449,6 +2452,10 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     var pid: Pid = -1
     var inCgroup = false
     var placementProblem = ""
+    var outsideCaller = false
+      ## The tree is placed outside its caller's unit (in a leaf of its own):
+      ## only then does a launcher's stop end it (`stopEndsLeaf`).
+    let launchMonoNs = getMonoTime().ticks
     var joining = false
     var procsFd: cint = -1
     var statusPipe = [cint(-1), cint(-1)]
@@ -2492,6 +2499,9 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     var useClone3 = false
     var spawnedByClone3 = false
     var leafFd: cint = -1
+    var ownLeafFd: cint = -1
+      ## The tree's own leaf (a cap leaf), kept open for the launch's whole
+      ## life: every later kill or `populated` read goes through it (own_leaf).
     var leafProblem = ""
     var leafVanished = false
     var cloneErrno: cint = 0
@@ -2526,6 +2536,33 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         target = memoryCapTarget(target, spec.memoryCapBytes,
           spec.memoryCapAction, memoryStage, getCurrentProcessId(),
           nextMemoryLeafSequence())
+      # A TREE PLACED OUTSIDE ITS CALLER'S UNIT GETS A LEAF OF ITS OWN, also
+      # with the memory-cap mode off: in the group's shared leaf nothing
+      # could end it alone when its launcher is stopped or killed, and the
+      # daemon would have no witness of which processes are its (protocol
+      # spec, "A step ends with its launcher's stop"). A tree inside its
+      # caller's unit keeps the shared leaf: a stop of that unit ends it.
+      #
+      # A leaf of its own must be one this launcher can END: through its
+      # `cgroup.kill` (Linux 5.14), else by freezing it and killing what its
+      # own `cgroup.procs` lists (`cgroup.freeze`, Linux 5.2). Where the
+      # kernel has neither, the tree is NOT placed: it stays in the caller's
+      # unit, whose stop ends it, and the launch says so.
+      if target.placed:
+        let ownText =
+          try: readFile("/proc/self/cgroup") except IOError, OSError: ""
+        if not leafWithinCaller(target.leafPath, callerUnitDir(ownText)):
+          outsideCaller = true
+          if not leafCanBeEnded(target.root):
+            placementProblem = "not placed in " & target.root & ": this " &
+              "kernel has neither cgroup.kill nor cgroup.freeze, so a " &
+              "stop could not end the tree there; it stays in the " &
+              "caller's cgroup"
+            target = CgroupTarget()
+            outsideCaller = false
+          elif not target.isCapLeaf:
+            target = ownLeafTarget(target, getCurrentProcessId(),
+              nextMemoryLeafSequence())
       # A CAP LEAF HOLDS ONE TREE (`CgroupTarget.freshLeaf`), a CPU-capped
       # one too: its leaf is created by this launch, never found.
       if target.isCapLeaf:
@@ -2771,8 +2808,12 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         placementProblem = ""
         memoryCapProblem = memoryPrep.problem
       if spawnedByClone3:
-        # The child was created in its leaf; nothing to hand over.
-        discard posix.close(leafFd)
+        # The child was created in its leaf; nothing to hand over. A leaf of
+        # the tree's own keeps its descriptor (own_leaf).
+        if target.isCapLeaf:
+          ownLeafFd = leafFd
+        else:
+          discard posix.close(leafFd)
         leafFd = -1
         discard posix.close(procsFd)
         procsFd = -1
@@ -2811,6 +2852,12 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           if verdict == 0'u8:
             inCgroup = true
             placementProblem = ""
+            # The child is in the leaf, unreaped, and this launcher is
+            # alive, so no sweep removes the leaf: open it now (own_leaf).
+            if target.isCapLeaf:
+              var vanishedNow = false
+              var openProblem = ""
+              ownLeafFd = openLeafDir(target, openProblem, vanishedNow)
           writePlacementByte(verdictPipe[1], verdict)
         discard posix.close(statusPipe[0])
         discard posix.close(verdictPipe[1])
@@ -2839,6 +2886,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     let pgid = if spec.createProcessGroup: int(pid) else: int(getpgid(pid))
     var placedTarget = CgroupTarget()
     var placedLeaf = ""
+    var ownLeafInodeAt = 0'u64
     if inCgroup:
       placedTarget = target
       placedLeaf = target.leafPath
@@ -2851,6 +2899,16 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         memoryClassify = false
         memoryCapProblem = "the tree is not in a cgroup (" &
           placementProblem & ")"
+    when defined(linux):
+      # The own leaf's descriptor stays only for a tree that is in it.
+      if inCgroup and ownLeafFd >= 0:
+        ownLeafInodeAt = inodeOf(ownLeafFd)
+        if ownLeafInodeAt == 0'u64:
+          discard posix.close(ownLeafFd)
+          ownLeafFd = -1
+      elif ownLeafFd >= 0:
+        discard posix.close(ownLeafFd)
+        ownLeafFd = -1
     # macOS judges the cap itself, from its own readings of the tree
     # (`runquota_process/memory_cap_watch`); Linux's cap is the tree's cgroup leaf
     # and Windows's its Job Object, so neither reads the tree for it. The
@@ -2927,6 +2985,15 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           else: memoryCapProblem)
     ),
       cgroupTarget: placedTarget,
+      ownLeafFd: int(ownLeafFd),
+      ownLeafInode: ownLeafInodeAt,
+      stopEndsLeaf: spec.stopEndsLeaf and outsideCaller and
+        ownLeafInodeAt != 0'u64,
+      stopBaseNs: launchMonoNs,
+      ownLeafLost: spec.stopEndsLeaf and outsideCaller and inCgroup and
+        ownLeafInodeAt == 0'u64,
+      stopGraceMillis: spec.stopGraceMillis,
+      stopVerb: spec.stopVerb,
       memoryCap: memoryCap,
       memoryCapBytes: spec.memoryCapBytes,
       memoryCapAction: spec.memoryCapAction,
@@ -2939,6 +3006,9 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
   else:
     raise newException(OSError, "runquota_process is only implemented on POSIX")
 
+when defined(linux):
+  proc startLeafGuard*(child: var LaunchedProcess) {.gcsafe.}
+
 when defined(posix):
   proc launchForwarding*(spec: CommandSpec): LaunchedProcess =
     ## `launchProcess`, for a launcher that forwards its stop signals
@@ -2950,6 +3020,10 @@ when defined(posix):
     result.beforeReap = endForwarding
     forwardStopTo(result.pid,
       if result.ownsProcessGroup: result.processGroupId else: 0)
+    when defined(linux):
+      # A launcher whose stop ends the step has its death covered too.
+      if result.stopEndsLeaf:
+        result.startLeafGuard()
 else:
   proc launchForwarding*(spec: CommandSpec): LaunchedProcess =
     ## `launchProcess`: there is no stop signal to forward here.
@@ -3394,7 +3468,7 @@ proc endJobLeftovers*(child: LaunchedProcess;
     false
 
 when defined(posix):
-  proc signalsOwnGroup(child: LaunchedProcess): bool =
+  proc signalsOwnGroup*(child: LaunchedProcess): bool =
     ## Whether a cancel of `child` signals its process group: only when the
     ## launch created that group. A launch that made none shares the
     ## launcher's group, and signalling it would end the launcher, its
@@ -3427,19 +3501,128 @@ proc terminate*(child: var LaunchedProcess) =
     else:
       winTerminateLeader(child)
 
+proc killOwnLeafOf*(child: LaunchedProcess): bool =
+  ## Linux: SIGKILL every process in the tree's own leaf through its
+  ## `cgroup.kill`, reached ONLY by the descriptor taken when the launch
+  ## created it, whose inode is checked right before the write (`own_leaf`).
+  ## Never by the leaf's path, which another launch may have taken by then.
+  ## False when the tree has no leaf of its own, the descriptor no longer
+  ## names it, or the kernel refused.
+  when defined(linux):
+    if child.ownLeafInode == 0'u64:
+      return false
+    var problem = ""
+    killOwnLeaf(cint(child.ownLeafFd), child.ownLeafInode, problem)
+  else:
+    false
+
+type LeafSettle* = object
+  ## What `settleOwnLeaf` found once the root was reaped.
+  stopped*: bool
+    ## The launcher was stopped (SIGTERM or SIGHUP), so the own leaf was
+    ## settled under the stop rule.
+  killedCount*: int
+    ## Processes still in the leaf when the stop grace ran out (then killed).
+  killedNames*: string
+  leftoverCount*: int
+    ## A normal end: processes the command left in its leaf. Named only.
+  leftoverNames*: string
+  leafEmpty*: bool
+    ## The leaf reads `populated 0`, or the tree has no leaf of its own. A
+    ## launcher finishes the lease only when this holds after a stop.
+  byFreeze*: bool
+    ## The leaf was ended by the freeze fallback (no `cgroup.kill`).
+  leafLost*: bool
+    ## The tree is in a leaf of its own outside its caller, but the launcher
+    ## could not open it: a stop cannot end it, nor tell it is empty.
+
+when defined(linux):
+  proc stopDeadlineNs(child: LaunchedProcess): int64 =
+    ## When the launcher's stop grace runs out (CLOCK_MONOTONIC ns), or 0:
+    ## no stop has arrived, the launch did not ask for the stop rule, or the
+    ## tree has no leaf of its own.
+    if not child.stopEndsLeaf or child.ownLeafInode == 0'u64:
+      return 0
+    let arrived = stopArrivedMonoNs()
+    if arrived == 0:
+      return 0
+    # A stop that came while the launch was still being prepared counts from
+    # the launch: the step always gets its whole grace.
+    max(arrived, child.stopBaseNs) +
+      int64(max(0, child.stopGraceMillis)) * 1_000_000'i64
+
+  proc killLeafForStop(child: var LaunchedProcess) =
+    ## The stop grace ran out: name what the own leaf still holds, then end
+    ## it through its descriptor (`cgroup.kill`). Once.
+    if child.stopLeafKilled:
+      return
+    let pids = ownLeafPids(cint(child.ownLeafFd), child.ownLeafInode)
+    child.stopKilledCount = pids.len
+    child.stopKilledNames = leftoverNames(pids)
+    child.stopLeafKilled = true
+    let fd = cint(child.ownLeafFd)
+    child.stopByFreeze = not leafGone(fd) and not hasKillFile(fd)
+    discard child.killOwnLeafOf()
+
+proc settleOwnLeaf*(child: var LaunchedProcess;
+                    boundMillis = 30_000): LeafSettle =
+  ## After the root is reaped. A STOPPED launcher (its stop rule on, a
+  ## SIGTERM or SIGHUP arrived): waits until the own leaf reads `populated
+  ## 0`, ending it through `cgroup.kill` when the stop grace runs out;
+  ## `leafEmpty` is false only if it still holds a process `boundMillis`
+  ## after that (a process the kernel has not let go of), and the launcher
+  ## must then not finish the lease. A NORMAL END: the processes the command
+  ## left in its leaf are named, and nothing else is done (what to do with
+  ## them is an open decision). Never raises.
+  result.leafEmpty = true
+  when defined(linux):
+    if child.ownLeafLost:
+      # The tree is in a leaf of its own that this launcher could not open:
+      # nothing can tell it is empty, so after a stop the lease is kept.
+      result.leafLost = true
+      if stopArrivedMonoNs() != 0:
+        result.stopped = true
+        result.leafEmpty = false
+      return
+    if child.ownLeafInode == 0'u64:
+      return
+    let fd = cint(child.ownLeafFd)
+    let deadline = child.stopDeadlineNs()
+    if deadline > 0:
+      result.stopped = true
+      let giveUp = max(deadline, getMonoTime().ticks) +
+        int64(boundMillis) * 1_000_000'i64
+      while true:
+        if ownLeafPopulation(fd, child.ownLeafInode) == lpEmpty:
+          break
+        let now = getMonoTime().ticks
+        if not child.stopLeafKilled and now >= deadline:
+          child.killLeafForStop()
+        elif now >= giveUp:
+          result.leafEmpty = false
+          break
+        sleep(20)
+      result.killedCount = child.stopKilledCount
+      result.killedNames = child.stopKilledNames
+      result.byFreeze = child.stopByFreeze
+    elif child.stopEndsLeaf:
+      let pids = ownLeafPids(fd, child.ownLeafInode)
+      result.leftoverCount = pids.len
+      result.leftoverNames = leftoverNames(pids)
+
 proc killNow*(child: var LaunchedProcess) =
   ## End the launched tree at once (SIGKILL on POSIX). The tree's process
-  ## group when the launch made one. Otherwise the child, and on Linux the
-  ## cap leaf the tree was placed in, which holds that tree alone, through
-  ## its `cgroup.kill`, so descendants that left the child are ended too.
-  ## Windows terminates the tree's Job Object.
+  ## group when the launch made one, AND on Linux its own leaf, which holds
+  ## that tree alone, through its `cgroup.kill`: descendants that left the
+  ## child, or its group (`setsid`), are ended too. Windows terminates the
+  ## tree's Job Object.
   when defined(posix):
     child.cancelSent = true
+    when defined(linux):
+      discard child.killOwnLeafOf()
     if child.signalsOwnGroup:
       discard kill(Pid(-child.processGroupId), SIGKILL)
     else:
-      when defined(linux):
-        discard killCapLeaf(child.cgroupTarget)
       if child.pid > 0 and not child.doneFlag:
         discard kill(Pid(child.pid), SIGKILL)
   elif defined(windows):
@@ -3971,6 +4154,175 @@ when defined(posix):
       discard posix.close(guard.witness)
       guard.witness = -1
 
+when defined(linux):
+  proc startLeafGuard*(child: var LaunchedProcess) {.gcsafe.} =
+    ## Starts the LEAF GUARD of a launch with its own leaf: a forked helper
+    ## that waits on a pipe whose only write end this process holds, and
+    ## that, when it reads end-of-file (this process is gone, SIGKILL
+    ## included, without `stopLeafGuard` first), waits the stop grace (over
+    ## early when the leaf empties), then ends the launch's own leaf through
+    ## its `cgroup.kill`, waits until it reads `populated 0`, and says so in
+    ## one line on the launcher's stderr (protocol spec, "A step ends with
+    ## its launcher's stop").
+    ##
+    ## WHAT IT KNOWS AND MAY DO. It keeps the lifeline, the launcher's
+    ## stderr, and the leaf's directory descriptor, whose inode it checks before it
+    ## writes (`own_leaf.killOwnLeafRaw`). It signals nothing outside that
+    ## leaf: `cgroup.kill`, or on a kernel without it (before 5.14) SIGKILL
+    ## to exactly the pids the frozen leaf's own `cgroup.procs` lists; it has
+    ## this process's user and no more. It takes a
+    ## session of its own and ignores SIGTERM, SIGHUP, SIGINT and SIGQUIT,
+    ## which are its launcher's and the step's business, not its own.
+    ##
+    ## IT SITS IN A LEAF OF ITS OWN BESIDE THE STEP'S, outside the
+    ## launcher's unit, so a stop of that unit -- whose last word is SIGKILL
+    ## to every process in it -- ends the launcher but not the guard, which
+    ## then ends the step. When that move is refused the guard stays where
+    ## it was born and still covers the launcher's own death.
+    ##
+    ## Between fork and exit it makes only system calls. Failing to start
+    ## one is not fatal: the launch then has no guard (pid 0).
+    if child.ownLeafInode == 0'u64 or child.leafGuardPid > 0:
+      return
+    let leafFd = cint(child.ownLeafFd)
+    let inode = child.ownLeafInode
+    var fds = [cint(-1), cint(-1)]
+    if not createControlPipe(fds):
+      return
+    let groupDir = parentDir(child.cgroupTarget.leafPath)
+    # A name a stale leaf of an earlier process with this pid still holds is
+    # passed over, as the step's own leaf passes over a taken one.
+    var guardLeaf = ""
+    var leafMade = false
+    for _ in 0 ..< 8:
+      guardLeaf = groupDir / capLeafName(int(getpid()),
+        nextMemoryLeafSequence())
+      if mkdir(cstring(guardLeaf), 0o755) == 0:
+        leafMade = true
+        break
+      if errno != EEXIST:
+        break
+    # The guard's line, made here: the forked guard only copies bytes.
+    let grace = max(0, child.stopGraceMillis)
+    let graceText =
+      if grace mod 1000 == 0: $(grace div 1000) & " s"
+      else: formatFloat(float(grace) / 1000.0, ffDecimal, 1) & " s"
+    let verb = if child.stopVerb.len > 0: child.stopVerb else: "runquota"
+    let linePrefix = verb & ": the launcher was killed; "
+    let lineSuffix = " processes of its step were ended after the " &
+      graceText & " stop grace\n"
+    let notAllSuffix = " processes were in its step after the " & graceText &
+      " stop grace, and not all of them could be ended\n"
+    var blocked, launcherMask: Sigset
+    discard sigemptyset(blocked)
+    for sig in [SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGPIPE]:
+      discard sigaddset(blocked, sig)
+    discard pthread_sigmask(SIG_BLOCK, blocked, launcherMask)
+    let pid = fork()
+    if pid == 0:
+      discard setsid()
+      for sig in [SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGPIPE]:
+        signal(sig, SIG_IGN)
+      discard posix.close(fds[1])
+      # The lifeline becomes stdin and the leaf descriptor 3 (through
+      # descriptors above both); everything else is closed.
+      let lifelineHigh = fcntl(fds[0], F_DUPFD, cint(10))
+      let leafHigh = fcntl(leafFd, F_DUPFD, cint(10))
+      if lifelineHigh < 0 or leafHigh < 0 or
+          dup2(lifelineHigh, STDIN_FILENO) < 0 or dup2(leafHigh, 3) < 0:
+        childExit(1)
+      closeInheritedChildFds(keep = 3)
+      # Stdout goes to /dev/null; stderr stays the launcher's, for the line.
+      let devNull = posix.open(cstring("/dev/null"), O_RDWR)
+      if devNull >= 0:
+        discard dup2(devNull, STDOUT_FILENO)
+        if devNull > 3:
+          discard posix.close(devNull)
+      var unused: Sigset
+      discard pthread_sigmask(SIG_UNBLOCK, blocked, unused)
+      var token: char
+      while true:
+        let got = posix.read(STDIN_FILENO, addr token, 1)
+        if got == 0:
+          break
+        if got < 0 and errno != EINTR:
+          break
+      var tick = Timespec(tv_sec: posix.Time(0), tv_nsec: 10_000_000)
+      var remaining: Timespec
+      # THE STOP GRACE: the step may still be ending of its own accord (the
+      # same stop that ended the launcher may have reached it). Over early
+      # when the leaf is empty.
+      var waited = 0
+      while waited < grace:
+        if ownLeafPopulationRaw(3, inode) != lprPopulated:
+          childExit(0)
+        discard nanosleep(tick, remaining)
+        waited += 10
+      let count = ownLeafProcCountRaw(3, inode)
+      discard killOwnLeafRaw(3, inode)
+      # Until the kernel has let every process go (bounded: 30 s).
+      var empty = false
+      for _ in 0 ..< 3000:
+        if ownLeafPopulationRaw(3, inode) != lprPopulated:
+          empty = true
+          break
+        discard nanosleep(tick, remaining)
+      if count > 0:
+        var digits: array[20, char]
+        var n = count
+        var at = digits.len
+        while true:
+          dec at
+          digits[at] = char(ord('0') + n mod 10)
+          n = n div 10
+          if n == 0 or at == 0:
+            break
+        discard posix.write(STDERR_FILENO, unsafeAddr linePrefix[0],
+          linePrefix.len)
+        discard posix.write(STDERR_FILENO, addr digits[at], digits.len - at)
+        if empty:
+          discard posix.write(STDERR_FILENO, unsafeAddr lineSuffix[0],
+            lineSuffix.len)
+        else:
+          discard posix.write(STDERR_FILENO, unsafeAddr notAllSuffix[0],
+            notAllSuffix.len)
+      childExit(0)
+    var unused: Sigset
+    discard pthread_sigmask(SIG_SETMASK, launcherMask, unused)
+    discard posix.close(fds[0])
+    if pid < 0:
+      discard posix.close(fds[1])
+      if leafMade:
+        discard rmdir(cstring(guardLeaf))
+      return
+    var inLeaf = false
+    if leafMade:
+      try:
+        writeFile(guardLeaf / "cgroup.procs", $pid)
+        inLeaf = true
+      except IOError, OSError:
+        discard rmdir(cstring(guardLeaf))
+    child.leafGuardPid = int(pid)
+    child.leafGuardLifeline = int(fds[1])
+    child.leafGuardLeaf = if inLeaf: guardLeaf else: ""
+
+  proc stopLeafGuard*(child: var LaunchedProcess) =
+    ## Retires the leaf guard without it acting: killed and reaped BEFORE
+    ## the lifeline closes, so it never reads the end-of-file that would
+    ## make it end the leaf; then its own leaf is removed. Idempotent.
+    if child.leafGuardPid > 0:
+      discard kill(Pid(child.leafGuardPid), SIGKILL)
+      var status: cint
+      while waitpid(Pid(child.leafGuardPid), status, 0) < 0 and
+          errno == EINTR:
+        discard
+      child.leafGuardPid = 0
+      discard posix.close(cint(child.leafGuardLifeline))
+      child.leafGuardLifeline = -1
+    if child.leafGuardLeaf.len > 0:
+      discard rmdir(cstring(child.leafGuardLeaf))
+      child.leafGuardLeaf = ""
+
 const FallbackWaitMillis = 10
   ## How often a wait looks when nothing can wake it: no exit descriptor
   ## (`exit_watch`), or a reaped root whose descendants still hold its
@@ -4014,6 +4366,14 @@ proc waitForCompletion*(child: var LaunchedProcess;
     while true:
       if child.pollCompletion():
         break
+      when defined(linux):
+        # THE LAUNCHER WAS STOPPED and its stop grace has run out while the
+        # root still runs (it ignored the signal, or is still ending): the
+        # own leaf is ended, every process of the tree with it.
+        let stopDeadline = child.stopDeadlineNs()
+        if stopDeadline > 0 and not child.stopLeafKilled and
+            getMonoTime().ticks >= stopDeadline:
+          child.killLeafForStop()
 
       let elapsed = int((epochTime() - child.startedSeconds) * 1000.0)
       if timeout >= 0 and elapsed >= timeout:
@@ -4074,6 +4434,15 @@ proc waitForCompletion*(child: var LaunchedProcess;
       var wait = child.nextWaitMillis(timeout)
       if child.exitWatchFd < 0 and (wait < 0 or wait > FallbackWaitMillis):
         wait = FallbackWaitMillis
+      when defined(linux):
+        # A stop grace that is running wakes the wait when it runs out (the
+        # stop's own signal already woke it once, to start the count).
+        let graceEnd = child.stopDeadlineNs()
+        if graceEnd > 0 and not child.stopLeafKilled:
+          let left = int(max(0'i64, graceEnd - getMonoTime().ticks) div
+            1_000_000'i64) + 1
+          if wait < 0 or wait > left:
+            wait = left
       inc child.waitWakeups
       if count > 0:
         discard poll(addr fds[0], Tnfds(count), cint(wait))
@@ -4199,8 +4568,17 @@ proc close*(child: var LaunchedProcess) =
           child.completion.oomKilledOutsideCap):
         discard waitUntilEmpty(child.cgroupTarget.leafPath,
           GroupKillSettleMillis)
+    when defined(linux):
+      # Retired before the leaf's descriptor goes, and before the group
+      # directory may go (its own leaf is in it): whatever the launcher
+      # settled (or left running, at a normal end) stays as it is.
+      child.stopLeafGuard()
     releaseTarget(child.cgroupTarget)
     child.cgroupTarget = CgroupTarget()
+    if child.ownLeafInode != 0'u64:
+      discard posix.close(cint(child.ownLeafFd))
+      child.ownLeafFd = -1
+      child.ownLeafInode = 0
     close(child.memoryCap.tracker)
   elif defined(windows):
     # Windows: release the process and pipe handles, then let the Job Object
