@@ -22,9 +22,9 @@
 ## the leaf's peak, and the case shows that the root's `ru_maxrss` alone
 ## does not.
 ##
-## THE TREE'S CPU: a hook that spins on the CPU for 2 s under a SIGTERMed
-## root; the completion's CPU totals must carry it, from the leaf's
-## `cpu.stat`.
+## THE TREE'S CPU: a hook that uses 2 s of CPU under a SIGTERMed root, and
+## says how much it used; the completion's CPU totals must carry it, from the
+## leaf's `cpu.stat`.
 ##
 ## CONTROL: the same hook allowed to finish, with the root exiting normally.
 ## The completion reports the leaf's peak there too, so the signalled case
@@ -60,6 +60,8 @@ when defined(linux):
 const
   MiB = 1'u64 shl 20
   HookMiB = 64
+  BurnLimitMs = 90_000
+    ## The longest a hook may take to use its CPU time on a full host.
 
 when defined(linux):
   var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
@@ -67,14 +69,20 @@ when defined(linux):
 
   # Helper modes: this binary is the hook's program.
   #   --alloc-hold <MiB> <hold-ms> <marker>
-  #   --burn-hold <burn-ms> <hold-ms> <marker>: spin on the CPU, then hold
+  #   --burn-hold <burn-ms> <hold-ms> <marker>: use that much CPU, then hold;
+  #   the marker begins with how much was used, in microseconds
   if paramCount() == 4 and paramStr(1) == "--burn-hold":
-    let until = getMonoTime() + initDuration(milliseconds = parseInt(paramStr(2)))
+    # Its own CPU time, not the clock's, so a busy host only makes it longer.
+    let until = parseInt(paramStr(2)) / 1000
+    let limit = getMonoTime() + initDuration(milliseconds = BurnLimitMs)
     var x = 0'u64
-    while getMonoTime() < until:
+    while cpuTime() < until:
+      if getMonoTime() > limit: quit(3)
       for k in 0 ..< 100_000:
         x = x * 6364136223846793005'u64 + 1442695040888963407'u64
-    writeFile(paramStr(4), "burnt " & $(x and 1))
+    let used = int(cpuTime() * 1e6)
+    writeFile(paramStr(4) & ".new", $used & " " & $(x and 1))
+    moveFile(paramStr(4) & ".new", paramStr(4))
     sleep(parseInt(paramStr(3)))
     quit(0)
   if paramCount() == 4 and paramStr(1) == "--alloc-hold":
@@ -209,8 +217,8 @@ when defined(linux):
         removeFile(marker)
 
     test "a SIGTERMed root: the hook's CPU is the tree's CPU":
-      # The finish's CPU covers the whole tree too: the hook spins for 2 s
-      # and is never reaped by the killed root.
+      # The finish's CPU covers the whole tree too: the hook uses 2 s and is
+      # never reaped by the killed root.
       if testRoot.len == 0:
         echo "SKIPPED: " & reason
         skip()
@@ -221,15 +229,22 @@ when defined(linux):
         let repo = scratchRepo(30_000, marker, mode = "--burn-hold",
           first = "2000")
         var child = launchProcess(commitSpec(repo, testRoot, "burn"))
-        check waitForFile(marker, 20_000)
+        let burnt = waitForFile(marker, BurnLimitMs)
+        check burnt
+        let used =
+          if burnt: parseBiggestUInt(readFile(marker).splitWhitespace()[0])
+          else: 0'u64
         check posix.kill(Pid(child.pid), SIGTERM) == 0
         let done = child.waitForCompletion(30_000)
         echo "    user ", done.totals.cpuUserMicros, " us, sys ",
-          done.totals.cpuSysMicros, " us"
+          done.totals.cpuSysMicros, " us; the hook used ", used, " us"
         child.close()
         check done.signaled
         check done.totals.known
-        check done.totals.cpuUserMicros >= 1_500_000'u64
+        check used >= 2_000_000'u64
+        # Two clocks of the kernel, so not to the microsecond.
+        check done.totals.cpuUserMicros + done.totals.cpuSysMicros >=
+          used div 10 * 9
         removeDir(repo)
         removeFile(marker)
 
