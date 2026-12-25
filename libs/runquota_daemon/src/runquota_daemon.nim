@@ -2296,9 +2296,10 @@ proc leaseFileReport*(daemon: RunQuotaDaemon): string =
       "admission decision retries"
 
 proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
-  ## The leases whose record lacks an entry, by name: each is charged in
-  ## full, but what the entry would have told the next daemon (or this one)
-  ## is not known, and that explains how the lease is then treated.
+  ## The leases whose record lacks an entry, by name, and why: each is
+  ## charged as its fixed fields and strings give, but what the entry would
+  ## have told the next daemon (or this one) is not known, and that explains
+  ## how the lease is then treated.
   const MostNamed = 16
   var affected = 0
   var named: seq[string] = @[]
@@ -2310,9 +2311,14 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
       continue
     inc affected
     if named.len < MostNamed:
+      var problems: seq[string] = @[]
+      if lease.fileEntryProblem.len > 0:
+        problems.add(lease.fileEntryProblem)
+      if leftOut.len > 0:
+        problems.add("no room in the lease's record")
       named.add("{\"lease_id\":" & $lease.id.value &
         ",\"kinds_left_out\":[" & leftOut.join(",") & "]" &
-        ",\"problem\":" & jsonEscape(lease.fileEntryProblem) & "}")
+        ",\"problem\":" & jsonEscape(problems.join("; ")) & "}")
   "{\"affected\":" & $affected & ",\"leases\":[" & named.join(",") & "]}"
 
 proc leaseFileJson(daemon: RunQuotaDaemon): string =

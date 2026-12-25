@@ -69,7 +69,7 @@
 ##   the size earlier releases write: read, charged, and the entry is still
 ##   there after two more daemons, each of which wrote its own file;
 ## * a record with an entry too long for the slots this daemon writes:
-##   charged in full, and status names the lease and the kind;
+##   charged as without it, and status names the lease, the kind and why;
 ## * a record whose entry list is broken: charged in full all the same, and
 ##   status names the lease and what is wrong with the list;
 ## * NEGATIVE CONTROL (the milestone's): a file whose boot id is not the
@@ -380,7 +380,8 @@ when defined(posix):
       check missing{"leases"}.len == 1
       if missing{"leases"}.len == 1:
         check $missing{"leases"}[0]{"kinds_left_out"} == "[40000]"
-        check missing{"leases"}[0]{"problem"}.getStr() == ""
+        check missing{"leases"}[0]{"problem"}.getStr() ==
+          "no room in the lease's record"
       # The one behind it fits, and is there.
       let written = readFile(scene.leaseFilePath)
       check Kept in written and "xxxx" notin written

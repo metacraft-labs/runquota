@@ -1055,8 +1055,9 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   daemon keeps an entry whose kind it does not know, so the next one still
   finds it. An entry that does not fit is left out whole, and a list of
   entries that cannot be right is not used; `lease_file.entries_missing` in
-  `runquota status --json` then names the lease. A `runquotad` from before
-  entries reads such a file too, charges its leases, and drops the entries.
+  `runquota status --json` then names the lease and says why. A `runquotad`
+  from before entries reads such a file too, charges its leases, and drops the
+  entries.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status
