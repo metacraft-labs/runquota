@@ -492,8 +492,9 @@ const
       synopsis:
     "  runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]\n" &
     "    summary prints one line per hardware profile over the newest --limit\n" &
-    "    rows (default and most 600): runs, p50/p90/max duration over complete\n" &
-    "    rows, peak memory, how the runs ended, and the last pass and failure.\n" &
+    "    rows (default and most 600): runs, p50/p90/max duration over the runs\n" &
+    "    that ended by themselves, peak memory, how the runs ended, and the\n" &
+    "    last pass and failure.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n",
       details:
@@ -501,9 +502,9 @@ const
     "    KEY              the stats key to summarise (required)\n" &
     "    --limit N        over the newest N rows (default and most 600)\n" &
     StatsScopeFlags & StatsExitStatuses &
-    "  output: per profile 'PROFILE: n RUNS (C complete) | p50 .. p90 ..\n" &
+    "  output: per profile 'PROFILE: n RUNS (C complete, T timed) | p50 .. p90 ..\n" &
     "    max .. | peak rss .. | ENDINGS | last pass .. | last fail ..';\n" &
-    "    --json: profiles[] with runs, complete_runs, duration_millis\n" &
+    "    --json: profiles[] with runs, complete_runs, timed_runs, duration_millis\n" &
     "    {p50,p90,max}, peak_rss_bytes, ended, last_pass, last_fail\n"),
     VerbHelp(verb: "run",
       synopsis:

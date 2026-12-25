@@ -7167,6 +7167,18 @@ proc observationTermination*(finish: LeaseFinish): Termination =
   of lfCancelled, lfLaunchFailed: tRefused
   of lfCapExceeded: tCapExceeded
 
+proc executionCompleteness*(finish: LeaseFinishedMessage): CaptureCompleteness =
+  ## The verdict on a leased execution's row: DEGRADED WHEN THE FIGURES COVER
+  ## ONLY PART OF THE TREE. The launcher says so
+  ## (`LeaseFinishedMessage.partialTree`); one older than that word says
+  ## nothing, and its row stays `complete`.
+  ##
+  ## `stats summary` reads `degraded` on a leased row whose command exited as
+  ## "the tree outlived the command" and leaves out its duration. A second
+  ## reason here needs a way to tell the two apart
+  ## (`tests/unit/t_degraded_exit_has_one_cause.nim`).
+  if finish.partialTree: ccDegraded else: ccComplete
+
 const MaxRememberedExecutions = 4096
   ## How many finished leases keep their execution id available for an
   ## extension row. Large enough that a client sending its rows at
@@ -7305,11 +7317,7 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     maxProcesses: int64(finish.processCount),
     majorPageFaults: clientInt64(max(finish.majorPageFaults,
       finish.totals.majorPageFaults)),
-    # DEGRADED WHEN THE FIGURES COVER ONLY PART OF THE TREE: the launcher
-    # says so (`LeaseFinishedMessage.partialTree`). A launcher older than
-    # that word says nothing, and its row stays `complete`.
-    captureCompleteness:
-      if finish.partialTree: ccDegraded else: ccComplete,
+    captureCompleteness: executionCompleteness(finish),
     droppedObservations: 0,
     # FROM PEER CREDENTIALS, never from the client. `lease.peer` was filled
     # in by `getpeereid`/`SO_PEERCRED` on the accepted connection;

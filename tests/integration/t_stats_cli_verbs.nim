@@ -180,6 +180,8 @@ type SyntheticRow = object
   termination: Termination
   exitStatus: int64
   completeness: CaptureCompleteness
+  leaseId: Option[int64]
+    ## None as in a row recorded without a daemon.
   startedAt: int64
     ## 0: the fixture default, ``30_000 + index``. A case that inserts rows
     ## from several runs sets it, so "newest" is a fact of the fixture and
@@ -198,7 +200,7 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       hardwareId: some(row.profileId),
       runId: runId,
       commandStatsId: row.statsKey,
-      leaseId: none(int64),
+      leaseId: row.leaseId,
       startedAtUnixMillis: started,
       finishedAtUnixMillis: started + row.durationMillis,
       durationMillis: row.durationMillis,
@@ -673,12 +675,18 @@ suite "stats_cli_verbs":
     #
     #   run A, commit aaaa: exited 0 in 100, 200, 300 ms; exited 1 in 400 ms
     #   run B, commit bbbb: exited 0 in 500 ms; OOM-killed (degraded) after
-    #                       900 ms with a 9 MB peak; exited 0 in 600 ms
+    #                       900 ms with a 9 MB peak; exited 0 in 600 ms;
+    #                       exited 0 after 5000 ms under a lease, degraded
+    #                       (what it started ran on); exited 0 in 700 ms
+    #                       without a daemon, so degraded too
+    #   run C, commit cccc: exited 0 in 800 ms. The daemon dropped 3 other
+    #                       observations of this run, so the RUN is degraded
     #
-    # Durations are taken over COMPLETE rows only (the degraded 900 ms is not
-    # comparable), nearest-rank: of 100..600, p50 is the 3rd = 300 and p90
-    # the 6th = 600, and max is 600, not 900. Peak memory is over every row:
-    # 9 MB. Outcomes: 5 ok, 1 failed, 1 oom_killed. The newest pass is the
+    # Durations are taken over the runs that ended by themselves with their
+    # tree (not the 900 ms and not the 5000 ms), nearest-rank: of 100..800,
+    # p50 is the 4th = 400 and p90 the 8th = 800, and max is 800. Peak memory
+    # is over every row: 9 MB. Outcomes: 8 ok, 1 failed, 1 oom_killed. The
+    # newest pass is the
     # 600 ms row at bbbb; the newest failure is the OOM at bbbb, and the
     # exit-1 row at aaaa is older. On a retired profile: two passes, 50 and
     # 70 ms, which must never be folded into the figures above.
@@ -716,10 +724,11 @@ suite "stats_cli_verbs":
           captureCompleteness: ccComplete, ownerUid: me))
       proc row(suffix: string; profile: string; started, millis: int64;
                termination = tExited; exitStatus = 0'i64;
-               completeness = ccComplete; peak = 0'i64): SyntheticRow =
+               completeness = ccComplete; peak = 0'i64;
+               lease = none(int64)): SyntheticRow =
         SyntheticRow(suffix: suffix, statsKey: SummaryKey, profileId: profile,
           ownerUid: me, durationMillis: millis, termination: termination,
-          exitStatus: exitStatus, completeness: completeness,
+          exitStatus: exitStatus, completeness: completeness, leaseId: lease,
           startedAt: started, peakRss: peak)
       store.insertSynthetic(hostId, "run-summary-a", [
         row("a1", liveProfileId, 41_000, 100),
@@ -729,10 +738,20 @@ suite "stats_cli_verbs":
         row("r1", retiredProfileId, 41_004, 50),
         row("r2", retiredProfileId, 41_005, 70)])
       store.insertSynthetic(hostId, "run-summary-b", [
+        row("b4", liveProfileId, 41_900, 5_000, completeness = ccDegraded,
+          lease = some(4'i64)),
+        row("b5", liveProfileId, 41_901, 700, completeness = ccDegraded),
         row("b1", liveProfileId, 42_000, 500),
         row("b2", liveProfileId, 42_001, 900, termination = tOomKilled,
           completeness = ccDegraded, peak = 9_000_000),
         row("b3", liveProfileId, 42_002, 600)])
+      check store.insertRun(RunRow(runId: "run-summary-c", hostId: hostId,
+        tool: "fixture", toolVersion: "1", invocationKind: "test",
+        startedAtUnixMillis: 1_000, gitCommit: some("cccc"),
+        captureCompleteness: ccDegraded, droppedObservations: 3,
+        ownerUid: me))
+      store.insertSynthetic(hostId, "run-summary-c", [
+        row("c1", liveProfileId, 41_950, 800, lease = some(5'i64))])
 
       let narrow = runCli("stats", "summary", SummaryKey, "--json")
       check narrow.code == 0
@@ -742,13 +761,14 @@ suite "stats_cli_verbs":
       check parsed["profiles"].len == 1
       let live = parsed["profiles"][0]
       check live["profile"]["profile_id"].getStr == liveProfileId
-      check live["runs"].getInt == 7
-      check live["complete_runs"].getInt == 6
-      check live["duration_millis"]["p50"].getInt == 300
-      check live["duration_millis"]["p90"].getInt == 600
-      check live["duration_millis"]["max"].getInt == 600
+      check live["runs"].getInt == 10
+      check live["complete_runs"].getInt == 7
+      check live["timed_runs"].getInt == 8
+      check live["duration_millis"]["p50"].getInt == 400
+      check live["duration_millis"]["p90"].getInt == 800
+      check live["duration_millis"]["max"].getInt == 800
       check live["peak_rss_bytes"].getInt == 9_000_000
-      check live["ended"]["ok"].getInt == 5
+      check live["ended"]["ok"].getInt == 8
       check live["ended"]["failed"].getInt == 1
       check live["ended"]["oom_killed"].getInt == 1
       check live["last_pass"]["started_at_unix_millis"].getInt == 42_002
@@ -757,15 +777,27 @@ suite "stats_cli_verbs":
       check live["last_fail"]["termination"].getStr == "oom_killed"
       check live["last_fail"]["git_commit"].getStr == "bbbb"
 
+      # THE CONTROL for run C: its run really reads `degraded`, its execution
+      # does not.
+      let rowsOfC = runCli("stats", "export", SummaryKey)
+      var seenC = 0
+      for line in rowsOfC.outText.splitLines():
+        if "cccc" in line:
+          inc seenC
+          let exported = parseJson(line)
+          check exported["run_capture_completeness"].getStr == "degraded"
+          check exported["capture_completeness"].getStr == "complete"
+      check seenC == 1
+
       # NEVER POOLED: widened, the retired profile is its own answer, and no
-      # profile carries the blended count of 9.
+      # profile carries the blended count of 12.
       let wide = runCli("stats", "summary", SummaryKey, "--all-profiles",
         "--json")
       check wide.code == 0
       let wideParsed = parseJson(wide.outText)
       check wideParsed["profiles"].len == 2
       for group in wideParsed["profiles"]:
-        check group["runs"].getInt != 9
+        check group["runs"].getInt != 12
         if group["profile"]["profile_id"].getStr == retiredProfileId:
           check group["runs"].getInt == 2
           check group["duration_millis"]["p50"].getInt == 50
@@ -784,10 +816,10 @@ suite "stats_cli_verbs":
       var liveLine = ""
       for line in profileLines:
         if liveProfileId in line: liveLine = line
-      check "n 7 (6 complete)" in liveLine
-      check "p50 300ms" in liveLine
-      check "p90 600ms" in liveLine
-      check "ok 5" in liveLine
+      check "n 10 (7 complete, 8 timed)" in liveLine
+      check "p50 400ms" in liveLine
+      check "p90 800ms" in liveLine
+      check "ok 8" in liveLine
       check "oom_killed 1" in liveLine
       check "last pass" in liveLine and "bbbb" in liveLine
 

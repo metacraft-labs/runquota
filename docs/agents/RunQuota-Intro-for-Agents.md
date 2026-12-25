@@ -83,7 +83,7 @@ One row per executed process. The columns you will use most:
 | `attempt`, `retry_of` | Whether this run retried an earlier one. Retries are linked, not merged. |
 | `peak_rss_bytes`, `max_processes`, `major_page_faults` | How much memory it needed, how many processes it fanned out to, and whether it was thrashing. |
 | `cpu_user_millis`, `cpu_sys_millis` | CPU time, when the client that launched it reported totals. Otherwise `null`. |
-| `capture_completeness` | `complete` / `sampled` / `degraded`. Durations from different grades are not comparable. |
+| `capture_completeness` | `complete` / `sampled` / `degraded`: whether the memory and CPU figures cover the whole tree. It does not grade the duration. |
 | `run_tool`, `run_git_commit`, `run_git_branch`, `run_workspace_id` | Which invocation, and which commit of which checkout, the row came from. |
 | `cpu_model`, `logical_cores`, `ram_bytes`, `os`, … | The hardware it was measured on. |
 
@@ -121,9 +121,12 @@ runquota stats export KEY --limit 20 \
   | jq -c '{t: .started_at_unix_millis, ms: .duration_millis,
             end: .termination, exit: .exit_status, commit: .run_git_commit}'
 
-# The same baseline by hand: n, p50, p90 and max over complete captures only
+# The same baseline by hand: runs whose command ended by itself, without the
+# leased `degraded` ones, whose leftovers were still running
 runquota stats export KEY --limit 600 | jq -s '
-  map(select(.capture_completeness == "complete") | .duration_millis) | sort
+  map(select(.termination == "exited" and
+      (.capture_completeness != "degraded" or .lease_id == null))
+      | .duration_millis) | sort
   | {n: length, p50: .[length/2|floor], p90: .[length*0.9|floor], max: .[-1]}'
 
 # Flakiness: outcomes per commit. Mixed outcomes on one commit point to a flake.
@@ -152,7 +155,7 @@ runquota stats export KEY | jq -s 'map(.peak_rss_bytes // empty) | max'
 
 - **Before establishing a baseline**, query the recorded rows for the key.
   Re-measure only when the result is exit 4, there are too few
-  `complete` rows on this hardware profile, or the work changed in a way
+  `timed` rows on this hardware profile, or the work changed in a way
   that makes old rows irrelevant. If you do re-measure, run the work under
   RunQuota so that your measurement becomes a row for the next agent too.
 - **Before calling a failure new**, export the key and look for earlier

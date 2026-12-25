@@ -140,9 +140,11 @@ type
     profile*: ProfileIdentityWire
     runs*: int
     completeRuns*: int
+    timedRuns*: int
+      ## How many of `runs` the durations below are over
+      ## (`durationIsTheRuns`).
     durationsPresent*: bool
-      ## False when no row is `complete`: durations from degraded or
-      ## sampled captures are not comparable, so none is reported.
+      ## False when `timedRuns` is 0.
     p50Millis*, p90Millis*, maxMillis*: int64
     peakPresent*: bool
     peakRssBytes*: int64
@@ -379,6 +381,37 @@ proc intField(row: JsonNode; name: string; present: var bool): int64 =
   present = row.hasKey(name) and row[name].kind == JInt
   if present: row[name].getBiggestInt else: 0
 
+proc treeOutlivedRoot(row: JsonNode): bool =
+  ## Whether a run whose command exited left processes of its tree running.
+  ##
+  ## READ FROM TWO COLUMNS, because the store has no column of its own for
+  ## it. For a command that exited and ran under a lease, `degraded` has
+  ## exactly one cause: its cgroup counted clearly more CPU than the command
+  ## and the processes it waited for. A `degraded` row WITHOUT a lease was
+  ## recorded with no daemon and says nothing about the tree.
+  ## `tests/unit/t_degraded_exit_has_one_cause.nim` goes red when a second
+  ## cause appears; this must then read what tells the two apart.
+  ##
+  ## THE EXECUTION'S OWN GRADE, never `run_capture_completeness`: that is
+  ## `degraded` whenever the daemon dropped any observation of the whole run.
+  ##
+  ## NOT SEEN: processes left behind that used little CPU, and any on a
+  ## platform or launch without a cgroup of its own. Such a run counts.
+  var leased = false
+  discard intField(row, "lease_id", leased)
+  leased and textField(row, "capture_completeness") == "degraded"
+
+proc durationIsTheRuns(row: JsonNode): bool =
+  ## Whether the row's duration says how long the work takes: the command
+  ## ended by itself, with any status, and its tree with it. A command that
+  ## was signalled, timed out, was killed for memory or was cancelled was cut
+  ## short.
+  ##
+  ## BY HOW THE RUN ENDED, never by `capture_completeness` alone: that grades
+  ## the other figures, and a duration is measured the same way in all of
+  ## them.
+  textField(row, "termination") == "exited" and not treeOutlivedRoot(row)
+
 proc outcomeOf(row: JsonNode): SummaryOutcome =
   var present = false
   SummaryOutcome(
@@ -450,8 +483,10 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     summary.ended[outcome] = summary.ended.getOrDefault(outcome) + 1
     if textField(row, "capture_completeness") == "complete":
       inc summary.completeRuns
+    if row.durationIsTheRuns():
       let millis = intField(row, "duration_millis", present)
       if present:
+        inc summary.timedRuns
         durations[profileId].add(millis)
     let peak = intField(row, "peak_rss_bytes", present)
     if present and (not summary.peakPresent or peak > summary.peakRssBytes):
@@ -487,8 +522,8 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     for summary in result.summaries:
       if not summary.durationsPresent:
         result.caveats.add("profile " & summary.profile.profileId &
-          " has no complete row, so it reports no durations: degraded " &
-          "and sampled rows are not comparable with each other.")
+          " reports no durations: in every row the command was cut short, " &
+          "or processes it started kept running after it.")
         break
 
 proc unreachableView*(options: StatsOptions; detail: string): StatsAnswerView =
@@ -579,12 +614,13 @@ proc summaryLine*(summary: ProfileSummary; label = ""): string =
   ## (`groupLabel`, for a fleet answer).
   var parts = @[(if label.len > 0: label else: profileLabel(summary.profile)) &
     ": n " & $summary.runs &
-    " (" & $summary.completeRuns & " complete)"]
+    " (" & $summary.completeRuns & " complete, " & $summary.timedRuns &
+    " timed)"]
   parts.add(
     if summary.durationsPresent:
       "p50 " & $summary.p50Millis & "ms p90 " & $summary.p90Millis &
         "ms max " & $summary.maxMillis & "ms"
-    else: "no complete row, no durations")
+    else: "no durations")
   parts.add(
     if summary.peakPresent:
       "peak rss " & formatSize(summary.peakRssBytes, prefix = bpIEC,
@@ -629,6 +665,7 @@ proc summaryJson(summary: ProfileSummary): string =
     ",\"logical_cores\":" & $summary.profile.logicalCores & "}" &
     ",\"runs\":" & $summary.runs &
     ",\"complete_runs\":" & $summary.completeRuns &
+    ",\"timed_runs\":" & $summary.timedRuns &
     ",\"duration_millis\":" &
     (if summary.durationsPresent:
       "{\"p50\":" & $summary.p50Millis & ",\"p90\":" & $summary.p90Millis &

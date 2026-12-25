@@ -144,13 +144,13 @@ runquota stats summary build.compile --all-profiles --json
 ```
 
 ```text
-profile 3f9c… — AMD EPYC 7543 — 64 logical cores — host 1a2b…: n 42 (40 complete) | p50 8120ms p90 9875ms max 11002ms | peak rss 1.4 GiB | ok 39, failed 2, oom_killed 1 | last pass 2026-12-08T09:12:44Z at 4c1d9e0a7b2f | last fail 2026-12-07T17:03:10Z oom_killed at 9e0f1a2b3c4d
+profile 3f9c… — AMD EPYC 7543 — 64 logical cores — host 1a2b…: n 42 (40 complete, 39 timed) | p50 8120ms p90 9875ms max 11002ms | peak rss 1.4 GiB | ok 39, failed 2, oom_killed 1 | last pass 2026-12-08T09:12:44Z at 4c1d9e0a7b2f | last fail 2026-12-07T17:03:10Z oom_killed at 9e0f1a2b3c4d
 ```
 
 | Figure | How it is computed |
 |---|---|
-| `n` | Rows read for this profile, and how many of them are `complete` captures. |
-| `p50`, `p90`, `max` | Nearest-rank percentiles of `duration_millis` over **complete** rows only: degraded and sampled captures are not comparable with each other. A profile with no complete row reports no durations, and says so. |
+| `n` | Rows read for this profile, how many of them are `complete` captures, and how many are `timed`: the runs the durations are over. |
+| `p50`, `p90`, `max` | Nearest-rank percentiles of `duration_millis` over the **timed** rows: the command ended by itself, with any exit status, and nothing it started was seen to keep running. See [below](#which-runs-count-for-the-durations). A profile with no such row reports no durations, and says so. |
 | `peak rss` | The largest `peak_rss_bytes` over every row. |
 | ended | `ok` (exited 0), `failed` (exited non-zero), then each other `termination` by name: `signalled`, `timeout`, `oom_killed`, `cap_exceeded`, `refused`. |
 | `last pass`, `last fail` | The newest row that exited 0, and the newest that did not, with its start time, how it ended and its run's `run_git_commit`. A `refused` row never ran, so it is never the last failure. |
@@ -160,10 +160,30 @@ figures are over the newest `--limit` rows of the key (default and maximum
 600, the `export` ceiling, which it reads through), and the answer says so when
 that window binds. Profiles are never pooled, exactly as in `top`. Statuses and
 exit codes are those of the other verbs. `--json` carries the same figures:
-`runs`, `complete_runs`, `duration_millis` (`p50`, `p90`, `max`, or `null`),
+`runs`, `complete_runs`, `timed_runs`, `duration_millis` (`p50`, `p90`, `max`, or `null`),
 `peak_rss_bytes`, `ended`, and `last_pass` / `last_fail` (each `null` or
 `started_at_unix_millis`, `git_commit`, `termination`, `exit_status`), per
 profile, plus `limit` and `rows_read`.
+
+### Which runs count for the durations
+
+A duration is left out when the run was cut short or did not end with its
+command:
+
+- the command was signalled, timed out, was killed for memory (`oom_killed`,
+  `cap_exceeded`) or was cancelled (`refused`);
+- the command exited, but processes it had started kept running and using CPU
+  (the second case below).
+
+A run without a daemon is recorded `degraded` as well, but its duration is
+measured like any other and counts.
+
+**Leftovers that use little CPU are not noticed**, nor are any where the
+command had no cgroup of its own (macOS, Windows, or Linux without a usable
+cgroup). Such a run still counts, with the time until its command ended.
+
+A command that exits with a status because one of *its* children was killed
+has exited: `sh -c` returning 143 counts, and is under `failed`.
 
 ### Why a successful run is `degraded`
 
@@ -185,9 +205,9 @@ command ended. There are two such cases:
 Two things follow for such a run:
 
 - Its `peak_rss_bytes` is a **lower bound**. Do not size a lease from it.
-- `stats summary` leaves its duration out of `p50`, `p90` and `max`. A command
-  that leaves a busy helper behind every time therefore shows no durations
-  there. `stats export` has them.
+- `stats summary` leaves its duration out of `p50`, `p90` and `max` (see
+  above). A command that leaves a busy helper behind every time therefore
+  shows no durations there. `stats export` has them.
 
 To get complete rows, let the command wait for what it starts, or start a
 long-lived helper before the run, outside it. Processes left behind that used
