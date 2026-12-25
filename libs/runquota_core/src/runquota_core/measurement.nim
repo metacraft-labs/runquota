@@ -77,6 +77,11 @@ type
       ## block-I/O wait, read beside the CPU reading at the profile cadence
       ## (one `/proc/<pid>/io` read per member on Linux), sent with the
       ## finish and folded into the learned I/O class.
+    measureMemoryNeed = "memory-need"
+      ## Client: what the tree's cgroup leaf holds that the kernel cannot
+      ## take back at once, read four times in the first second and then
+      ## once a second, and the leaf's peaks at the end (Linux; inert
+      ## elsewhere, and for a tree without a leaf of its own).
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -153,6 +158,10 @@ const
     # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
     # it on: one more read per member per profile interval.
     measureIoSeries: MeasurementInfo(side: measuredByClient,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED (Linux), AND OFF BY DEFAULT until the overhead gate passes
+    # with it on: three small files of the tree's own leaf per reading.
+    measureMemoryNeed: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
   ]
 

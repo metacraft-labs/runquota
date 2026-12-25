@@ -2,8 +2,9 @@ import runquota_core/cpu_profile
 import runquota_core/memory_cap
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_watch
+import runquota_process/memory_need
 
-export cpu_profile, cgroup_placement, memory_cap, memory_cap_watch
+export cpu_profile, cgroup_placement, memory_cap, memory_cap_watch, memory_need
 
 const
   PlacementRequiredExitCode* = 125
@@ -288,6 +289,10 @@ type
       ## `/proc/<pid>/io` and `delayacct_blkio_ticks`, macOS
       ## `ri_diskio_*`, Windows the Job Object's transfer counts, read at
       ## the profile cadence. Absent otherwise.
+    memoryNeed*: MemoryNeed
+      ## Linux: what the tree needed, and its leaf's peaks (`memory-need`).
+      ## Every flag is false with the switch off, for a tree without a leaf
+      ## of its own, and on other systems.
     io*: IoTotals
       ## Storage read and write bytes, measured at the root's exit
       ## (`sizing-data`): on Linux the `ru_inblock` / `ru_oublock` of the
@@ -364,6 +369,12 @@ type
     ioSeries*: bool
       ## Whether this launch takes the I/O series (`io-series`), read once
       ## at launch.
+    memoryNeed*: bool
+      ## Whether this launch reads its tree's need while it waits: the
+      ## `memory-need` switch, read once at launch, and only for a tree in a
+      ## leaf of its own whose memory is measured.
+    needSampler*: NeedSampler
+      ## Running when `memoryNeed` is on.
     profileSampler*: CpuProfileSampler
       ## Running when `profiles`, `sizingData` or `ioSeries` is on
       ## (`sampling`).

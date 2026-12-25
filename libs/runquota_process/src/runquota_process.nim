@@ -2934,6 +2934,11 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     if profiles or sizingData or ioSeries:
       # The profile's clock starts at 0, the launch.
       sampler.start(0'i64)
+    # THE NEED only of a tree in a leaf of its own: the group's shared leaf
+    # holds other trees' memory. And not with the memory cap mode off, which
+    # measures nothing.
+    let memoryNeed = defined(linux) and measureMemoryNeed in measurements and
+      memoryWanted and placedLeaf.len > 0 and placedTarget.isCapLeaf
     LaunchedProcess(
       pid: int(pid),
       processGroupId: pgid,
@@ -2959,6 +2964,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       profiles: profiles,
       sizingData: sizingData,
       ioSeries: ioSeries,
+      memoryNeed: memoryNeed,
+      needSampler: initNeedSampler(),
       profileSampler: sampler,
       launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
@@ -3124,6 +3131,36 @@ when defined(linux):
     completion.capReached = verdict.capReached
     completion.oomKilledOutsideCap = verdict.oomKilledOutsideCap
 
+  type NeedReading = object
+    ## One reading of the leaf, not yet known to be the running tree's.
+    taken, ok: bool
+    bytes: uint64
+
+  proc readNeed(child: LaunchedProcess; sinceLaunch: int64): NeedReading =
+    ## A reading of the leaf, when one is due (`memory_need`).
+    if not child.memoryNeed or not child.needSampler.due(sinceLaunch):
+      return
+    result.taken = true
+    var problem = ""
+    result.ok = readLeafNeed(child.cgroupTarget, result.bytes, problem)
+
+  proc reportNeed(child: LaunchedProcess; completion: var ProcessCompletion) =
+    ## The need and the leaf's peaks, read before `close` removes the leaf.
+    ## The peak is the one `classifyMemoryCap` just read. The run ends when
+    ## its root is reaped; when that failed, it ends now.
+    if not child.memoryNeed:
+      return
+    let ended =
+      if child.reapMonoMillis > 0: child.reapMonoMillis
+      else: getMonoTime().ticks div 1_000_000
+    completion.memoryNeed =
+      child.needSampler.finish(ended - child.launchMonoMillis)
+    if completion.memoryPeakSource == mpsCgroup:
+      completion.memoryNeed.leafPeakKnown = true
+      completion.memoryNeed.leafPeakBytes = completion.memoryPeakBytes
+    completion.memoryNeed.leafSwapPeakKnown = readLeafSwapPeak(
+      child.cgroupTarget, completion.memoryNeed.leafSwapPeakBytes)
+
 proc buildCompletion(child: LaunchedProcess;
     timedOut: bool): ProcessCompletion =
   when defined(posix):
@@ -3142,6 +3179,7 @@ proc buildCompletion(child: LaunchedProcess;
     when defined(linux):
       raiseCpuToLeaf(child, result)
       classifyMemoryCap(child, result)
+      reportNeed(child, result)
       # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
       # process that ran there, a descendant re-parented away from the
       # launcher included, but a write only once writeback submits it; the
@@ -3261,6 +3299,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         child.launchMonoMillis
       let profileDue = child.sampling and
         child.profileSampler.due(sinceLaunch)
+      when defined(linux):
+        let needReading = readNeed(child, sinceLaunch)
       # A CAPPED TREE IS READ AT THE SAME CADENCE, on the same rule (not at
       # the first poll, then once per interval), from its tracker: kernel
       # events keep its members, so a reading is one footprint read per
@@ -3314,6 +3354,13 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
           child.peakResidentMemoryBytes = sample.residentMemoryBytes
       var status: cint = 0
       let waited = child.reapChild(status, WNOHANG)
+      when defined(linux):
+        # A READING COUNTS ONLY IF THE ROOT WAS STILL RUNNING AFTER IT. What
+        # is left in the leaf of a root that has exited says nothing about
+        # the run, and as its only reading would call the need almost 0.
+        if needReading.taken and waited == 0:
+          child.needSampler.observe(sinceLaunch, needReading.ok,
+            needReading.bytes)
       if waited == Pid(child.pid):
         child.doneFlag = true
         child.runningFlag = false
@@ -4331,7 +4378,8 @@ const FallbackWaitMillis = 10
 proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
   ## How long `waitForCompletion` may block before something it does is
   ## due: the next tree sample (`tree-sampling`), the next profile reading
-  ## (`profiles` / `sizing-data`), the next reading of a macOS memory cap,
+  ## (`profiles` / `sizing-data`), the next reading of the tree's need
+  ## (`memory-need`), the next reading of a macOS memory cap,
   ## or the timeout (`timeout` ms after the launch, -1 for none). -1 when
   ## nothing is due at all: only the exit or output can end the wait. Never
   ## negative otherwise; 0 when something is already due.
@@ -4353,6 +4401,9 @@ proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
       if child.profileSampler.started:
         result.consider(float(child.profileSampler.nextDueMillis() -
           sinceLaunch))
+    if child.memoryNeed:
+      result.consider(float(child.needSampler.nextDueMillis() -
+        (getMonoTime().ticks div 1_000_000 - child.launchMonoMillis)))
     when defined(macosx):
       if child.memoryCap.active:
         result.consider((max(child.memoryCap.lastReadingSeconds,

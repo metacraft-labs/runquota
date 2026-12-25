@@ -112,6 +112,7 @@ when defined(posix):
 import runquota_core
 import runquota_core/sha256
 import runquota_core/cpu_profile
+import runquota_process/memory_need
 
 const
   CgroupRootEnvVar* = "RUNQUOTA_CGROUP_ROOT"
@@ -2430,6 +2431,85 @@ proc readLeafMemory*(target: CgroupTarget; events: var MemoryEvents;
     true
   else:
     problem = "cgroups exist only on Linux"
+    false
+
+proc hostMemoryStatLag*(lag: var uint64; problem: var string): bool =
+  ## The most that a read of `memory.stat` can leave out on this host
+  ## (`memoryStatLag`). False with `problem` when it has no known bound.
+  lag = 0'u64
+  when defined(linux):
+    const onlineFile = "/sys/devices/system/cpu/online"
+    var online = ""
+    var vanished = false
+    var names: Utsname
+    # Not the CPUs this process may run on: the tree may use others.
+    if not readCgroupFile(onlineFile, online, problem, vanished):
+      return false
+    let release = if uname(names) == 0: $cast[cstring](addr names.release)
+                  else: ""
+    if not memoryStatLag(release, online, uint64(max(0, sysconf(SC_PAGESIZE))),
+        lag):
+      problem = "how late memory.stat is has no known bound here: kernel '" &
+        release & "', CPUs '" & online.strip() & "'"
+      return false
+    problem = ""
+    true
+  else:
+    problem = "cgroups exist only on Linux"
+    false
+
+proc readLeafNeed*(target: CgroupTarget; need: var uint64;
+                   problem: var string): bool =
+  ## One reading of what the tree in this leaf needs (`memory_need`), from
+  ## its `memory.stat`, `memory.current` and `memory.swap.current`. False
+  ## with `problem` when they cannot be read or lack a field, or when how late
+  ## `memory.stat` is has no bound.
+  need = 0'u64
+  when defined(linux):
+    let leaf = target.leafPath
+    var stat, current, swap = ""
+    var vanished = false
+    var lag = 0'u64
+    # Asked each time: CPUs can be switched on while the tree runs.
+    if not hostMemoryStatLag(lag, problem):
+      return false
+    if not readCgroupFile(leaf / memoryFile("memory.stat"), stat, problem,
+        vanished) or
+        not readCgroupFile(leaf / memoryFile("memory.current"), current,
+          problem, vanished):
+      return false
+    # Absent where the kernel accounts no swap; any other failure leaves the
+    # swapped part unknown.
+    if not readCgroupFile(leaf / memoryFile("memory.swap.current"), swap,
+        problem, vanished):
+      if not vanished:
+        return false
+      swap = ""
+    if not parseMemoryNeed(stat, current, swap, lag, need):
+      problem = "cannot tell the need from " & leaf / "memory.stat"
+      return false
+    problem = ""
+    true
+  else:
+    problem = "cgroups exist only on Linux"
+    false
+
+proc readLeafSwapPeak*(target: CgroupTarget; peakBytes: var uint64): bool =
+  ## The leaf's `memory.swap.peak`, read once with its `memory.peak`. False
+  ## where the kernel has none (before Linux 6.5, or no swap accounting).
+  peakBytes = 0'u64
+  when defined(linux):
+    var text, problem = ""
+    var vanished = false
+    if not readCgroupFile(target.leafPath / memoryFile("memory.swap.peak"),
+        text, problem, vanished):
+      return false
+    try:
+      peakBytes = uint64(parseBiggestUInt(text.strip()))
+      true
+    except ValueError:
+      false
+  else:
     false
 
 proc parseCgroupIoStat*(text: string): IoTotals =

@@ -120,7 +120,10 @@ suite "measurement switch parser":
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
        measureMetricsExport, measureIoPressure, measureFleetShip,
-       measureIoSeries}
+       measureIoSeries, measureMemoryNeed}
+    # The need is the launching client's, off by default.
+    check measurementRegistry[measureMemoryNeed].side == measuredByClient
+    check not measurementRegistry[measureMemoryNeed].defaultOn
     # The I/O series is the launching client's, off by default.
     check measurementRegistry[measureIoSeries].implemented
     check measurementRegistry[measureIoSeries].side == measuredByClient

@@ -62,6 +62,7 @@ measurement has a name and a switch:
 | `pressure-reports` | the launching client: [build-wait pressure](/usage_guide/daemon#build-wait-pressure) reports (Reprobuild, `runquota run`, `runquota jobserver`) | off by default |
 | `fleet-ship` | the daemon: the ship journal that feeds the [fleet store](#shipping-to-the-fleet-store) | on by default, but it does nothing unless the host file has a `[fleet]` table; reported only where it is in effect (`[fleet]` present and `capture` on) |
 | `sizing-data` | the launching client: the tree's summed resident memory over time, the root's storage bytes at its exit, and (Reprobuild) each action's `after` list, see "Profiles and sizing" in the CLI guide (Linux and macOS) | off by default |
+| `memory-need` | the launching client: what the tree's cgroup holds that the kernel cannot take back at once (clean page cache is left out; pages still to be written, locked and swapped-out ones are in; so is what the kernel may not have counted yet, up to 128 pages for each CPU: on 32 CPUs a small command can read as up to 16 MiB, but never as more than it holds), read four times in the first second and then once a second, and the cgroup's peaks at the end (Linux 6.8 or newer, for a tree in a cgroup of its own) | off by default; no launcher sends it to the daemon yet |
 
 A switch is `NAME=on|off`, comma-separated and applied left to right;
 `all=on|off` covers every name. The daemon takes it as `runquotad
