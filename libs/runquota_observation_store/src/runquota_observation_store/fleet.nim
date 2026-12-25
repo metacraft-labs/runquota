@@ -1452,9 +1452,12 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
 
   # THE COUNTERS AS OF THIS EXPORT, decided BEFORE the write: the ones read
   # at the start (`status`, whose failure already refused the export) plus
-  # what this export counts. The export is the counters' only writer, so
-  # this is what the write leaves, and nothing is read after it: a read that
-  # failed there would leave the range recorded and its counts unsent.
+  # what this export counts. The export is the counters' only writer, and
+  # two exports of one store never overlap: the daemon, their only caller,
+  # runs each inside `fleetLock` (`handleFleetRequest`), which no other
+  # export can pass until this one has written. So this is what the write
+  # leaves, and nothing is read after it: a read that failed there would
+  # leave the range recorded and its counts unsent.
   var totals = initTable[string, int64]()
   for (table, rows) in status.unshippedPruned:
     totals[table] = rows
