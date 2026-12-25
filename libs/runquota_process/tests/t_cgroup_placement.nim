@@ -38,9 +38,8 @@
 ##   the child skipping its write into `cgroup.procs`. (Reported SKIPPED
 ##   with the reason where there is no delegated subtree.)
 ##
-## * Concurrent launchers of one group: each tree lands in the shared leaf
-##   although the others' clean-up keeps removing the leaf and the group
-##   directory. Two mechanisms guard it, the root's lock (a clean-up never
+## * Concurrent launchers of one group: each tree lands in its own leaf
+##   although the others' clean-up keeps removing the group directory. Two mechanisms guard it, the root's lock (a clean-up never
 ##   runs between a launcher's preparation and its child's join) and the
 ##   retry of a directory that vanished anyway; the test fails when neither
 ##   is there. Mutation: launching and cleaning up without the root's lock
@@ -48,7 +47,7 @@
 ##   of 600 trees unplaced in one run.
 ##
 ## NO MOCKS: real processes, real cgroups of a test-owned root.
-import std/[json, os, osproc, sets, strutils, unittest]
+import std/[json, monotimes, os, osproc, sets, strutils, times, unittest]
 import runquota_core
 import runquota_process
 when defined(linux):
@@ -93,6 +92,39 @@ when defined(linux):
     echo $ownNice() & " " &
       cgroupOfPid(getCurrentProcessId())
     quit(0)
+
+  # glibc's CPU affinity calls: https://man7.org/linux/man-pages/man3/CPU_SET.3.html
+  type Cpu_set {.importc: "cpu_set_t", header: "<sched.h>".} = object
+  let CpuSetBits {.importc: "CPU_SETSIZE", header: "<sched.h>".}: cint
+  proc cpusetZero(s: var Cpu_set) {.importc: "CPU_ZERO", header: "<sched.h>".}
+  proc cpusetSet(n: cint; s: var Cpu_set) {.importc: "CPU_SET",
+    header: "<sched.h>".}
+  proc cpusetIsSet(n: cint; s: var Cpu_set): cint {.importc: "CPU_ISSET",
+    header: "<sched.h>".}
+  proc sched_getaffinity(pid: Pid; size: cint; s: var Cpu_set): cint {.
+    importc, header: "<sched.h>".}
+  proc sched_setaffinity(pid: Pid; size: cint; s: var Cpu_set): cint {.
+    importc, header: "<sched.h>".}
+
+  if paramCount() == 3 and paramStr(1) == "--spin":
+    # `count` busy processes (this one and its forks) until `ms` after the
+    # start; this one waits for the others, so its `rusage` holds them all.
+    let until = getMonoTime() + initDuration(
+      milliseconds = parseInt(paramStr(3)))
+    var others: seq[Pid]
+    for _ in 1 ..< parseInt(paramStr(2)):
+      let pid = fork()
+      if pid == 0:
+        while getMonoTime() < until: discard
+        exitnow(0)
+      others.add(pid)
+    while getMonoTime() < until: discard
+    var failed = 0
+    for pid in others:
+      var status: cint
+      if pid < 0 or waitpid(pid, status, 0) != pid or status != 0:
+        inc failed
+    quit(failed)
 
   if paramCount() >= 3 and paramStr(1) == "--churn":
     # One of several concurrent launchers of the same group: launch
@@ -492,12 +524,11 @@ when defined(linux):
         echo "SKIPPED: " & reason
         skip()
       else:
-        # Four launchers in one group, each starting short trees in the
-        # shared leaf one after another: every tree's end lets its launcher
-        # remove the leaf and the group directory while another launcher
-        # is preparing them, opening the leaf's `cgroup.procs`, or has a
-        # child writing itself into it. Every tree must still land in the
-        # leaf. Mutation: no root lock and no retry of a directory removed
+        # Four launchers in one group, each starting short trees one after
+        # another, every tree in a leaf of its own: its end lets its launcher
+        # remove the group directory while another launcher is preparing its
+        # leaf there, or has a child joining it. Every tree must still land
+        # in its leaf. Mutation: no root lock and no retry of a directory removed
         # during preparation -- trees then run unplaced.
         const launchers = 4
         const launchesEach = 150
@@ -512,6 +543,56 @@ when defined(linux):
           churner.close()
         check misplaced == 0
         check cgroupDirsBelow(testRoot).len == 0
+
+    test "two trees of one group share its CPU equally, whatever their widths":
+      # Every tree has a leaf of its own at the default weight, so a tree of
+      # one busy process beside a tree of four gets about half the CPU, not a
+      # fifth. Both are held on one CPU, where they must compete.
+      # Falsifying mutation: launching into the group's shared leaf (the
+      # narrow tree then gets about a fifth).
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        var allowed: Cpu_set
+        cpusetZero(allowed)
+        check sched_getaffinity(Pid(0), sizeof(allowed).cint, allowed) == 0
+        var cpu = cint(0)
+        while cpu < CpuSetBits and cpusetIsSet(cpu, allowed) == 0:
+          inc cpu
+        require cpu < CpuSetBits
+        var one: Cpu_set
+        cpusetZero(one)
+        cpusetSet(cpu, one)
+        proc spinners(count: int): LaunchedProcess =
+          # Started by this process while it is held on one CPU, which the
+          # children inherit; they end by themselves after 4 s.
+          var spec = commandSpec([getAppFilename(), "--spin", $count, "4000"])
+          spec.cgroup = targetFor(CgroupRoot(state: crsExplicit,
+            path: testRoot), "split", sessionPriorityNormal, reclaimed = false)
+          launchProcess(spec)
+        var narrow, wide: LaunchedProcess
+        check sched_setaffinity(Pid(0), sizeof(one).cint, one) == 0
+        try:
+          narrow = spinners(1)
+          wide = spinners(4)
+        finally:
+          # Also when a launch raises: the later cases need every CPU.
+          check sched_setaffinity(Pid(0), sizeof(allowed).cint, allowed) == 0
+        let narrowDone = narrow.waitForCompletion(60_000)
+        let wideDone = wide.waitForCompletion(60_000)
+        check narrow.info.cgroupPath.parentDir == wide.info.cgroupPath.parentDir
+        check narrow.info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
+        check wide.info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
+        narrow.close()
+        wide.close()
+        check narrowDone.exitCode == 0 and wideDone.exitCode == 0
+        let a = narrowDone.totals.cpuUserMicros + narrowDone.totals.cpuSysMicros
+        let b = wideDone.totals.cpuUserMicros + wideDone.totals.cpuSysMicros
+        let percent = int(100'u64 * a div max(a + b, 1'u64))
+        echo "    one process ", a, " us, four ", b, " us: ", percent, "%"
+        check percent >= 35
+        check percent <= 65
 
     test "a child that cannot join its leaf: started unplaced, reported, nice fallback":
       if testRoot.len == 0:
