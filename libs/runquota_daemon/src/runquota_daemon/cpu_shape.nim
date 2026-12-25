@@ -13,6 +13,18 @@
 ##   a saturated host took longer and drew a flatter curve than the command
 ##   needs, and folding it in would teach admission the contention rather
 ##   than the command.
+## * And only from a REPRESENTATIVE finish: one that succeeded and did not
+##   run on a reclaimed grant (``representative``). A command that hung
+##   until something stopped it would stretch the expected duration, so
+##   the next run's wide phase would be predicted far too late; one that
+##   failed early ran only part of its curve; a reclaimed run was slowed by
+##   its lower scheduling weight.
+## * And the shape only when it ACCOUNTS FOR THE RUN'S CPU
+##   (``accountsForTotals``). The launcher samples a tree by walking its
+##   live descendants, so a process that left the tree is missing from the
+##   profile, while the totals can cover it. Such a curve is too low, and
+##   admission would lend CPU the command is using. The duration still
+##   counts: it does not depend on who used the CPU.
 ##
 ## Each figure is a conservative quantile (``ConservativeQuantile``,
 ## nearest rank) over the most recent ``ShapeHistory`` observations, so the
@@ -46,6 +58,13 @@ const
     ## The default ceiling on the share of the host's CPU that everything
     ## other than the execution may have used for its run to count as
     ## uncontended (`runquotad --profile-uncontended-pct`).
+  ShapeCoveragePct* = 90'u64
+    ## The least share of a run's total CPU its shape must account for to
+    ## be learned.
+  ShapeShortfallMicros* = 100_000'u64
+    ## A shortfall up to this much CPU is always allowed: on a run of a few
+    ## hundred milliseconds the profile and the totals, read by different
+    ## mechanisms, differ by more than a tenth without anything missing.
 
 type
   ContentionVerdict* = enum
@@ -65,6 +84,10 @@ type
     profilesFolded*: uint32
     contendedSkipped*: uint32
     unjudgedSkipped*: uint32
+    unrepresentativeSkipped*: uint32
+      ## Finishes that did not succeed, or ran on a reclaimed grant.
+    partialProfilesSkipped*: uint32
+      ## Profiles that did not account for their run's CPU.
     cpuMillis: seq[uint64]
       ## Ring of the last ``ShapeHistory`` CPU totals.
     shapes: seq[CpuShape]
@@ -138,15 +161,37 @@ proc resample*(profile: CpuProfile; durationMillis: uint64): CpuShape =
         area += overlap * float64(profile.samples[i])
     result[k] = uint32(area / bin + 0.5)
 
+proc accountsForTotals*(shape: CpuShape; totals: FinishTotals): bool =
+  ## Whether ``shape``, the run's own resampled profile, holds the CPU its
+  ## totals say the run used: at least ``ShapeCoveragePct`` of it, or all
+  ## but ``ShapeShortfallMicros``. Judged on the resampled shape, whose
+  ## area is over the run's real duration, not on
+  ## ``cpu_profile.profileCpuMicros``, which counts a partial last sample
+  ## as a full interval and so can hide what is missing.
+  var pointSum = 0'u64
+  for value in shape:
+    pointSum += uint64(value)
+  # Milli-CPUs times milliseconds are microseconds of CPU.
+  let held = float64(pointSum) * float64(totals.durationMillis) /
+    float64(ShapePoints)
+  let used = float64(totals.totalCpuMicros)
+  held + float64(ShapeShortfallMicros) >= used or
+    held * 100.0 >= used * float64(ShapeCoveragePct)
+
 proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
            profile: CpuProfile; grantedMilli: uint32;
-           verdict: ContentionVerdict) =
+           verdict: ContentionVerdict; representative = true) =
   ## Fold one finish in. Totals always; duration and shape only when the
-  ## run was uncontended.
+  ## run was uncontended and ``representative`` (it succeeded, on a grant
+  ## that was not reclaimed); the shape only when it accounts for the
+  ## totals.
   if not totals.known:
     return
   inc estimate.totalsSeen
   estimate.cpuMillis.pushRing(totals.totalCpuMicros div 1000'u64)
+  if not representative:
+    inc estimate.unrepresentativeSkipped
+    return
   case verdict
   of cvContended:
     inc estimate.contendedSkipped
@@ -160,7 +205,11 @@ proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
   ring.pushRing(totals.durationMillis)
   estimate.durations[grantedMilli] = ring
   if profile.present:
-    estimate.shapes.pushRing(resample(profile, totals.durationMillis))
+    let shape = resample(profile, totals.durationMillis)
+    if not shape.accountsForTotals(totals):
+      inc estimate.partialProfilesSkipped
+      return
+    estimate.shapes.pushRing(shape)
     inc estimate.profilesFolded
 
 proc resampleIo*(series: IoProfile; durationMillis: uint64): IoShape =

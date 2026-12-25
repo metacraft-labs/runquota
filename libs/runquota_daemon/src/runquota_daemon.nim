@@ -4552,6 +4552,10 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       "\"profiles_folded\":" & $estimate.profilesFolded & "," &
       "\"contended_skipped\":" & $estimate.contendedSkipped & "," &
       "\"unjudged_skipped\":" & $estimate.unjudgedSkipped & "," &
+      "\"unrepresentative_skipped\":" &
+        $estimate.unrepresentativeSkipped & "," &
+      "\"partial_profiles_skipped\":" &
+        $estimate.partialProfilesSkipped & "," &
       "\"shape_milli_cpu\":" & (if estimate.hasShape: "[" & shapeText & "]"
         else: "null") & "," &
       "\"expected_duration_by_width\":[" & widthsText & "]}"
@@ -6422,9 +6426,16 @@ proc foldFinishAtGrant(daemon: var RunQuotaDaemon; key: string;
   ## lease's is the guest's last reported use, neither of which is the width
   ## the run is learned at. Apart from the judgement (which reads the host's
   ## ambient samples) so a test can hand it a verdict.
+  ##
+  ## ONLY A SUCCESSFUL RUN ON AN ORDINARY GRANT teaches the duration and the
+  ## shape: a run that was stopped or failed did not run the command's
+  ## curve, and a reclaimed one ran it at a lower weight. The learned width
+  ## has the same success rule (`updateEstimateFromFinish`).
   var estimate = daemon.cpuEstimates.getOrDefault(key)
   estimate.fold(finish.totals, finish.cpuProfile,
-    lease.grantCpuMilli, verdict)
+    lease.grantCpuMilli, verdict,
+    representative = finish.finish.kind == lfSucceeded and
+      not lease.reclaimed)
   # THE I/O FIGURES, from the same finish, in memory with the rest of the
   # key's estimate: the rate from the totals every finish carries, the
   # wait share and the shape where the launcher took the series. They are

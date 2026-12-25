@@ -386,6 +386,53 @@ suite "learned CPU shape":
     check estimate.shape()[19] == 9000'u32
     check estimate.expectedDurationMillis(2000) == 0'u64
 
+  test "a partial profile teaches no shape":
+    # The totals hold 120 s of CPU; the profile saw the tree without a
+    # process that left it, 2 of the 8 CPUs of the first phase. Learning it
+    # would predict 2 CPUs where the command uses 8. Mutation: folding every
+    # present profile.
+    var partial = steppedProfile()
+    for value in partial.samples.mitems: value = 2000'u16
+    var estimate: CpuShapeEstimate
+    estimate.fold(steppedTotals(), partial, 8000, cvUncontended)
+    check not estimate.hasShape
+    check estimate.profilesFolded == 0
+    check estimate.partialProfilesSkipped == 1
+    # The run's duration does not depend on the profile, so it counts.
+    check estimate.expectedDurationMillis(8000) == 30_000'u64
+
+  test "a partial profile is not hidden by its last sample":
+    # A 1.1 s run recorded at a 1 s interval: a second sample of 0.1 s.
+    # 4.4 s of CPU, of which the profile saw 3.1 s (70%). Counting the
+    # last sample as a full second would read 5.8 s and hide it. Mutation:
+    # comparing `profileCpuMicros` with the totals.
+    let profile = CpuProfile(intervalMillis: 1000,
+      samples: @[2800'u16, 3000'u16])
+    let totals = FinishTotals(known: true, cpuUserMicros: 4_400_000,
+      durationMillis: 1_100)
+    check profileCpuMicros(profile) > totals.totalCpuMicros
+    var estimate: CpuShapeEstimate
+    estimate.fold(totals, profile, 8000, cvUncontended)
+    check not estimate.hasShape
+    check estimate.partialProfilesSkipped == 1
+
+  test "a whole profile still teaches":
+    # THE CONTROL: a whole profile, one short of its totals by less than a
+    # tenth, and a short run off by under 100 ms all teach. Mutation:
+    # dropping every profile, or the 100 ms allowance.
+    var estimate: CpuShapeEstimate
+    estimate.fold(steppedTotals(), steppedProfile(), 8000, cvUncontended)
+    check estimate.profilesFolded == 1
+    var slightly = steppedTotals()
+    slightly.cpuUserMicros = 130_000_000 # 92% accounted for
+    estimate.fold(slightly, steppedProfile(), 8000, cvUncontended)
+    check estimate.profilesFolded == 2
+    let short = CpuProfile(intervalMillis: 1000, samples: @[1000'u16])
+    estimate.fold(FinishTotals(known: true, cpuUserMicros: 280_000,
+      durationMillis: 200), short, 8000, cvUncontended)
+    check estimate.profilesFolded == 3
+    check estimate.partialProfilesSkipped == 0
+
 suite "learned I/O class":
   # The learned I/O class, per command stats key: the conservative I/O
   # rate over the run and the I/O-wait share; above `io-heavy-rate`, or a wait share above one half, the

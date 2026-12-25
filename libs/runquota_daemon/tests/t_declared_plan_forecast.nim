@@ -31,6 +31,17 @@
 ## * `expectedUncontendedMillis` reads that lease's expected duration at 8.
 ##   Mutation: reading it at `resources.cpu` finds no run at 3 and answers 0.
 ##
+## And only a representative run teaches the curve (`foldFinishAtGrant`):
+##
+## * A HUNG RUN TEACHES NO SHAPE: a command that takes 60 s, its last 12 s
+##   on 8 CPUs, is stopped once after 600 idle seconds. The next run is
+##   still predicted at 8 CPUs just before its wide phase; with the hang
+##   folded in it would be predicted at 1. The same for a failed, crashed,
+##   cancelled, OOM-killed and cap-exceeded run. Mutation: dropping the
+##   success check.
+## * A RECLAIMED RUN TEACHES NO DURATION: its lower weight stretched it.
+##   Mutation: dropping the reclaimed check.
+##
 ## The verdict is handed to `foldFinishAtGrant`; judging contention reads
 ## the host's ambient samples, which `foldCpuEstimateFromFinish` does
 ## before calling it.
@@ -135,3 +146,81 @@ suite "a finish is learned at the width it was granted":
     check daemon.cpuEstimates[key].expectedDurationMillis(3000) == 0'u64
     check daemon.expectedUncontendedMillis(lease) ==
       daemon.cpuEstimates[key].expectedDurationMillis(8000)
+
+suite "only a representative run teaches the curve":
+  const Key = "command"
+
+  proc runLease(reclaimed = false): LeaseRow =
+    LeaseRow(sessionId: sessionId(7), commandStatsId: Key,
+      grantCpuMilli: 8000, reclaimed: reclaimed,
+      resources: resourceVector(milliCpu(8000), bytes(1_000_000'u64)))
+
+  proc goodFinish(durationMillis = 60_000'u64): LeaseFinishedMessage =
+    ## One CPU for the first four fifths of the run, then eight.
+    var profile = CpuProfile(intervalMillis: uint32(durationMillis div 20),
+      samples: @[])
+    for point in 0 ..< 20:
+      profile.samples.add(if point < 16: 1000'u16 else: 8000'u16)
+    LeaseFinishedMessage(sessionId: sessionId(7), finish: succeeded(),
+      totals: FinishTotals(known: true,
+        cpuUserMicros: profileCpuMicros(profile),
+        durationMillis: durationMillis),
+      cpuProfile: profile)
+
+  proc hungFinish(finish: LeaseFinish): LeaseFinishedMessage =
+    ## 600 s of doing nothing, until something ended it.
+    LeaseFinishedMessage(sessionId: sessionId(7), finish: finish,
+      totals: FinishTotals(known: true, durationMillis: 600_000'u64),
+      cpuProfile: CpuProfile(intervalMillis: 30_000'u32,
+        samples: newSeq[uint16](20)))
+
+  proc demandBeforeTheWidePhase(daemon: RunQuotaDaemon): uint32 =
+    ## What a run 47 s in is predicted to need over the next 10 s. Its wide
+    ## phase starts at 48 s.
+    let now = 1_000_000'i64
+    var lease = runLease()
+    lease.grantedAtMillis = now - 47_000
+    daemon.forecastOf(lease, now).predictedDemandMilli(10_000)
+
+  proc taughtDaemon(tag: string): (RunQuotaDaemon, string, string) =
+    let root = getTempDir() / ("rq-curve-" & tag & "-" & $getCurrentProcessId())
+    removeDir(root)
+    createDir(root)
+    var daemon = testDaemon(root)
+    daemon.sessions[7'u64] = SessionRow(id: sessionId(7), name: "engine")
+    let key = estimateTableKey(daemon.sessions[7'u64].sessionScope(), Key)
+    daemon.foldFinishAtGrant(key, runLease(), goodFinish(), cvUncontended)
+    daemon.foldFinishAtGrant(key, runLease(), goodFinish(), cvUncontended)
+    (daemon, key, root)
+
+  test "a hung run teaches no shape":
+    let ends = [timedOut(killedBySignal(15)), failed(124'u32),
+      crashed(15'u32), cancelled(), oomKilled(killedBySignal(9)),
+      capExceeded(killedBySignal(9))]
+    for ending in ends:
+      checkpoint $ending.kind
+      var (daemon, key, root) = taughtDaemon("hung")
+      defer: removeDir(root)
+      check daemon.demandBeforeTheWidePhase() == 8000'u32
+      daemon.foldFinishAtGrant(key, runLease(), hungFinish(ending),
+        cvUncontended)
+      check daemon.cpuEstimates[key].expectedDurationMillis(8000) ==
+        60_000'u64
+      check daemon.demandBeforeTheWidePhase() == 8000'u32
+      # Its totals still count, and the report says why it taught no more.
+      check daemon.cpuEstimates[key].totalsSeen == 3
+      check daemon.cpuEstimates[key].unrepresentativeSkipped == 1
+
+  test "a reclaimed run teaches no duration":
+    var (daemon, key, root) = taughtDaemon("reclaimed")
+    defer: removeDir(root)
+    # The same command at the lower weight took ten times as long.
+    daemon.foldFinishAtGrant(key, runLease(reclaimed = true),
+      goodFinish(600_000'u64), cvUncontended)
+    check daemon.cpuEstimates[key].expectedDurationMillis(8000) == 60_000'u64
+    check daemon.demandBeforeTheWidePhase() == 8000'u32
+    check daemon.cpuEstimates[key].unrepresentativeSkipped == 1
+    # THE CONTROL: the same finish on an ordinary grant does teach.
+    daemon.foldFinishAtGrant(key, runLease(), goodFinish(600_000'u64),
+      cvUncontended)
+    check daemon.cpuEstimates[key].expectedDurationMillis(8000) == 600_000'u64
