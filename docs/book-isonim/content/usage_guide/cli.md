@@ -71,6 +71,7 @@ The `stats` verbs have a page of their own:
 | `runquota status [--json]` | Live counters: sessions, leases, `supervisor_lost_leases`, finished and granted totals, the host id and the refusal and wait totals ([below](#admission-counters-budget-and-host-identity)), the memory-pressure reading, the starvation bound, and one row per [session group](/getting_started/concepts#session-group) with its counters (below). `--json` also carries the capacity figures (below). Both end with what is enforced below admission on this host ([below](#priority-below-admission)). |
 | `runquota sessions --json` | The registered sessions. |
 | `runquota leases --json` | Every lease the daemon is tracking. |
+| `runquota leases release LEASE` | Ends a lost lease that waits for a cgroup which never empties or cannot be read ([when to use it](/reference/troubleshooting#lease-counts-look-wrong-after-a-client-crashed)). Only root or the daemon's own account may do it. |
 | `runquota topology --json` | The configured machines and CPU share groups — the budget, as the daemon sees it. |
 | `runquota estimates --json` | What the daemon has learned per command stats key: memory, the CPU shape, and the I/O rate, I/O-wait share, I/O shape and the learned I/O class (`learned_io_class`). |
 | `runquota observations --json` | The recording subsystem: whether capture is on, which store is open, and every counter about what has been accepted, refused, queued or dropped. |

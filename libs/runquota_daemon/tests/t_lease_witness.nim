@@ -137,6 +137,17 @@ when defined(linux):
           elif getuid() == 0: "" else: "it belongs to another user")
       check (inode != 0) == (dirExists(path) and getuid() == 0)
 
+    test "a directory that says nothing about its processes is refused":
+      # Accepted, it would hold a lost lease as unreadable from the start.
+      withDirectory(dir):
+        var inode = 0'u64
+        check directoryRefusal(dir, uint64(getuid()), inode) ==
+          "it cannot be read"
+        check inode == 0
+        writeFile(dir / "cgroup.events", "populated 1\nfrozen 0\n")
+        check directoryRefusal(dir, uint64(getuid()), inode) == ""
+        check inode == inodeOf(dir)
+
     test "only processes in the directory it is bound to count":
       check LeaseWitness().read == wrEmpty
       withDirectory(dir):

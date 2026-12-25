@@ -132,6 +132,7 @@ const
     "    for a cgroup that never empties or cannot be read; 'waiting_for' in\n" &
     "    'runquota leases --json' says so. Look first: work that still runs\n" &
     "    is no longer accounted for. Only root or the daemon's own account\n" &
+    "    may do it.\n" &
     "  exit status:\n" &
     "    0  released\n" &
     "    1  not released, with the reason (not permitted, no such lease, its\n" &
