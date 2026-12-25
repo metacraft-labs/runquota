@@ -465,11 +465,27 @@ proc exitCodeOf(completion: ProcessCompletion): int =
   else: 1
 
 proc runUnleased(command: seq[string]; env: seq[string]): int =
-  ## No daemon: run the command as given.
+  ## No daemon: run the command as given. STOP SIGNALS AS WITH A LEASE: the
+  ## same handlers and the same launch, so a SIGTERM or SIGHUP is forwarded
+  ## and the command's own end is reported, one before the launch starts
+  ## nothing, and one that reaches the child before its exec ends it there
+  ## (`launchProcess`). Without them the signal ended this process at once
+  ## and left the command running, no longer waited for.
+  when defined(posix):
+    installSignalForwarding()
+    let early = pendingTerminationSignal()
+    if early != 0:
+      stderr.writeLine("runquota run: stopped by signal " & $early &
+        " before the command started")
+      return 128 + int(early)
   try:
     var child = launchProcess(commandSpec(command, env = env,
       stdio = inheritStdio, createProcessGroup = false))
+    when defined(posix):
+      childStarted(int(child.info.processId))
     let completion = child.waitForCompletion()
+    when defined(posix):
+      childEnded()
     child.close()
     exitCodeOf(completion)
   except CatchableError as error:

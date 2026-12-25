@@ -18,6 +18,11 @@
 ##   command. Mutation: `run` installing its handler over the ignore.
 ## * Once the command runs, `run` takes and forwards signals again. Mutation:
 ##   the launcher leaving them blocked.
+## * WITHOUT A DAEMON `run` does the same, through the same launch: a signal
+##   once the command runs is forwarded and the command's end reported, and
+##   one in the window ends the command before it starts. Mutations: no
+##   handlers on that path (the signal then ended `run` at once and left its
+##   command running); no `childStarted` there (a kept signal never sent).
 ##
 ## THE ONE STAND-IN, and why: the window is a fraction of a millisecond. This
 ## binary is compiled (`t_signal_between_fork_and_exec.nims`) so that a child
@@ -64,7 +69,7 @@ when defined(posix):
     false
 
   proc signalled(sig: cint; target = toLauncher; inWindow = true;
-                 ignored = false; cgroupRoot = ""): Outcome =
+                 ignored = false; cgroupRoot = ""; daemon = true): Outcome =
     ## Starts `runquota run` on a command that runs 4 s and then leaves a mark,
     ## sends `sig` between the child's fork and its exec (or once the command
     ## runs), to `run` or to the held child, and reports how it ended.
@@ -76,10 +81,12 @@ when defined(posix):
         "RUNQUOTA_PARENT_MEMORY_BYTES", "RUNQUOTA_STRICT", "MAKEFLAGS",
         "MFLAGS", "CARGO_MAKEFLAGS"]:
       env.del(key)
-    let daemon = launchOwned(root, socket, env,
-      daemonArgs(root, socket, ["--cpu-milli", "1000"]))
+    # Without a daemon nothing listens at `socket`: `run` runs unleased.
+    let owned = (if daemon: launchOwned(root, socket, env,
+      daemonArgs(root, socket, ["--cpu-milli", "1000"])) else: nil)
     defer:
-      stopOwned(daemon)
+      if owned != nil:
+        stopOwned(owned)
       removeDir(root)
     let launcherEnv = newStringTable(modeCaseSensitive)
     for key, value in env:
@@ -127,8 +134,12 @@ when defined(posix):
       writeFile(root / "go", "")
     result.code = launcher.waitForExit(20_000)
     result.output = launcher.outputStream.readAll()
+    if not result.ran:
+      # A command left running would write its mark after `run` ended.
+      sleep(5000)
     result.ran = fileExists(root / "ran")
-    result.leases = cli(env, ["leases", "--json"]).output.strip()
+    result.leases = (if daemon: cli(env, ["leases", "--json"]).output.strip()
+      else: "{\"leases\":[]}")
 
   template stopped(outcome: Outcome; sig: cint) =
     ## A TEMPLATE, so that each `check` fails the test it is in (in a proc
@@ -173,6 +184,11 @@ when defined(posix):
 
     test "run, SIGTERM once the command runs: run still forwards it":
       stopped(signalled(SIGTERM, inWindow = false), SIGTERM)
+    test "run without a daemon, SIGTERM once the command runs: forwarded, the command ends":
+      stopped(signalled(SIGTERM, inWindow = false, daemon = false), SIGTERM)
+
+    test "run without a daemon, SIGHUP to run in the window: the command never runs":
+      stopped(signalled(SIGHUP, daemon = false), SIGHUP)
 else:
   platformUnavailable("t_signal_between_fork_and_exec", "POSIX",
     "fork and exec are POSIX's")
