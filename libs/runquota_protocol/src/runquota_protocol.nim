@@ -3433,14 +3433,21 @@ proc decodeDaemonRetirement*(payload: string;
 proc encodeReleaseLostLease*(msg: ReleaseLostLeaseMessage): string =
   var w = writer()
   w.writeU64(msg.leaseId.value)
+  if msg.force: w.writeU8(1'u8)
   w.data
 
 proc decodeReleaseLostLease*(payload: string;
                              msg: var ReleaseLostLeaseMessage): bool =
+  ## `force` is one more byte, 1, and is there only when it is asked for: a
+  ## daemon from before it refuses such a request instead of taking it for
+  ## one without.
   var r = reader(payload)
   var raw: uint64
-  if not r.readU64(raw) or r.remaining != 0: return false
-  msg = ReleaseLostLeaseMessage(leaseId: leaseId(raw))
+  var force = 0'u8
+  if not r.readU64(raw): return false
+  if r.remaining > 0 and (not r.readU8(force) or force != 1'u8): return false
+  if r.remaining != 0: return false
+  msg = ReleaseLostLeaseMessage(leaseId: leaseId(raw), force: force == 1'u8)
   true
 
 proc encodeLostLeaseRelease*(msg: LostLeaseReleaseMessage): string =

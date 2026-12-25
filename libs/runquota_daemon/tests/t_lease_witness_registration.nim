@@ -119,9 +119,9 @@ when defined(linux):
             lostLeaseStillHeld),
           (leaseStateSupervisorLost, own, processStartStamp(own),
             uint64(getuid()), lostLeaseChildRuns),
-          # Never stamped: the pid may be anybody's by now.
+          # Never stamped: the pid may be anybody's by now, or its own.
           (leaseStateSupervisorLost, own, 0'u64, uint64(getuid()),
-            lostLeaseReleased)]:
+            lostLeaseNeedsForce)]:
         checkpoint $outcome & " for " & $user & " in " & $state
         var daemon = testDaemon()
         var lease = ownLease(1)
@@ -132,14 +132,21 @@ when defined(linux):
         daemon.leases[1] = lease
         let asker = PeerIdentity(kind: peerIdentityProcess, processId: own,
           userId: user)
-        check daemon.releaseLostLease(asker, 1).outcome == outcome
+        check daemon.releaseLostLease(asker, 1, force = false).outcome ==
+          outcome
         check daemon.leases.hasKey(1) == (outcome != lostLeaseReleased)
         if outcome == lostLeaseReleased:
-          check daemon.releaseLostLease(asker, 1).outcome == lostLeaseUnknown
+          check daemon.releaseLostLease(asker, 1, force = false).outcome ==
+            lostLeaseUnknown
         elif outcome == lostLeaseNotPermitted:
           # And nothing about the lease, not even that it is there.
-          check daemon.releaseLostLease(asker, 1) ==
-            daemon.releaseLostLease(asker, 99)
+          check daemon.releaseLostLease(asker, 1, force = false) ==
+            daemon.releaseLostLease(asker, 99, force = false)
+        # `force` opens the one refusal that says so, and no other.
+        if outcome notin {lostLeaseReleased, lostLeaseUnknown}:
+          let forced = daemon.releaseLostLease(asker, 1, force = true).outcome
+          check forced == (if outcome == lostLeaseNeedsForce: lostLeaseReleased
+            else: outcome)
 
     test "another user's lease neither loses nor blocks a witness":
       let path = cgroupOf(readFile("/proc/self/cgroup"))

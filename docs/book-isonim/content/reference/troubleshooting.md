@@ -216,12 +216,17 @@ that is not possible, or the witness is unreadable, root or the account the
 daemon runs as can end the lease:
 
 ```
-runquota leases release LEASE_ID
+runquota leases release LEASE_ID --force
 ```
 
-The daemon logs who did it. It refuses while the lease's client or its child
-is still there. Whatever still runs is no longer accounted for afterwards, so
-look at the processes first.
+Look at the processes first: whatever still runs is no longer accounted for
+afterwards. That is why the daemon asks for `--force` while the cgroup holds a
+process or cannot be read, and for a child whose start stamp it never read
+(`child_start_stamp` is 0), since that pid may belong to another process by
+now. It refuses with and without `--force` while the lease's client is there,
+and while a child with a known start stamp runs: end that process, and the
+lease goes with it. The daemon logs every such request, with who asked and
+the answer.
 
 A lease whose `foreign_pid_namespace` is `true` came from a client in another
 pid namespace, such as a build in a container reaching the host daemon

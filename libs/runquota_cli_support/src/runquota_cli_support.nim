@@ -1,4 +1,4 @@
-import std/[json, monotimes, options, os, osproc, strutils, times]
+import std/[json, monotimes, options, os, osproc, sequtils, strutils, times]
 
 import runquota_client
 import runquota_client/pressure_text
@@ -568,8 +568,9 @@ const daemonStopNotReachedExitCode* = 3
   ## `daemon stop --wait`: the daemon accepted the stop but still answered
   ## when the timeout ran out, because clients were still connected to it.
 
-proc runLeaseRelease(id: uint64): int =
-  ## `runquota leases release ID`: ends a lost lease, for an administrator.
+proc runLeaseRelease(id: uint64; force: bool): int =
+  ## `runquota leases release ID [--force]`: ends a lost lease, for an
+  ## administrator.
   var client: RunQuotaClient
   try:
     client = connectDefault()
@@ -578,7 +579,7 @@ proc runLeaseRelease(id: uint64): int =
     return 1
   defer: client.close()
   try:
-    let answer = client.releaseLostLease(leaseId(id))
+    let answer = client.releaseLostLease(leaseId(id), force)
     if answer.outcome == lostLeaseReleased:
       echo answer.detail
       return 0
@@ -1881,12 +1882,13 @@ proc runThinApp*(programName: string): int =
     of "leases":
       case subVerb
       of "release":
-        if rest.len != 1:
+        let ids = rest.filterIt(it != "--force")
+        if ids.len != 1 or rest.len > 2:
           return wrongArguments()
         let id =
-          try: parseBiggestUInt(rest[0])
+          try: parseBiggestUInt(ids[0])
           except ValueError: return wrongArguments()
-        return runLeaseRelease(uint64(id))
+        return runLeaseRelease(uint64(id), force = rest.len == 2)
       of "":
         if onlyJson:
           return printInspection(verb)

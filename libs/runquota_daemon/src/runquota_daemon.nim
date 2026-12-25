@@ -8076,16 +8076,9 @@ proc reapLostLeases(daemon: var RunQuotaDaemon): int =
   daemon.lostLeasesReaped += uint64(dead.len)
   dead.len
 
-proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
-                      id: uint64): LostLeaseReleaseMessage =
-  ## A host administrator ends a lost lease. Its cgroup can hold a process
-  ## that will never end, or be unreadable to this daemon; no time limit ends
-  ## such a lease, because its work may still be running, and the daemon
-  ## cannot tell. A person can.
-  ##
-  ## NOT WHILE ITS CHILD RUNS: the lease names that process, and ending it is
-  ## the way out. A child whose start stamp was never read is excepted, since
-  ## its pid may name another process by now.
+proc judgeLostLeaseRelease(daemon: RunQuotaDaemon; peer: PeerIdentity;
+                           id: uint64; force: bool): LostLeaseReleaseMessage =
+  ## What `releaseLostLease` answers; changes nothing.
   if not peer.peerIsHostAdministrator(daemonOwnerId()):
     return LostLeaseReleaseMessage(outcome: lostLeaseNotPermitted,
       detail: "only root or the account runquotad runs as may release a " &
@@ -8103,16 +8096,40 @@ proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
     return LostLeaseReleaseMessage(outcome: lostLeaseChildRuns,
       detail: "the child of lease " & $id & " still runs, as process " &
         $lease.childProcessId & "; end it, and the lease goes with it")
-  result = LostLeaseReleaseMessage(outcome: lostLeaseReleased,
+  let cgroup =
+    if lease.witness.path.len > 0:
+      ", cgroup " & jsonEscape(lease.witness.path)
+    else: ""
+  if not force and not verdict.childGone:
+    return LostLeaseReleaseMessage(outcome: lostLeaseNeedsForce,
+      detail: "lease " & $id & " waits for " & jsonEscape(lease.waitingFor) &
+        cgroup & ", so its work may still run; end that, or repeat with " &
+        "--force: what still runs is then no longer accounted for")
+  LostLeaseReleaseMessage(outcome: lostLeaseReleased,
     detail: "lease " & $id & " (" & jsonEscape(lease.label) & ", user " &
       $lease.peer.userId & ") released; it waited for " &
-      jsonEscape(lease.waitingFor) &
-      (if lease.witness.path.len > 0: ", cgroup " &
-        jsonEscape(lease.witness.path) else: ""))
-  daemon.removeLeaseFromTable(id)
+      jsonEscape(lease.waitingFor) & cgroup)
+
+proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
+                      id: uint64; force: bool): LostLeaseReleaseMessage =
+  ## A host administrator ends a lost lease. Its cgroup can hold a process
+  ## that will never end, or be unreadable to this daemon; no time limit ends
+  ## such a lease, because its work may still be running, and the daemon
+  ## cannot tell. A person can, and says so with `force`: without it only a
+  ## lease that waits for nothing goes.
+  ##
+  ## NOT WHILE ITS CHILD RUNS, `force` or not: the lease names that process,
+  ## and ending it is the way out. A child whose start stamp was never read
+  ## needs `force` instead, since its pid may name another process by now.
+  ##
+  ## EVERY ANSWER IS LOGGED, a refusal too.
+  result = daemon.judgeLostLeaseRelease(peer, id, force)
+  if result.outcome == lostLeaseReleased:
+    daemon.removeLeaseFromTable(id)
   try:
-    echo "runquotad: by order of user " & $peer.userId & " (process " &
-      $peer.processId & "): " & result.detail
+    echo "runquotad: release of lease " & $id &
+      (if force: " with --force" else: "") & " asked for by user " &
+      $peer.userId & " (process " & $peer.processId & "): " & result.detail
   except CatchableError:
     discard
 
@@ -11852,7 +11869,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       return
     connection.sendResponse(rqLostLeaseRelease, frame.header.requestId,
         encodeLostLeaseRelease(
-          daemon.releaseLostLease(context.peer, msg.leaseId.value)))
+          daemon.releaseLostLease(context.peer, msg.leaseId.value,
+            msg.force)))
   of rqRetireDaemon:
     # AUTHORITY IS THE PEER'S CREDENTIALS, decided in `retirementAnswer`; a
     # refusal is an ANSWER rather than an error, so the client can tell "may

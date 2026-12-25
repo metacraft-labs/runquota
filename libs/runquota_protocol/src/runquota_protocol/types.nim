@@ -814,6 +814,9 @@ type
 
   ReleaseLostLeaseMessage* = object
     leaseId*: LeaseId
+    force*: bool
+      ## also when the lease's cgroup still holds a process, or nobody can
+      ## tell whether its work has ended
 
   LostLeaseReleaseOutcome* = enum
     lostLeaseReleased = 0
@@ -824,6 +827,8 @@ type
       ## its client is there, or it never started
     lostLeaseChildRuns = 4
       ## its child still runs, which an administrator can see and end
+    lostLeaseNeedsForce = 5
+      ## its work may still run; `force` releases it all the same
 
   LostLeaseReleaseMessage* = object
     outcome*: LostLeaseReleaseOutcome

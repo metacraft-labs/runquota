@@ -3363,10 +3363,11 @@ proc retireDaemon*(client: var RunQuotaClient; expectedImageDigest = "";
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
 proc releaseLostLease*(client: var RunQuotaClient;
-                       lease: LeaseId): LostLeaseReleaseMessage =
+                       lease: LeaseId; force = false): LostLeaseReleaseMessage =
   ## Ask the daemon to end a `supervisor_lost` lease that waits for something
   ## the daemon cannot see an end of (`ReleaseLostLease`). Only a host
-  ## administrator may; the answer says so for anybody else. Raises
+  ## administrator may; the answer says so for anybody else. Without `force`
+  ## a lease whose work may still run is refused. Raises
   ## `RunQuotaClientError` when the daemon predates the message.
   if client.capabilities.protocolMinor < LeaseWitnessMinor:
     client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
@@ -3374,8 +3375,21 @@ proc releaseLostLease*(client: var RunQuotaClient;
       $client.capabilities.protocolMinor & ") predates ReleaseLostLease")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
   let requestId = client.requestFrame(rqReleaseLostLease,
-    encodeReleaseLostLease(ReleaseLostLeaseMessage(leaseId: lease)))
-  let frame = client.readResponse(requestId)
+    encodeReleaseLostLease(ReleaseLostLeaseMessage(leaseId: lease,
+      force: force)))
+  let frame =
+    try:
+      client.readResponse(requestId)
+    except RunQuotaClientError as err:
+      if force and client.lastDiagnostic.code == diagProtocol:
+        # `force` is a byte that a daemon from before it takes for a
+        # malformed message. It has no protocol minor of its own to ask for.
+        client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+          "the running runquotad (" & client.daemonVersion & ") does not " &
+          "know --force, so nothing was released; without the flag it " &
+          "releases a lost lease even while its work may still run")
+        raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+      raise err
   if frame.header.messageKind != rqLostLeaseRelease or
       not decodeLostLeaseRelease(frame.payload, result):
     client.lastDiagnostic = diagnostic(diagProtocol,

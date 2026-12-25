@@ -57,6 +57,11 @@ when defined(linux):
         return lease{field}.getStr()
     ""
 
+  proc idOf(scene: RestartScene; label: string): string =
+    for lease in scene.leasesJson(){"leases"}.getElems():
+      if lease{"label"}.getStr() == label: return $lease{"id"}.getInt()
+    prerequisite false, "no lease " & label
+
   proc witnessField(scene: RestartScene; label, field: string): string =
     for lease in scene.leasesJson(){"leases"}.getElems():
       if lease{"label"}.getStr() == label:
@@ -377,12 +382,10 @@ when defined(linux):
         env["RUNQUOTA_CGROUP_ROOT"] = root
         let holder = scene.startHolder(env)
         defer: discard endProcess(holder.descendant)
-        var id = ""
-        for lease in scene.leasesJson(){"leases"}.getElems():
-          if lease{"label"}.getStr() == Held: id = $lease{"id"}.getInt()
-        prerequisite id.len > 0, "no lease"
-        proc release(scene: RestartScene): tuple[code: int; output: string] =
-          scene.runquota(["leases", "release", id])
+        let id = scene.idOf(Held)
+        proc release(scene: RestartScene; flags: varargs[string]):
+            tuple[code: int; output: string] =
+          scene.runquota(@["leases", "release", id] & @flags)
         # Its client is there, and then its child: neither can be cut off.
         var answer = scene.release()
         check answer.code == 1
@@ -398,8 +401,14 @@ when defined(linux):
         defer: killAndClose(request)
         sleep(NotGrantedWindowMillis)
         check request.running
-        # THE CLAUSE.
+        # Its work still runs: that takes a second word.
         answer = scene.release()
+        check answer.code == 1
+        check "--force" in answer.output
+        check "waits for \"witness\"" in answer.output
+        check request.running
+        # THE CLAUSE.
+        answer = scene.release("--force")
         check answer.code == 0
         check "released; it waited for \"witness\"" in answer.output
         check request.finishedWithin(GrantBudgetMillis)
@@ -408,6 +417,10 @@ when defined(linux):
         answer = scene.release()
         check answer.code == 1
         check "there is no lease" in answer.output
+        # Each of the five requests is in the daemon's log, refused or not.
+        let log = scene.stopDaemon()
+        check log.count("runquotad: release of lease " & id) == 5
+        check log.count(" with --force asked for by user ") == 1
 
     test "a cgroup that cannot be read is let go once it is empty":
       # The cgroup above it still says when nothing is left below.
@@ -442,6 +455,13 @@ when defined(linux):
         let request = scene.second()
         defer: killAndClose(request)
         sleep(NotGrantedWindowMillis)
+        check request.running
+        # Nobody can tell whether its work has ended, so that takes --force.
+        let id = scene.idOf(Held)
+        let refused = scene.runquota(["leases", "release", id])
+        check refused.code == 1
+        check "unreadable_witness" in refused.output
+        check "--force" in refused.output
         check request.running
         check endProcess(holder.descendant)
         # THE CLAUSE: nobody has to do anything.

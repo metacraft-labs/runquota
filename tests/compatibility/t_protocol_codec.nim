@@ -477,6 +477,18 @@ suite "the release of a lost lease (LeaseWitnessMinor)":
     check not decodeReleaseLostLease(encodeReleaseLostLease(request) & "x",
       asked)
     check not decodeReleaseLostLease("1234567", asked)
+    # `force` is a byte of its own, sent only when it is asked for.
+    check encodeReleaseLostLease(request).len == 8
+    let forced = encodeReleaseLostLease(ReleaseLostLeaseMessage(
+      leaseId: request.leaseId, force: true))
+    check decodeReleaseLostLease(forced, asked)
+    check asked.force
+    check decodeReleaseLostLease(encodeReleaseLostLease(request), asked)
+    check not asked.force
+    for wrong in ["\0", "\2", "\1\1"]:
+      checkpoint escape(wrong)
+      check not decodeReleaseLostLease(encodeReleaseLostLease(request) & wrong,
+        asked)
     for outcome in LostLeaseReleaseOutcome:
       let answer = LostLeaseReleaseMessage(outcome: outcome, detail: "why")
       var read: LostLeaseReleaseMessage

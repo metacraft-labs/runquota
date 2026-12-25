@@ -127,17 +127,20 @@ const
       details: "    every live lease, with its label and stats key\n" &
         InspectionDetails & LeasesOutput),
     VerbHelp(verb: "leases", subVerb: "release",
-      synopsis: "  runquota leases release LEASE\n",
+      synopsis: "  runquota leases release LEASE [--force]\n",
       details:
     "    ends a lease whose client is lost (supervisor_lost) and which waits\n" &
     "    for a cgroup that never empties or cannot be read; 'waiting_for' in\n" &
     "    'runquota leases --json' says so. Look first: work that still runs\n" &
     "    is no longer accounted for. Only root or the daemon's own account\n" &
     "    may do it.\n" &
+    "  flags:\n" &
+    "    --force   also while the cgroup holds a process, or while nobody\n" &
+    "              can tell whether the lease's work has ended\n" &
     "  exit status:\n" &
     "    0  released\n" &
     "    1  not released, with the reason (not permitted, no such lease, its\n" &
-    "       client is there, or its child still runs)\n" &
+    "       client is there, its child still runs, or it needs --force)\n" &
     "    2  usage error\n"),
     VerbHelp(verb: "topology",
       synopsis: "  runquota topology --json\n",
