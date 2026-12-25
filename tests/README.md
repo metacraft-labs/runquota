@@ -30,3 +30,8 @@ repository builds with, one that fails in a helper `proc`, or on another
 thread, prints `Check failed` and the case still reports `[OK]`. Write a helper
 that checks as a `template`, or let it return a value that the case checks. The
 runner fails a test file that breaks this, but only when the check fails.
+
+Keep checks on the main thread: let a thread return its result, and check it
+after `joinThread`. The runner reads the output of the whole program. Under the
+Nim fork's single-case mode (`--run=<case>`) a check that fails on another
+thread prints nothing and the program exits 0, so nothing can report it.

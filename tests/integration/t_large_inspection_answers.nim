@@ -58,7 +58,10 @@ when defined(posix):
     let env = privateEnv(socket)
     let estimates = root / "est.sqlite"
     recordCommands(estimates)
-    require loadLearnedEstimates(estimates).len == Commands
+
+    test "the store holds every recorded command before the daemon reads it":
+      check loadLearnedEstimates(estimates).len == Commands
+
     putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
     let daemon = launchOwned(root, socket, env,
       daemonArgs(root, socket))

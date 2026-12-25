@@ -44,8 +44,10 @@ when defined(posix):
     ##
     ## A template because it checks ("Checks in a helper", tests/README.md).
     block:
-      var first = session.askFor(parent, "first", 600 * MiB)
-      var second = session.askFor(parent, "second", 600 * MiB)
+      # A template puts the caller's expression at every use: evaluate it once.
+      let under = parent
+      var first = session.askFor(under, "first", 600 * MiB)
+      var second = session.askFor(under, "second", 600 * MiB)
       check first.granted
       let together = second.granted
       check client.rowOf("first").memoryHeld ==
