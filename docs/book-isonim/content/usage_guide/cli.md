@@ -150,7 +150,7 @@ wraps.
 | `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`, by name only to their owner or a host administrator: anybody else sees another owner's pool as `{"other_owner":true}` with its units and source). |
 | `reserved` | What granted host leases hold of it now, in the same shape (CPU at each lease's current charge). Sub-leases are part of their parent and are not added again. |
 | `run_id` | This daemon run's random identifier (16 hex digits). `RUNQUOTA_PARENT_LEASE` carries it, and a reference from another run is refused. |
-| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `charged_as_host` (the tops of broken sub-lease trees in the file found at start -- a record naming a missing parent, or a cycle's lowest id -- charged as host leases), `discarded`, `unrecorded` (grants, sub-leases among them, that found no slot) and `entries_missing` (leases of an earlier daemon whose record lacks an additional entry: `affected`, how many, and `leases`, the first 16 of those the caller may see with their `lease_id`, the `kinds_left_out` for want of room and the `problem`, which says why: an entry left out, entries that cannot be right, or a virtual machine's entry that does not belong to its lease (unreadable, a shape that is not the record's charge, a VM process that is gone, or a vsock CID or name another restored VM holds); an entry never lowers a charge, so each is charged as without it). See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
+| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `charged_as_host` (the tops of broken sub-lease trees in the file found at start -- a record naming a missing parent, or a cycle's lowest id -- charged as host leases), `discarded`, `unrecorded` (grants, sub-leases among them, that found no slot) and `entries_missing` (leases of an earlier daemon whose record lacks an additional entry: `affected`, how many, and `leases`, the first 16 of those the caller may see with their `lease_id`, the `kinds_left_out` for want of room and the `problem`, which says why: an entry left out, entries that cannot be right, or a virtual machine's entry that does not belong to its lease (unreadable, a shape that is not the record's charge, a record that names no VM process, a VM process that is gone or whose id another process now has, or a vsock CID or name another restored VM holds); an entry never lowers a charge, so each is charged as without it). See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
 
 ## `runquota session set`
 
@@ -1127,6 +1127,12 @@ them back as soon as it takes a lease. Nothing is revoked: a running host
 lease keeps its grant, and the host admits less until it ends.
 `runquota status` prints a `virtual_machine` line per VM, with its charge and
 `link=linked` or `link=unlinked`; an unlinked VM carries a `capability=` gap.
+A report of the VM's process that the daemon refused, while it stands, adds
+`unreported_process=PID` and `unreported_problem="..."` (in `status --json`,
+`unreported_process` with `process_id` and `problem`). Only the VM's owner and
+an administrator see it; the next accepted report clears it. A refused vsock
+CID stands only for a moment: the command reports the process again without
+a link, which is accepted.
 
 A VM restarted in place runs on in a new process (an Incus VM does on a
 guest reboot). With `--restart-grace SECONDS -- PROBE...`, when the watched

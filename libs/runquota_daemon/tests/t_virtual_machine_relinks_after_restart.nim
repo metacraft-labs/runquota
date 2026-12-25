@@ -564,6 +564,38 @@ suite "which recorded VM binds after a restart":
       check lease.vmEntryProblem == "the record names no VM process"
     next.leaseFile.close()
 
+  test "a record whose VM process id another process now has binds " &
+      "nothing (CONTROL: the same record with its own stamp binds)":
+    for reused in [false, true]:
+      checkpoint "the recorded start stamp is not the process's: " & $reused
+      let root = scratchRoot("reused-" & $reused)
+      defer: removeDir(root)
+      block first:
+        var daemon = testDaemon(root, "rq-vm-reused")
+        daemon.startLeaseFile()
+        let vm = daemon.startVm("vm", VmCid)
+        if reused:
+          # The record names this process with another start stamp: what
+          # a pid handed on to another process looks like.
+          var lease = daemon.leases[vm]
+          require lease.childStartStamp != 0'u64
+          inc lease.childStartStamp
+          daemon.commitFileSlot(lease)
+          daemon.leases[vm] = lease
+      var next = testDaemon(root, "rq-vm-reused")
+      next.startLeaseFile()
+      require next.leaseFileRecharged == 1
+      let vm = next.theVm
+      if reused:
+        check next.virtualMachines.len == 0
+        check next.leases[vm].vmEntryProblem == "the VM's process " &
+          $getCurrentProcessId() & " was replaced by another process of " &
+          "that id"
+      else:
+        check next.virtualMachines.len == 1
+        check next.leases[vm].vmEntryProblem == ""
+      next.leaseFile.close()
+
   test "VMs with no link share CID 0: every one of them binds":
     let root = scratchRoot("unlinked")
     defer: removeDir(root)
@@ -605,7 +637,45 @@ suite "which recorded VM binds after a restart":
       $restored & ")"
     check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
       vmLinkVsock, VmCid + 7) == ""
+    # Another owner may use the name.
+    check next.virtualMachineNameTaken(owner & "-another", "vm") == ""
     next.leaseFile.close()
+
+  test "a restored VM whose process has ended frees its name and its vsock " &
+      "CID at once, with no admission decision in between":
+    # Each check is asked FIRST once, on a daemon of its own: either must
+    # find the lease ended by itself, not after the other ended it.
+    for cidFirst in [true, false]:
+      checkpoint "the CID asked first: " & $cidFirst
+      let root = scratchRoot("ended-" & $cidFirst)
+      defer: removeDir(root)
+      let child = startProcess("sleep", args = ["60"], options = {poUsePath})
+      defer: child.close()
+      block first:
+        var daemon = testDaemon(root, "rq-vm-ended")
+        daemon.startLeaseFile()
+        discard daemon.startVm("vm", VmCid, uint64(child.processID))
+      var next = testDaemon(root, "rq-vm-ended")
+      next.startLeaseFile()
+      require next.virtualMachines.len == 1
+      let owner = ownerKeyOf(next.sessions[1'u64].peer)
+      # CONTROL: while the process runs, the name and the CID stay taken.
+      check next.virtualMachineNameTaken(owner, "vm").len > 0
+      let fresh = next.registerVm("vm-new")
+      check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
+        vmLinkVsock, VmCid).len > 0
+      child.terminate()
+      discard child.waitForExit()
+      if cidFirst:
+        check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
+          vmLinkVsock, VmCid) == ""
+        check next.virtualMachineNameTaken(owner, "vm") == ""
+      else:
+        check next.virtualMachineNameTaken(owner, "vm") == ""
+        check next.virtualMachines.len == 1
+        check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
+          vmLinkVsock, VmCid) == ""
+      next.leaseFile.close()
 
 suite "a refused report of the VM's process":
   test "status names the unreported process and why, beside the one last " &
@@ -648,7 +718,7 @@ suite "a refused report of the VM's process":
       let shown = daemon.virtualMachinesJson(other)
       checkpoint shown
       check "unreported_process" notin shown
-      check $newPid notin shown
+      check ("\"process_id\":" & $newPid) notin shown
       check "already registered" notin shown
       check "\"other_owner\":true" in shown
     # Reported again with a free CID: accepted, and the note is gone.
@@ -658,3 +728,19 @@ suite "a refused report of the VM's process":
     check daemon.virtualMachines[vm].unreportedProblem == ""
     check "unreported_process" notin daemon.virtualMachinesJson(
       Viewer(administrator: true))
+
+  test "a refusal that names no process, or the process already accepted, " &
+      "leaves nothing unreported":
+    let root = scratchRoot("unreported-none")
+    defer: removeDir(root)
+    var daemon = testDaemon(root, "rq-vm-unreported-none")
+    let vm = daemon.startVm("vm", VmCid)
+    discard daemon.startVm("other", VmCid + 1)
+    check daemon.startVirtualMachine(vm, 0'u64, vmLinkVsock, VmCid + 2) ==
+      "VirtualMachineStarted needs the VM's process id"
+    check daemon.virtualMachines[vm].unreportedProcessId == 0'u64
+    # The accepted process, reported again with the other VM's CID.
+    check daemon.startVirtualMachine(vm, uint64(getCurrentProcessId()),
+      vmLinkVsock, VmCid + 1).startsWith("vsock CID")
+    check daemon.virtualMachines[vm].unreportedProcessId == 0'u64
+    check daemon.virtualMachines[vm].unreportedProblem == ""

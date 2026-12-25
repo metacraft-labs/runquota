@@ -1074,14 +1074,15 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   is charged. A daemon without it -- an older `runquotad`, or an entry left
   out -- charges the VM as any lease at its recorded charge, the full shape,
   and its guest cannot link until the VM is registered again. A VM that was
-  registered but never started has no entry, and comes back as a plain
-  lease at its recorded charge.
+  registered but never started has no entry: if its holder had been
+  recorded as the lease's child, the lease comes back as a plain lease at
+  its recorded charge, and otherwise it is released at load.
 - A restored VM is registered: while its lease lasts, a new registration
   under the same name by the same owner is refused, and so is a start that
   reports its vsock CID for another VM. Its lease ends with the VM's
-  process; to register the VM again, stop that process first. (Root or the
-  daemon's own account may also end the lease with `runquota leases release
-  LEASE`.)
+  process; to register the VM again, stop that process first. The next
+  registration or start finds the lease ended, without waiting for an
+  admission decision.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status

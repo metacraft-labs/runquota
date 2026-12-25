@@ -156,25 +156,35 @@ proc printSessionGroups(statusJson: string) =
       " oldest_queued_wait_millis=" &
         $group{"oldest_queued_wait_millis"}.getBiggestInt()
 
+proc virtualMachineLine(vm: JsonNode): string =
+  ## A registered VM's `status` line: what the host charges it and why. An
+  ## unlinked VM's line carries its capability gap, and a refused report of
+  ## its process, while it stands, the process and the refusal.
+  var line = "virtual_machine " & vm{"name"}.getStr() &
+    ": lease=" & $vm{"lease_id"}.getBiggestInt() &
+    " shape_cpu_milli=" & $vm{"shape_cpu_milli"}.getBiggestInt() &
+    " memory_bytes=" & $vm{"memory_bytes"}.getBiggestInt() &
+    " charged_cpu_milli=" & $vm{"charged_cpu_milli"}.getBiggestInt() &
+    " link=" & vm{"link"}.getStr() &
+    " counted_at=" & vm{"counted_at"}.getStr()
+  let capability = vm{"capability"}
+  if not capability.isNil and capability.kind == JString:
+    line.add(" capability=\"" & capability.getStr() & "\"")
+  let unreported = vm{"unreported_process"}
+  if not unreported.isNil and unreported.kind == JObject:
+    line.add(" unreported_process=" &
+      $unreported{"process_id"}.getBiggestInt() & " unreported_problem=\"" &
+      unreported{"problem"}.getStr() & "\"")
+  line
+
 proc printVirtualMachines(statusJson: string) =
-  ## One line per registered VM: what the host charges it and why. An
-  ## unlinked VM's line carries its capability gap.
+  ## One line per registered VM (`virtualMachineLine`).
   let status = parseJson(statusJson)
   let vms = status{"virtual_machines"}
   if vms.isNil or vms.kind != JArray:
     return
   for vm in vms:
-    var line = "virtual_machine " & vm{"name"}.getStr() &
-      ": lease=" & $vm{"lease_id"}.getBiggestInt() &
-      " shape_cpu_milli=" & $vm{"shape_cpu_milli"}.getBiggestInt() &
-      " memory_bytes=" & $vm{"memory_bytes"}.getBiggestInt() &
-      " charged_cpu_milli=" & $vm{"charged_cpu_milli"}.getBiggestInt() &
-      " link=" & vm{"link"}.getStr() &
-      " counted_at=" & vm{"counted_at"}.getStr()
-    let capability = vm{"capability"}
-    if not capability.isNil and capability.kind == JString:
-      line.add(" capability=\"" & capability.getStr() & "\"")
-    echo line
+    echo virtualMachineLine(vm)
 
 proc memoryCapUnitJson(units: seq[EnclosingUnit];
                        policies: seq[UnitPolicy]): JsonNode =

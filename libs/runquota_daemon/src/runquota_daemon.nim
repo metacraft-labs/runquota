@@ -9889,11 +9889,15 @@ proc vmLinkStillAttached*(daemon: RunQuotaDaemon; linkId,
   daemon.virtualMachines.hasKey(leaseId) and
     daemon.virtualMachines[leaseId].linkId == linkId
 
-proc virtualMachineNameTaken(daemon: RunQuotaDaemon; owner: string;
+proc virtualMachineNameTaken(daemon: var RunQuotaDaemon; owner: string;
                              name: string): string =
   ## Why `owner` cannot register a VM named `name`, or "": a VM of that
   ## name is already registered by that owner. A VM a restarted daemon
-  ## restored from the lease file counts, until its lease ends.
+  ## restored from the lease file counts, until its lease ends. Lost leases
+  ## whose process is gone are reaped first, as an admission decision would
+  ## (`reapLostLeases`), so a restored VM frees its name when its process
+  ## ends, not at the next decision.
+  discard daemon.reapLostLeases()
   for row in daemon.virtualMachines.values:
     if row.ownerKey == owner and row.name == name:
       return "a virtual machine named '" & name &
@@ -9919,7 +9923,10 @@ proc startVirtualMachine*(daemon: var RunQuotaDaemon; id: uint64;
     if result.len == 0:
       daemon.virtualMachines[id].unreportedProcessId = 0'u64
       daemon.virtualMachines[id].unreportedProblem = ""
-    elif processId != 0'u64:
+    elif processId != 0'u64 and
+        processId != daemon.virtualMachines[id].processId:
+      # A refused repeat of the process already accepted names nothing
+      # unreported: that process is the one the lease watches.
       daemon.virtualMachines[id].unreportedProcessId = processId
       daemon.virtualMachines[id].unreportedProblem = result
 
@@ -9937,6 +9944,10 @@ proc acceptVirtualMachineStart(daemon: var RunQuotaDaemon; id: uint64;
   ## the holder kept across the restart is watched on the process that now
   ## uses it. A link from the old process is dropped (the VM is charged its
   ## full shape until its guest daemon links again).
+  # A LOST LEASE WHOSE PROCESS IS GONE HOLDS NO CID: reaped first, as an
+  # admission decision would, so a restored VM that has ended does not
+  # refuse its CID to the VM that now has it.
+  discard daemon.reapLostLeases()
   if not daemon.virtualMachines.hasKey(id) or not daemon.leases.hasKey(id):
     return "lease " & $id & " is not a virtual machine registration"
   var lease = daemon.leases[id]
