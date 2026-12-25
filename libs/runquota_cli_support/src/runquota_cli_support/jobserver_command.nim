@@ -914,14 +914,31 @@ when defined(posix):
     ## What the forwarded signals were set to when the bridge started.
   let forwardedSignals = [SIGTERM, SIGHUP, SIGINT, SIGQUIT]
 
+  var forwardsInFlight: int32 = 0
+    ## Handlers between reading `forwardTarget` and finishing their `kill`.
+
   proc forwardSignal(signal: cint) {.noconv.} =
     ## A signal sent to the bridge alone would otherwise not reach the
     ## command, and the bridge would release the lease with the command
     ## still running. Recorded either way, for `mirroredDeath`.
     receivedSignals = receivedSignals or (cint(1) shl signal)
-    if forwardTarget != 0 and
+    discard atomicAddFetch(addr forwardsInFlight, 1, ATOMIC_SEQ_CST)
+    let target = atomicLoadN(addr forwardTarget, ATOMIC_SEQ_CST)
+    if target != 0 and
         (forwardKeyboard or (signal != SIGINT and signal != SIGQUIT)):
-      discard kill(Pid(forwardTarget), signal)
+      discard kill(Pid(target), signal)
+    discard atomicSubFetch(addr forwardsInFlight, 1, ATOMIC_SEQ_CST)
+
+  proc endJobForwarding() {.nimcall, gcsafe, raises: [].} =
+    ## The command's `beforeReap`: FORWARDING ENDS BEFORE ITS ROOT IS REAPED,
+    ## while the root's pid, and so its group's number, is still taken
+    ## (`runquota_process/stop_forwarding`). A signal after this is still
+    ## recorded for `mirroredDeath` but sent nowhere: what is left in the
+    ## group is ended by the bridge itself (`endLeftovers`,
+    ## `endDescendants`). Returns once no handler is still sending.
+    atomicStoreN(addr forwardTarget, 0, ATOMIC_SEQ_CST)
+    while atomicLoadN(addr forwardsInFlight, ATOMIC_SEQ_CST) != 0:
+      cpuRelax()
 
   proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (
       s: cint) {.noconv.} {.
@@ -972,8 +989,11 @@ when defined(posix):
     ## inherited ignored is asked of `inheritedIgnored`, recorded before the
     ## Nim runtime replaced it with its own handler; what `signal` returns
     ## for SIGINT here is that handler.
-    forwardTarget = target
+    # The keyboard flag first: a signal between the two writes must not find
+    # the new target with the old flag. Atomic stores, as the handler and
+    # `endJobForwarding` read it.
     forwardKeyboard = keyboard
+    atomicStoreN(addr forwardTarget, target, ATOMIC_SEQ_CST)
     for i, sig in forwardedSignals:
       inheritedDispositions[i] = swapDisposition(sig, forwardSignal)
       if inheritedDispositions[i].isIgnored or inheritedIgnored(sig):
@@ -1033,7 +1053,7 @@ when defined(posix):
     ## left in place would make the bridge itself deaf to SIGINT, SIGTERM,
     ## SIGHUP and SIGQUIT while it finishes and releases the lease. Each
     ## signal gets back the disposition the bridge inherited.
-    forwardTarget = 0
+    atomicStoreN(addr forwardTarget, 0, ATOMIC_SEQ_CST)
     for i, sig in forwardedSignals:
       discard swapDisposition(sig, inheritedDispositions[i])
 
@@ -1227,8 +1247,10 @@ when defined(posix):
       return false
     job.joined = true
     job.handed = false
-    forwardTarget = cint(job.command)
+    # The keyboard flag first (as in `installForwarding`): a terminal's
+    # SIGINT between the two writes would otherwise reach the command twice.
     forwardKeyboard = false
+    atomicStoreN(addr forwardTarget, cint(job.command), ATOMIC_SEQ_CST)
     true
 
   proc joinWhenNoneStopped(job: var JobControl): bool =
@@ -2884,6 +2906,7 @@ proc runJobserverVerb(args: seq[string];
       spec.applyMemoryCap(memoryCap)
       try:
         child = launchProcess(spec)
+        child.beforeReap = endJobForwarding
         launched = true
       except CatchableError as failure:
         lease.finish(outcome = launchFailed())

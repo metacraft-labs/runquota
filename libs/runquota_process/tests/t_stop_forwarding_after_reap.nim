@@ -17,9 +17,11 @@
 ##   Mutation: the kept signal always sent to the pid.
 ## * The launcher's own pid and group are refused as targets. Mutation: no
 ##   refusal.
-## * A launcher with stop handlers of its own launches through
-##   `launchForwarding`. Red before the jobserver bridge's client moved to
-##   it; mutation: a launcher calling `launchProcess` beside its handlers.
+## * A launcher with stop handlers of its own (installed with `signal` or a
+##   wrapper of it) launches through `launchForwarding` or gives its command
+##   a `beforeReap`. Red before the jobserver bridge's client moved to
+##   `launchForwarding`, and before the jobserver verb set its hook;
+##   mutation: a launcher calling `launchProcess` beside its handlers.
 ## * No launcher sets the targets or the hook itself: only
 ##   `launchForwarding` does, so no launch path can forget the hook.
 ##   Mutation: a launcher calling `launchProcess` and `forwardStopTo`.
@@ -126,6 +128,7 @@ when defined(posix):
       let allowed = [
         ("runquota_process.nim", "result.beforeReap = endForwarding"),
         ("runquota_process.nim", "child.beforeReap = nil"),
+        ("jobserver_command.nim", "child.beforeReap = endJobForwarding"),
         ("runquota_process.nim", "forwardStopTo(result.pid,"),
         ("run_command.nim", "proc childStarted*(pid: int) ="),
         ("run_command.nim", "forwardStopTo(pid)")]
@@ -150,11 +153,14 @@ when defined(posix):
       check offenders.len == 0
       if offenders.len > 0: echo offenders.join("\n")
 
-    test "a launcher with its own stop handlers launches through launchForwarding":
+    test "a launcher with its own stop handlers ends forwarding before the reap":
       # A module that installs signal handlers of its own (`signal(SIG..,
-      # handler)`) and starts its command with `launchProcess` keeps a
-      # target the reap does not end. Outside this module and the launcher
-      # library itself, none may.
+      # handler)`, or through a wrapper of `signal` such as
+      # `swapDisposition`) and starts its command with `launchProcess` keeps
+      # a target the reap does not end, unless it gives the command a
+      # `beforeReap` of its own. Outside this module and the launcher
+      # library itself, every one launches through `launchForwarding` or
+      # sets that hook.
       let root = currentSourcePath().parentDir / ".." / ".." / ".."
       var offenders: seq[string]
       var scanned = 0
@@ -165,20 +171,23 @@ when defined(posix):
               path.endsWith("/runquota_process.nim"):
             continue
           inc scanned
-          var handlers, launches = false
+          var handlers, launches, ends = false
           for line in readFile(path).splitLines():
             let code = line.strip
             if code.startsWith("#") or code.startsWith("##"): continue
             if "launchProcess(" in code: launches = true
-            let at = code.find("signal(")
-            if at >= 0:
-              let args = code[at + "signal(".len .. ^1]
-              let comma = args.find(',')
-              if comma > 0:
-                let handler = args[comma + 1 .. ^1].strip
-                if handler.len > 0 and handler[0] in {'a' .. 'z'}:
-                  handlers = true
-          if handlers and launches:
+            if "launchForwarding(" in code or ".beforeReap =" in code:
+              ends = true
+            for installer in ["signal(", "swapDisposition("]:
+              let at = code.find(installer)
+              if at >= 0:
+                let args = code[at + installer.len .. ^1]
+                let comma = args.find(',')
+                if comma > 0:
+                  let handler = args[comma + 1 .. ^1].strip
+                  if handler.len > 0 and handler[0] in {'a' .. 'z'}:
+                    handlers = true
+          if handlers and launches and not ends:
             offenders.add(path)
       check scanned > 20
       check offenders.len == 0
