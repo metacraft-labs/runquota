@@ -20,8 +20,11 @@
 ##     request pass because it holds no memory);
 ## (d) with waiters of minimum 2 and 1 CPU and 3 free, a request of 1 passes:
 ##     only the first one's minimum is kept (mutation: keep their sum);
-## (e) under an endless stream of short requests without memory the waiter is
-##     granted within 60 s of the holder's end.
+## (e) under an endless stream of requests without memory, one of them long,
+##     the waiter is granted as soon as the holder ends, before any of the
+##     stream does (mutation: do not keep the minimum free), and is not
+##     passed over for good (mutation: the same, and go on letting requests
+##     pass while the waiter lacks CPU).
 ##
 ## No mocks: a private `runquotad`, a real socket, real processes.
 
@@ -124,54 +127,63 @@ when defined(posix):
           check session.awaitGrant(second)
           second.act(daemon.root)
 
-      test "(e) an endless stream of short requests does not starve it":
+      test "(e) an endless stream of requests does not starve it":
         scene:
           var holder = session.askFor(reference, "holder", 800 * MiB)
           var waiter = session.askFor(reference, "waiter", 600 * MiB,
             minMilli = 2000)
           check holder.granted
           check not waiter.granted
+          # As wide as the waiter, and it would keep its CPU: it may not pass.
+          var long = session.askFor(reference, "long", 0, minMilli = 2000)
+          check not long.granted
           var stream: seq[Ask] = @[]
-          var passed = 0
-          var holding = true
-          let start = getMonoTime()
-          var holderEnd = start
-          while not waiter.granted:
-            let now = getMonoTime()
-            if holding and now - start > initDuration(seconds = 1):
-              holder.act(daemon.root)
-              holding = false
-              holderEnd = now
-            if now - (if holding: start else: holderEnd) >
-                initDuration(seconds = 60):
-              break
-            # Never fewer than three asked for, so as one ends the next is
-            # already waiting for its CPU.
-            while stream.len < 3:
+
+          proc turn(session: var RunQuotaSession; stream: var seq[Ask]): bool =
+            ## End the oldest running request of the stream, with more of them
+            ## waiting than the parent has CPUs, so that the CPU it frees is
+            ## asked for before it is free. False when none runs.
+            while stream.len < 6:
               stream.add(session.askFor(reference, "stream", 0))
-            session.poll(waiter)
             for ask in stream.mitems:
               if not ask.granted: session.poll(ask)
-            var ended = false
             for i in 0 ..< stream.len:
               if stream[i].granted:
                 stream[i].lease.release()
                 stream.delete(i)
-                ended = true
-                if holding: inc passed
-                break
-            if not ended: sleep(5)
-          checkpoint "passed while the holder ran: " & $passed
-          check not holding
-          check waiter.granted
-          # The stream really did pass it.
-          check passed > 10
+                return true
+
+          var passed = 0
+          var start = getMonoTime()
+          while passed < 12 and
+              getMonoTime() - start < initDuration(seconds = 60):
+            if session.turn(stream): inc passed else: sleep(5)
+          # The stream really does pass the waiter.
+          check passed == 12
+          check not waiter.granted
+          holder.act(daemon.root)
+          # Nothing of the stream ends here.
+          check session.awaitGrant(waiter, budgetMillis = 5_000)
+          if not waiter.granted:
+            # Late, or never? The stream goes on.
+            start = getMonoTime()
+            while not waiter.granted and
+                getMonoTime() - start < initDuration(seconds = 60):
+              if not session.turn(stream): sleep(5)
+              session.poll(waiter)
+            checkpoint "granted while the stream went on: " & $waiter.granted
+            check waiter.granted
           if waiter.granted:
             check waiter.lease.resources.cpu.value == 2000'u32
             waiter.lease.release()
+          check session.awaitGrant(long)
+          long.lease.release()
           for ask in stream.mitems:
             check session.awaitGrant(ask)
             ask.lease.release()
+          if not waiter.granted:
+            check session.awaitGrant(waiter)
+            waiter.lease.release()
     finally:
       daemon.stop()
 else:

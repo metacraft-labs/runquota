@@ -440,7 +440,9 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   - An action holds the larger of the memory it declares and the memory the
     daemon has learned its command to need. It waits until the parent has
     that much free. With neither figure it holds none and waits only for
-    width.
+    width. The figure is fixed when the action asks for its sub-lease: what
+    the daemon learns while the action waits or runs counts from the next
+    request on.
   - An action expected to need more than the whole parent has is neither
     refused nor sent to the host: it takes all of the parent's memory and
     runs beside no other action that holds memory. The build says so once,
@@ -452,8 +454,9 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   - **A restart of the daemon ends this for leases that are already
     running.** The daemon keeps charging such a lease to the host, but it no
     longer knows whether somebody chose its memory. Actions started under it
-    after the restart hold no memory, whatever `--mem` it was given, and more
-    of them may run at once than its memory allows. A command started after
+    after the restart hold no memory, whatever `--mem` it was given: only the
+    lease's CPU still limits them, and more of them may run at once than its
+    memory allows. A command started after
     the restart is limited as usual.
   - So size the outer command for the actions that should run together, not
     for the largest one alone.
