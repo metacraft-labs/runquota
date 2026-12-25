@@ -127,6 +127,13 @@ import daemon_binary
 import daemon_endpoint
 import pinned_cpu_pressure
 
+# The engine exports RUNQUOTA_ENDPOINT_SCOPE=private to every action it runs;
+# this file asserts host-scope policy, so it must not inherit that. Under the
+# inherited private scope the client demands mode 0600 of the readiness
+# watchdog case's own listener, which `bind` leaves at the umask's mode, and
+# refuses it before the stalled connect the case times.
+useHostEndpointScope()
+
 const
   ShutdownBudgetMillis = 15_000
     ## The same budget `t_sigterm_drains_before_exit` allows, and for the
