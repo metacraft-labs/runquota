@@ -1,4 +1,4 @@
-import std/[strutils, unittest]
+import std/[json, strutils, unittest]
 
 import runquota_client
 import runquota_codec
@@ -494,6 +494,20 @@ suite "the release of a lost lease (LeaseWitnessMinor)":
       var read: LostLeaseReleaseMessage
       check decodeLostLeaseRelease(encodeLostLeaseRelease(answer), read)
       check read == answer
+
+  test "a quoted line cannot turn or hide its text":
+    check lineQuoted("plain é ⇒ \"x\"") == jsonEscape("plain é ⇒ \"x\"")
+    for (text, code) in {"\x7F": "007F", "\u0085": "0085", "\u061C": "061C",
+        "\u200E": "200E", "\u2028": "2028", "\u202E": "202E",
+        "\u2066": "2066", "\u2069": "2069"}:
+      checkpoint code
+      check lineQuoted("a" & text & "b") == "\"a\\u" & code & "b\""
+      check parseJson(lineQuoted("a" & text & "b")).getStr() ==
+        "a" & text & "b"
+    # Their neighbours stay, and so does text cut in the middle.
+    for text in ["\u00A0", "\u200D", "\u202F", "\u2065", "\u206A", "\xE2",
+        "\xE2\x80", "\xC2"]:
+      check lineQuoted(text) == "\"" & text & "\""
 
   test "an outcome this build does not know is no release":
     var wire = encodeLostLeaseRelease(LostLeaseReleaseMessage(detail: "x"))

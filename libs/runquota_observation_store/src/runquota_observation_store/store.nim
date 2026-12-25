@@ -16,7 +16,7 @@
 ##   trigger that aborts. There is deliberately no update entry point, and
 ##   the trigger holds even for a client using ``sqlite3`` directly.
 
-import std/[options, os, strutils, tables]
+import std/[options, os, strutils, tables, times]
 
 import runquota_core/identity_ids
 
@@ -255,10 +255,12 @@ proc pendingObservationStore*(path: string): ObservationStore =
   ## For a caller that runs ``openObservationStore`` somewhere it can afford
   ## to wait -- the daemon does it on a thread of its own, so that a large
   ## store's ``quick_check`` does not keep its endpoint unbound -- and needs
-  ## something honest to hold in the meantime. Never touches ``path``.
+  ## something honest to hold in the meantime. Never touches ``path``. The
+  ## report says since when, so that a check that never ends can be seen.
   ObservationStore(path: path, status: ssVerifying,
     report: "runquota observation store " & path &
-      ": verifying; capture starts once the store has been checked",
+      ": verifying since " & now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'") &
+      "; capture starts once the store has been checked",
     schemaVersion: -1)
 
 proc openObservationStore*(path: string;

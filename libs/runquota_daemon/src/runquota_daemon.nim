@@ -21,6 +21,7 @@ import runquota_daemon/store_files
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
+import runquota_daemon/log_budget
 import runquota_daemon/parent_watch
 import runquota_daemon/socket_activation
 import runquota_daemon/class_claims
@@ -2436,15 +2437,23 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
         ",\"problem\":" & jsonEscape(problems.join("; ")) & "}")
   "{\"affected\":" & $affected & ",\"leases\":[" & named.join(",") & "]}"
 
+proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool
+  ## Defined with the ledger's writers below.
+
 proc storeWarning(daemon: RunQuotaDaemon): string =
   ## That this daemon records nothing although it was asked to, or "". Leases
   ## are granted without a store as with one, so nothing else shows it: after
   ## a return to a release that does not know the store's schema it could go
   ## on for months. An operator who turned recording off needs no warning, and
   ## a check still running has no verdict yet.
-  if daemon.observationStore.isNil: return ""
+  if daemon.observationStore.isNil or daemon.observationCaptureEnabled:
+    return ""
   case daemon.observationStore.status
-  of ssOpen, ssDisabled, ssVerifying: ""
+  of ssDisabled, ssVerifying: ""
+  of ssOpen:
+    # The store is fine, but no row can say which host it is from: the host's
+    # identity or its row could not be written.
+    "nothing is recorded by this daemon: " & daemon.observationIdentityReport
   of ssNoSqliteTool, ssCorrupt, ssUnwritable, ssRefusedNewer:
     "this daemon cannot use its observation store, so nothing is recorded: " &
       observationStoreReport(daemon.observationStore)
@@ -4291,8 +4300,6 @@ proc budgetAndReservedJson(daemon: RunQuotaDaemon): string =
     ",\"memory_bytes\":" & $usage.memory &
     ",\"io_slots\":" & $usage.ioSlots &
     ",\"pools\":{" & reservedPools.join(",") & "}}"
-
-proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool
 
 proc hostIdJson(daemon: RunQuotaDaemon): string =
   ## The observation host id every row this daemon writes carries, or `null`
@@ -8098,17 +8105,17 @@ proc judgeLostLeaseRelease(daemon: RunQuotaDaemon; peer: PeerIdentity;
         $lease.childProcessId & "; end it, and the lease goes with it")
   let cgroup =
     if lease.witness.path.len > 0:
-      ", cgroup " & jsonEscape(lease.witness.path)
+      ", cgroup " & lineQuoted(lease.witness.path)
     else: ""
   if not force and not verdict.childGone:
     return LostLeaseReleaseMessage(outcome: lostLeaseNeedsForce,
-      detail: "lease " & $id & " waits for " & jsonEscape(lease.waitingFor) &
+      detail: "lease " & $id & " waits for " & lineQuoted(lease.waitingFor) &
         cgroup & ", so its work may still run; end that, or repeat with " &
         "--force: what still runs is then no longer accounted for")
   LostLeaseReleaseMessage(outcome: lostLeaseReleased,
-    detail: "lease " & $id & " (" & jsonEscape(lease.label) & ", user " &
+    detail: "lease " & $id & " (" & lineQuoted(lease.label) & ", user " &
       $lease.peer.userId & ") released; it waited for " &
-      jsonEscape(lease.waitingFor) & cgroup)
+      lineQuoted(lease.waitingFor) & cgroup)
 
 proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
                       id: uint64; force: bool): LostLeaseReleaseMessage =
@@ -8122,11 +8129,23 @@ proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
   ## and ending it is the way out. A child whose start stamp was never read
   ## needs `force` instead, since its pid may name another process by now.
   ##
-  ## EVERY ANSWER IS LOGGED, a refusal too.
+  ## EVERY RELEASE IS LOGGED, and every refusal that is not one of many
+  ## (`log_budget`). Any user can be refused for who they are, so those
+  ## refusals are counted apart from an administrator's.
   result = daemon.judgeLostLeaseRelease(peer, id, force)
   if result.outcome == lostLeaseReleased:
     daemon.removeLeaseFromTable(id)
+  var heldBefore = 0'i64
+  if result.outcome != lostLeaseReleased and
+      not daemon.refusedReleaseLines.admitRefusal(
+        result.outcome != lostLeaseNotPermitted, monoMillis(), heldBefore):
+    return
   try:
+    if heldBefore > 0:
+      echo "runquotad: " & $heldBefore & " more refused releases of a lease " &
+        "were asked for before this one" &
+        (if result.outcome == lostLeaseNotPermitted:
+          ", by users who may not release one" else: "")
     echo "runquotad: release of lease " & $id &
       (if force: " with --force" else: "") & " asked for by user " &
       $peer.userId & " (process " & $peer.processId & "): " & result.detail

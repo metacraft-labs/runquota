@@ -422,6 +422,15 @@ when defined(linux):
         check log.count("runquotad: release of lease " & id) == 5
         check log.count(" with --force asked for by user ") == 1
 
+    test "a loop of refused requests does not fill the log":
+      var scene = newScene("rqwrel")
+      defer: scene.cleanup()
+      scene.startDaemon()
+      for _ in 1 .. 13:
+        check scene.runquota(["leases", "release", "999"]).code == 1
+      let log = scene.stopDaemon()
+      check log.count("runquotad: release of lease 999") == 10
+
     test "a cgroup that cannot be read is let go once it is empty":
       # The cgroup above it still says when nothing is left below.
       var reason = ""

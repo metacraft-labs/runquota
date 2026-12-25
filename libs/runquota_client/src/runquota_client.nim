@@ -3385,7 +3385,8 @@ proc releaseLostLease*(client: var RunQuotaClient;
         # `force` is a byte that a daemon from before it takes for a
         # malformed message. It has no protocol minor of its own to ask for.
         client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
-          "the running runquotad (" & client.daemonVersion & ") does not " &
+          "the running runquotad (" & client.daemonVersion & ", protocol " &
+          "minor " & $client.capabilities.protocolMinor & ") does not " &
           "know --force, so nothing was released; without the flag it " &
           "releases a lost lease even while its work may still run")
         raise newException(RunQuotaClientError, client.lastDiagnostic.message)

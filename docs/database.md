@@ -423,7 +423,8 @@ nothing about admission waits for the verdict. The order is now:
 What this keeps: the check still runs, in full, on every start, and **nothing
 is written into or read out of the store before it has passed**. Until then
 the store's status is `verifying` (`store_status` in `runquota inspect
-observations`, where `capture_enabled` is `false`), which every store operation
+observations`, where `capture_enabled` is `false`; `store_report`
+and `runquota status` say since when), which every store operation
 refuses exactly as it refuses a degraded store. Sessions registered in that
 window are served, and what they finish in it is not recorded; their run is
 opened when the store is installed (below). Extension declarations in it are

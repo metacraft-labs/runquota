@@ -32,8 +32,21 @@ when defined(posix):
     for warning in warnings: result.add(warning.getStr())
 
   proc textWarning(scene: RestartScene): string =
-    for line in scene.runquota(["status"]).output.splitLines():
+    let answer = scene.runquota(["status"])
+    if answer.code != 0: return "EXIT " & $answer.code
+    for line in answer.output.splitLines():
       if line.startsWith("warning: "): return line
+
+  proc storeStatusOnceChecked(scene: RestartScene): string =
+    ## The daemon answers before it has opened its store, and warns of nothing
+    ## until then. What the store's state is once that is over.
+    for _ in 0 ..< 1200:
+      let answer = scene.runquota(["observations", "--json"])
+      if answer.code != 0: return "EXIT " & $answer.code
+      result = parseJson(answer.output){
+        "observations", "store_status"}.getStr()
+      if result notin ["", "verifying"]: return
+      sleep(25)
 
   suite "an observation store that cannot be used":
     test "of a newer schema is warned of, and is left as it is":
@@ -46,6 +59,7 @@ when defined(posix):
       check runSqlite(store, "pragma wal_checkpoint(truncate);").ok
       let before = readFile(store)
       scene.startDaemon(["--observation-db", store])
+      check scene.storeStatusOnceChecked() notin ["", "verifying", "open"]
       for subject in ["status", "leases"]:
         checkpoint subject
         let warnings = scene.warningsOf(subject)
@@ -67,24 +81,35 @@ when defined(posix):
       let store = scene.root / "obs.sqlite3"
       writeFile(store, repeat("not a database. ", 300))
       scene.startDaemon(["--observation-db", store])
+      check scene.storeStatusOnceChecked() notin ["", "verifying", "open"]
       for subject in ["status", "leases"]:
         checkpoint subject
         let warnings = scene.warningsOf(subject)
         check warnings.len == 1
         check "nothing is recorded" in warnings[0]
 
+    test "that is fine but whose host has no identity is warned of":
+      # The store opens, and still no row is written: `status` reads the
+      # store's own state as "open".
+      var scene = newScene("rqwid")
+      defer: scene.cleanup()
+      scene.startDaemon(["--observation-db", scene.root / "obs.sqlite3",
+        "--host-identity-file", scene.root / "missing" / "host-id"])
+      check scene.storeStatusOnceChecked() == "open"
+      for subject in ["status", "leases"]:
+        checkpoint subject
+        let warnings = scene.warningsOf(subject)
+        check warnings.len == 1
+        check "nothing is recorded" in warnings[0]
+        check "host identity" in warnings[0]
+      check "host identity" in scene.textWarning()
+
     test "control: a store in use has no warning":
       var scene = newScene("rqwok")
       defer: scene.cleanup()
       let store = scene.root / "obs.sqlite3"
       scene.startDaemon(["--observation-db", store])
-      var status = ""
-      for _ in 0 ..< 400:
-        status = parseJson(scene.runquota(["observations", "--json"]).output){
-          "observations", "store_status"}.getStr()
-        if status == "open": break
-        sleep(25)
-      check status == "open"
+      check scene.storeStatusOnceChecked() == "open"
       for subject in ["status", "leases"]:
         checkpoint subject
         check scene.warningsOf(subject).len == 0

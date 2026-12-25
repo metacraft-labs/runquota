@@ -239,11 +239,30 @@ suite "endpoint_serves_before_store_verification":
         let during = parseJson(client.inspectionJson("observations"))
         check during["observations"]{"store_status"}.getStr() == "verifying"
         check during["observations"]["capture_enabled"].getBool() == false
+        # Since when, so that a check that never ends can be seen.
+        check ": verifying since 20" in
+          during["observations"]{"store_report"}.getStr()
         check takeOneLease(client, "during-verification")
         # Still inside the window, or the clause above proved nothing.
         check lock.process.running
         check lock.millisHeld() < LockHeldCeilingMillis
         client.close()
+        # The text says it too. This starts a process, so it comes after the
+        # clause above, only with a second of the window left (the daemon's
+        # own wait for the lock ends too), and is judged only if the check
+        # was still blocked at its end.
+        var judged = false
+        if lock.millisHeld() < LockHeldCeilingMillis - 1000:
+          let (words, code) = execCmdEx(quoteShellCommand(
+            [cliPath(), "status"]))
+          judged = lock.process.running and
+            lock.millisHeld() < LockHeldCeilingMillis
+          if judged:
+            check code == 0
+            check "observation_store: runquota observation store " in words
+            check ": verifying since 20" in words
+        echo "  the text of `runquota status` during the check: " &
+          (if judged: "judged" else: "NOT JUDGED, too little time left")
 
       lock.release()
 
@@ -264,6 +283,10 @@ suite "endpoint_serves_before_store_verification":
       let settled = parseJson(after.inspectionJson("observations"))
       check settled["observations"]{"store_status"}.getStr() == "open"
       check settled["observations"]["capture_enabled"].getBool() == true
+      let (settledWords, settledCode) = execCmdEx(quoteShellCommand(
+        [cliPath(), "status"]))
+      check settledCode == 0
+      check "observation_store:" notin settledWords
       check takeOneLease(after, "after-verification")
       # `queryStats` flushes the writer, so the rows are committed when it
       # returns.

@@ -240,6 +240,14 @@ proc printWarnings(statusJson: string) =
     for warning in warnings:
       echo "warning: " & warning.getStr().replace('\n', ' ')
 
+proc printPendingStore(observationsJson: string) =
+  ## Since when the daemon has been checking its store. Not a warning: a
+  ## large store takes minutes. One line that stays for hours is a stuck one.
+  let observations = parseJson(observationsJson){"observations"}
+  if observations{"store_status"}.getStr() == "verifying":
+    echo "observation_store: " &
+      observations{"store_report"}.getStr().replace('\n', ' ')
+
 proc printStatus(json: bool): int =
   var client = connectDefault()
   defer: client.close()
@@ -307,6 +315,11 @@ proc printStatus(json: bool): int =
       except JsonParsingError, ValueError:
         stderr.writeLine("runquota status: could not read the warnings: " &
           getCurrentExceptionMsg())
+      try:
+        printPendingStore(client.inspectionJson("observations"))
+      except CatchableError:
+        stderr.writeLine("runquota status: could not read the store's " &
+          "state: " & getCurrentExceptionMsg())
       try:
         printAdmissionCounters(statusJson)
       except JsonParsingError, KeyError, ValueError:

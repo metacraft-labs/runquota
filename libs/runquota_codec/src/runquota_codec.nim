@@ -332,6 +332,40 @@ proc jsonEscape*(value: string): string =
         result.add(ch)
   result.add('"')
 
+proc lineQuoted*(value: string): string =
+  ## `jsonEscape` for a line that a person reads in a log or on a terminal:
+  ## also DEL, U+0080..U+009F and the characters that turn the direction of
+  ## the text or end a line (U+061C, U+200E/F, U+2028..U+202E,
+  ## U+2066..U+2069) are written as escapes. Otherwise a client's label could
+  ## make the line read as something else
+  ## (https://www.unicode.org/reports/tr9/#Directional_Formatting_Characters).
+  ## Still a JSON string of the same value.
+  let text = jsonEscape(value)
+  var i = 0
+  while i < text.len:
+    let next = if i + 1 < text.len: ord(text[i + 1]) else: 0
+    let last = if i + 2 < text.len: ord(text[i + 2]) else: 0
+    var code = 0
+    var length = 1
+    if text[i] == '\x7F':
+      code = 0x7F
+    elif text[i] == '\xC2' and next in 0x80 .. 0x9F:
+      code = next
+      length = 2
+    elif text[i] == '\xD8' and next == 0x9C:
+      code = 0x061C
+      length = 2
+    elif text[i] == '\xE2' and (
+        (next == 0x80 and last in {0x8E, 0x8F, 0xA8 .. 0xAE}) or
+        (next == 0x81 and last in 0xA6 .. 0xA9)):
+      code = 0x2000 or ((next and 0x3F) shl 6) or (last and 0x3F)
+      length = 3
+    if code != 0:
+      result.add("\\u" & toHex(code, 4))
+    else:
+      result.add(text[i])
+    i += length
+
 proc inspectionResourceJson*(resources: ResourceVector): string =
   var namedPools = "["
   for i, demand in resources.namedPools:

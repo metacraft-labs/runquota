@@ -20,6 +20,7 @@ import ./peer_namespaces
 import ./vm_records
 import ./host_config
 import ./child_identity
+import ./log_budget
 
 export cpu_shape
 export vm_records
@@ -1203,6 +1204,8 @@ type
       ## Non-zero means the crash exit fired, which is the only evidence
       ## that the leak the ambient-sampler work recorded is actually closed rather than merely
       ## unreachable in the happy path.
+    refusedReleaseLines*: RefusalLog
+      ## Refused requests to release a lost lease, as the log takes them.
     lostLeasesReaped*: uint64
     sessionPools*: Table[uint64, SessionPoolDeclaration]
       ## Session id to the pools that session declared (`DeclarePools`) and
