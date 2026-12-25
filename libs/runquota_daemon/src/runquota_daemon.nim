@@ -5525,10 +5525,10 @@ proc foldAnswerHandle(daemon: var RunQuotaDaemon; handle: ObservationStore;
 proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                   msg: QuerySizingMessage; refusal: var string;
                   notReady: var string): string =
-  ## The same answer for a caller that already owns the daemon
-  ## (`handleConnection`, the single-owner entry): the snapshot, the answer
-  ## and the fold in one step. The shared daemon answers through
-  ## `handleSizingQuery`, off the lock, with the same three procs.
+  ## The same answer for a caller that already holds the daemon
+  ## (`handleRequest`): the snapshot, the answer and the fold in one step.
+  ## The shared daemon answers through `handleSizingQuery`, off the lock,
+  ## with the same three procs.
   let snap = daemon.sizingSnapshot()
   let lastErrorBefore = snap.store.lastErrorOrEmpty()
   result = answerSizing(snap, context, msg, refusal, notReady)
@@ -11683,39 +11683,6 @@ proc drainBeforeAnswering(frame: RqspFrame) =
     flushAmbientSamples()
   else:
     discard
-
-proc handleConnection*(daemon: var RunQuotaDaemon;
-    connection: var LocalConnection; socketClass = "") =
-  ## Serve one connection in this thread. `socketClass` is the class of the
-  ## socket it arrived on, "" for the shared one.
-  var context = ConnectionContext(
-    socketClass: socketClass,
-    supervisorProcessId: 0'u64,
-    supervisorUserId: 0'u64,
-    peer: PeerIdentity(
-      kind: peerIdentityUnavailable,
-      processId: 0'u64,
-      userId: 0'u64,
-      groupId: 0'u64
-    ),
-    sessionIds: @[]
-  )
-  var frame: RqspFrame
-  if not connection.receiveFrameOrDiagnostic(frame, afterHello = false):
-    return
-  let helloPeer = connection.observeHelloPeer()
-  if not daemon.handleHello(connection, context, frame, helloPeer):
-    return
-  try:
-    while connection.receiveFrameOrDiagnostic(frame):
-      drainBeforeAnswering(frame)
-      if frame.header.messageKind == rqDeclareExtension:
-        context.preparedDeclaration = prepareDeclaration(
-          daemon.observationStore.declarationHandle(),
-          daemon.observationCaptureEnabled, context, frame)
-      daemon.handleRequest(connection, context, frame)
-  finally:
-    daemon.cleanupConnection(context)
 
 type
   SharedDaemon = object
