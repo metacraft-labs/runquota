@@ -1190,10 +1190,82 @@ proc parseHostConfig*(text, path: string;
       "one, and an absent one is its default; to raise warning above " &
       "critical, raise critical first")
 
+proc normalizedWindowsPath*(path: string): string =
+  ## ``path`` as one spelling of a Windows path, for comparing: ``/`` as
+  ## ``\``, a leading ``\\?\`` taken off, repeated separators, ``.`` and
+  ## ``..`` folded, no trailing separator, and ASCII letters in lower case
+  ## (NTFS compares names without case). Pure.
+  var text = path.replace('/', '\\')
+  if text.startsWith("\\\\?\\") and not text.startsWith("\\\\?\\UNC\\"):
+    text = text[4 .. ^1]
+  var parts: seq[string] = @[]
+  var first = true
+  for part in text.split('\\'):
+    if first:
+      first = false
+      parts.add(part) # the drive, or "" before a leading separator
+      continue
+    if part.len == 0 or part == ".":
+      continue
+    if part == "..":
+      if parts.len > 1:
+        parts.setLen(parts.len - 1)
+      continue
+    parts.add(part)
+  parts.join("\\").toLowerAscii
+
+proc windowsDriveQualified(path: string): bool =
+  ## Whether ``path``, after a ``\\?\`` prefix, begins ``X:\`` or ``X:/``.
+  let text = if path.startsWith("\\\\?\\"): path[4 .. ^1] else: path
+  text.len >= 3 and text[0] in {'A' .. 'Z', 'a' .. 'z'} and text[1] == ':' and
+    text[2] in {'\\', '/'}
+
+proc sameWindowsPath*(a, b: string): bool =
+  ## Whether ``a`` and ``b`` are two spellings of one drive-qualified Windows
+  ## path (``X:\...``), by ``normalizedWindowsPath``. A path that is not
+  ## drive-qualified, after a ``\\?\`` prefix, is never the same as another.
+  ## Pure.
+  windowsDriveQualified(a) and windowsDriveQualified(b) and
+    normalizedWindowsPath(a) == normalizedWindowsPath(b)
+
+when defined(windows):
+  proc getLongPathNameW(short: WideCString; long: WideCString;
+                        size: int32): int32 {.
+    stdcall, dynlib: "kernel32", importc: "GetLongPathNameW".}
+
+  proc longWindowsPath(path: string): string =
+    ## ``path`` with the short (8.3) names of its existing part made long;
+    ## a part that does not exist yet is kept as written.
+    var head = path
+    var tail = ""
+    while head.len > 3:
+      let short = newWideCString(head)
+      let size = getLongPathNameW(short, nil, 0)
+      if size > 0:
+        var buffer = newSeq[uint16](size + 1)
+        let got = getLongPathNameW(short, cast[WideCString](addr buffer[0]),
+          int32(buffer.len))
+        if got > 0 and got < int32(buffer.len):
+          return $cast[WideCString](addr buffer[0]) & tail
+      let cut = head.rfind({'\\', '/'})
+      if cut < 0:
+        break
+      tail = head[cut .. ^1] & tail
+      head = head[0 ..< cut]
+    path
+
 proc isHostsOwnConfigPath*(path: string): bool =
   ## The host's own path, read by every account, as opposed to one a
-  ## reader named itself (`--host-config`, `--file`).
-  path == hostConfigPath
+  ## reader named itself (`--host-config`, `--file`). On Windows the usual
+  ## other spellings of it are too: letter case, either separator, repeated
+  ## separators, ``.``, ``..``, a ``\\?\`` prefix and short names; any other
+  ## spelling is taken as one the reader named, as before. Taken for the
+  ## host's own, a path gets the stricter rule and a new file the
+  ## administrators' owner, never the other way round.
+  when defined(windows):
+    sameWindowsPath(longWindowsPath(path), longWindowsPath(hostConfigPath))
+  else:
+    path == hostConfigPath
 
 proc earlierHostConfigNoticeFor*(earlierPath, hostPath: string;
                                   earlierExists: bool): string =

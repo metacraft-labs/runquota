@@ -592,6 +592,32 @@ suite "a Windows host file and its folder (pure rule)":
     check windowsHostFileRefusal(path, read, "S-1-5-21-1-2-3-500") ==
       path & ": it is owned by " & NetworkService
 
+suite "another spelling of the host's Windows path (pure rule)":
+  const host = r"C:\Program Files\runquota\etc\runquotad.toml"
+
+  test "case, separators, dots and the long-path prefix name the same path":
+    for other in [r"c:\program files\RUNQUOTA\etc\runquotad.toml",
+        "C:/Program Files/runquota/etc/runquotad.toml",
+        r"C:\Program Files\\runquota\.\etc\runquotad.toml",
+        r"C:\Program Files\runquota\bin\..\etc\runquotad.toml",
+        r"\\?\C:\Program Files\runquota\etc\runquotad.toml",
+        r"C:\..\Program Files\runquota\etc\runquotad.toml"]:
+      check sameWindowsPath(other, host)
+
+  test "another file, folder or drive is another path":
+    for other in [r"C:\Program Files\runquota\etc\runquotad.toml.old",
+        r"C:\Program Files\runquota\runquotad.toml",
+        r"D:\Program Files\runquota\etc\runquotad.toml",
+        r"C:\Program Files (x86)\runquota\etc\runquotad.toml"]:
+      check not sameWindowsPath(other, host)
+
+  test "a path that is not drive-qualified is no spelling of another":
+    check not sameWindowsPath(r"\Program Files\runquota\etc\runquotad.toml",
+      r"\Program Files\runquota\etc\runquotad.toml")
+    check not sameWindowsPath(r"runquota\etc\runquotad.toml",
+      r"runquota\etc\runquotad.toml")
+    check not sameWindowsPath(r"\\server\share\runquotad.toml", host)
+
 suite "a macOS access list beside the mode (pure rule)":
   const
     writeData = 1'u32 shl 2
@@ -655,6 +681,11 @@ when defined(windows):
       for kind, entry in walkDir(dir, relative = true):
         names.add(entry)
       check names == @["runquotad.toml"]
+
+    test "another spelling of the host's path is the host's own path":
+      let other = hostConfigPath.toUpperAscii.replace('\\', '/')
+      check isHostsOwnConfigPath(other)
+      check not isHostsOwnConfigPath(hostConfigPath & ".old")
 
     test "the host's own file is made with an administrators' owner and rights":
       let dir = root / "host"
