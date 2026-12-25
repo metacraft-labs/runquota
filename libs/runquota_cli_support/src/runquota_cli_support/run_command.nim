@@ -846,6 +846,8 @@ proc runRun*(args: seq[string];
         if options.preferredWidth == 0 and client.supportsLearnedWidth():
           request = request.withPreferredDefault()
       request.commandStatsId = statsKey
+      if not options.memoryGiven:
+        request = request.withDefaultMemory()
       if sendExpected:
         request = request.withExpectedMemory(options.expectedMemoryBytes)
       if sendStateDependent:

@@ -24,7 +24,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 37'u16 else: 37'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 38'u16 else: 38'u16)
+  ## MINOR 38 (`SizedSubLeaseMinor`) ON BOTH ARMS: a build engine's
+  ## sub-lease may hold memory inside its parent, on every platform.
+  ##
   ## MINOR 37 (`PartialTreeMinor`) ON BOTH ARMS: a finish may say that its
   ## figures cover only part of the tree, on every platform.
   ##
@@ -415,8 +418,15 @@ const StateDependentPeakBit* = 4'u32
   ## `declared` when a declaration is the larger), whatever its learned row
   ## holds; its successful finishes still raise that row's maximum. A bit
   ## alone: no bytes follow it, in `RequestLease` or `OfferCandidates`.
+const MemoryIsDefaultBit* = 8'u32
+  ## Bit 3 of a request's requester flags word (`SizedSubLeaseMinor`): the
+  ## request's memory is the client's built-in default, a figure nobody
+  ## chose (a plain `runquota run`'s 128 MiB). It is still reserved on the
+  ## host as before; the bit only keeps sized sub-leases of the lease from
+  ## being held to it (`SubLeaseSizedBit`). No bytes follow it.
 const KnownRequesterFlags =
-  RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit
+  RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit or
+    MemoryIsDefaultBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
 const FleetExportMinor* = 26'u16
@@ -461,7 +471,14 @@ const FreeMemoryClampMinor* = 27'u16
 const SubLeaseMemoryClampBit* = 1'u32
   ## Bit 0 of the `RequestSubLease` flags word (`FreeMemoryClampMinor`):
   ## the request's memory is clampable to the parent's free memory.
-const KnownSubLeaseFlags = SubLeaseMemoryClampBit
+const SubLeaseSizedBit* = 2'u32
+  ## Bit 1 of the `RequestSubLease` flags word (`SizedSubLeaseMinor`): the
+  ## sub-lease is SIZED. `memory_bytes` is what the action declares; the
+  ## daemon takes the larger of it and the command's learned figure, limits
+  ## that to the parent's whole memory, and grants once the parent has that
+  ## much free. Under a parent whose memory is only a default it holds 0
+  ## bytes. The opposite of clampable: both bits together are refused.
+const KnownSubLeaseFlags = SubLeaseMemoryClampBit or SubLeaseSizedBit
   ## Every `RequestSubLease` flag this build reads; any other is refused.
 const FleetBackfillMinor* = 29'u16
   ## The first minor that answers `BackfillJournal` (docs/database.md,
@@ -558,6 +575,14 @@ const PartialTreeMinor* = 37'u16
   ## towards a daemon at this minor or above, since an older one refuses an
   ## unknown presence bit; towards an older daemon the finish is sent
   ## without it. Numbered when it landed, as the next free minor.
+const SizedSubLeaseMinor* = 38'u16
+  ## The first daemon minor that reads `SubLeaseSizedBit` and
+  ## `MemoryIsDefaultBit`: a build engine's sub-leases hold memory inside a
+  ## parent whose own memory is a real figure. Client to daemon only, and
+  ## gated: a daemon below this minor refuses both bits, so a client sends
+  ## neither, and asks for a sized sub-lease with 0 bytes as before. 36 and
+  ## 37 are assigned to other changes, so this number is written out rather
+  ## than counted from a neighbour.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -1263,7 +1288,7 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   # the width block is written whenever it is: a request with one CPU value
   # writes that value at both ends, which every daemon reads as that value.
   let anyFlag = msg.recordRequester or msg.expectedMemory.present or
-    msg.stateDependentPeak
+    msg.stateDependentPeak or msg.memoryIsDefault
   if msg.width.present or anyFlag:
     let width =
       if msg.width.present: msg.width
@@ -1277,6 +1302,7 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
     if msg.recordRequester: flags = flags or RequesterRecordBit
     if msg.expectedMemory.present: flags = flags or ExpectedMemoryBit
     if msg.stateDependentPeak: flags = flags or StateDependentPeakBit
+    if msg.memoryIsDefault: flags = flags or MemoryIsDefaultBit
     w.writeU32(flags)
   # The expected peak (`ExpectedMemoryMinor`) follows the flags word that
   # announces it.
@@ -1340,6 +1366,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
     if not r.readWidthFields(width): return false
   var recordRequester = false
   var stateDependentPeak = false
+  var memoryIsDefault = false
   var expectedMemory = ExpectedMemory(present: false, bytes: 0'u64)
   if r.remaining != 0:
     var flags: uint32
@@ -1347,6 +1374,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
     if (flags and not KnownRequesterFlags) != 0'u32: return false
     recordRequester = (flags and RequesterRecordBit) != 0'u32
     stateDependentPeak = (flags and StateDependentPeakBit) != 0'u32
+    memoryIsDefault = (flags and MemoryIsDefaultBit) != 0'u32
     # The bit promises the u64 after the word: a frame that sets it and
     # ends here is malformed, not a request without a hint.
     if (flags and ExpectedMemoryBit) != 0'u32:
@@ -1357,6 +1385,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
     recordRequester: recordRequester,
     expectedMemory: expectedMemory,
     stateDependentPeak: stateDependentPeak,
+    memoryIsDefault: memoryIsDefault,
     sessionId: sessionId(id),
     label: label,
     commandStatsId: commandStatsId,
@@ -1442,8 +1471,11 @@ proc encodeRequestSubLease*(msg: RequestSubLeaseMessage): string =
     # The flags word (`FreeMemoryClampMinor`), only when a bit is set: a
     # daemon below that minor refuses trailing bytes, so a client sets a
     # bit only for a daemon at it.
-    if msg.memoryClampable:
-      w.writeU32(SubLeaseMemoryClampBit)
+    var flags = 0'u32
+    if msg.memoryClampable: flags = flags or SubLeaseMemoryClampBit
+    if msg.memorySized: flags = flags or SubLeaseSizedBit
+    if flags != 0'u32:
+      w.writeU32(flags)
   w.data
 
 proc decodeRequestSubLease*(payload: string;
@@ -1475,6 +1507,9 @@ proc decodeRequestSubLease*(payload: string;
     if not r.readU32(flags): return false
     if (flags and not KnownSubLeaseFlags) != 0'u32: return false
     decoded.memoryClampable = (flags and SubLeaseMemoryClampBit) != 0'u32
+    decoded.memorySized = (flags and SubLeaseSizedBit) != 0'u32
+    # "Wait for this much" and "never wait for memory" at once.
+    if decoded.memoryClampable and decoded.memorySized: return false
   if r.remaining != 0: return false
   decoded.sessionId = sessionId(sessionRaw)
   decoded.parentLeaseId = leaseId(parentRaw)
@@ -1495,6 +1530,7 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
   var anyRecord = false
   var anyExpected = false
   var anyStateDependent = false
+  var anyDefault = false
   for candidate in msg.candidates:
     if candidate.width.present:
       anyRange = true
@@ -1504,10 +1540,12 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       anyExpected = true
     if candidate.stateDependentPeak:
       anyStateDependent = true
+    if candidate.memoryIsDefault:
+      anyDefault = true
   # The requester flags block (`DaemonRunMinor`) follows the width block,
   # which is then written too; the expected-peak block (`ExpectedMemoryMinor`)
   # follows the flags block, which is then written too.
-  let anyFlags = anyRecord or anyExpected or anyStateDependent
+  let anyFlags = anyRecord or anyExpected or anyStateDependent or anyDefault
   if anyRange or anyFlags:
     w.writeU32(uint32(msg.candidates.len))
     for candidate in msg.candidates:
@@ -1525,6 +1563,7 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       if candidate.recordRequester: flags = flags or RequesterRecordBit
       if candidate.expectedMemory.present: flags = flags or ExpectedMemoryBit
       if candidate.stateDependentPeak: flags = flags or StateDependentPeakBit
+      if candidate.memoryIsDefault: flags = flags or MemoryIsDefaultBit
       w.writeU32(flags)
   if anyExpected:
     w.writeU32(uint32(msg.candidates.len))
@@ -1565,6 +1604,7 @@ proc decodeCandidateOffer*(payload: string;
       candidates[i].recordRequester = (flags and RequesterRecordBit) != 0'u32
       candidates[i].stateDependentPeak =
         (flags and StateDependentPeakBit) != 0'u32
+      candidates[i].memoryIsDefault = (flags and MemoryIsDefaultBit) != 0'u32
       if (flags and ExpectedMemoryBit) != 0'u32:
         candidates[i].expectedMemory.present = true
         anyExpected = true

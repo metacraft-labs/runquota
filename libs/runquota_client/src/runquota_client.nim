@@ -132,6 +132,16 @@ proc withStateDependentPeak*(request: ResourceRequest): ResourceRequest =
   result = request
   result.stateDependentPeak = true
 
+proc withDefaultMemory*(request: ResourceRequest): ResourceRequest =
+  ## Says the request's memory is the client's BUILT-IN DEFAULT, a figure
+  ## its caller did not choose (`MemoryIsDefaultBit`). Admission reserves it
+  ## as before. A build started inside the lease then does not hold its
+  ## actions to that figure, which would run them one at a time for no
+  ## reason. A caller that states a figure must not say this. Dropped for a
+  ## daemon below ``SizedSubLeaseMinor`` (``supportsSizedSubLeases``).
+  result = request
+  result.memoryIsDefault = true
+
 proc withRequesterRecord*(request: ResourceRequest): ResourceRequest =
   ## Ask that, from the grant on, the daemon's lease file name THIS PROCESS
   ## as the lease's running child (`RequesterRecordBit`), so that a daemon
@@ -1241,6 +1251,13 @@ proc supportsStateDependentPeak*(client: RunQuotaClient): bool =
   ## ``StateDependentPeakMinor`` or later. Below it the bit is not sent.
   client.capabilities.protocolMinor >= StateDependentPeakMinor
 
+proc supportsSizedSubLeases*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a sized sub-lease (``offerSubLease``,
+  ## ``memorySized``) and a request's default-memory bit
+  ## (``withDefaultMemory``): its `HelloOk` reported ``SizedSubLeaseMinor``
+  ## or later. Below it neither is sent.
+  client.capabilities.protocolMinor >= SizedSubLeaseMinor
+
 proc expectedForDaemon(client: RunQuotaClient;
                        expected: ExpectedMemory): ExpectedMemory =
   ## The expected peak as this daemon may be sent it: unchanged at
@@ -1572,7 +1589,9 @@ proc requestLease*(session: var RunQuotaSession;
     # An older daemon refuses the whole request over a requester flag it
       # does not know, so the bit goes only where it is read.
     stateDependentPeak: request.stateDependentPeak and
-      session.client[].supportsStateDependentPeak()
+      session.client[].supportsStateDependentPeak(),
+    memoryIsDefault: request.memoryIsDefault and
+      session.client[].supportsSizedSubLeases()
   )
   var validDenial = false
   try:
@@ -1626,7 +1645,8 @@ proc toCandidate*(clientCandidateId: uint64;
     width: request.width,
     recordRequester: request.recordRequester,
     expectedMemory: request.expectedMemory,
-    stateDependentPeak: request.stateDependentPeak
+    stateDependentPeak: request.stateDependentPeak,
+    memoryIsDefault: request.memoryIsDefault
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1647,6 +1667,8 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
       entry.expectedMemory)
     entry.stateDependentPeak = entry.stateDependentPeak and
       session.client[].supportsStateDependentPeak()
+    entry.memoryIsDefault = entry.memoryIsDefault and
+      session.client[].supportsSizedSubLeases()
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))
@@ -2245,7 +2267,8 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
                     label, commandStatsId: string;
                     cpuMin, cpuPreferred: MilliCpu;
                     memory: Bytes;
-                    memoryClampable = false): seq[OfferedLease] =
+                    memoryClampable = false;
+                    memorySized = false): seq[OfferedLease] =
   ## Ask for a sub-lease of `parent` with a CPU range WITHOUT waiting: the
   ## daemon's decision batch as it answers, which holds one decision for
   ## `clientCandidateId` -- granted, queued or denied -- exactly as
@@ -2265,6 +2288,21 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
   ## free memory instead of queueing or denying it (`subLeaseMemory`). It
   ## is sent only to a daemon at `FreeMemoryClampMinor` or above; to an
   ## older one the request goes unmarked.
+  ##
+  ## `memorySized` is a build engine's request: `memory` is what the action
+  ## declares (0 for nothing), and the daemon holds the larger of it and
+  ## the command's learned figure against the parent, up to all of the
+  ## parent's memory, when the parent's own memory is a figure somebody
+  ## chose (`SubLeaseSizedBit`). When the figure is above the parent's
+  ## memory, the decision's diagnostic says so, with a grant as well. To a
+  ## daemon below `SizedSubLeaseMinor` the request goes with 0 bytes. It
+  ## cannot be combined with `memoryClampable`.
+  if memorySized and memoryClampable:
+    session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
+      "a sub-lease's memory cannot be both sized and clampable")
+    raise newException(RunQuotaClientError,
+      session.client[].lastDiagnostic.message)
+  let sized = memorySized and session.client[].supportsSizedSubLeases()
   if not session.active:
     session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
       "session is not active")
@@ -2290,7 +2328,8 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
     commandStatsId: commandStatsId,
     cpuMinMilli: cpuMin.value,
     cpuPreferredMilli: cpuPreferred.value,
-    memoryBytes: memory.value,
+    memoryBytes: if memorySized and not sized: 0'u64 else: memory.value,
+    memorySized: sized,
     memoryClampable: memoryClampable and
       session.client[].supportsFreeMemoryClamp())
   let requestId = session.client[].requestFrame(rqRequestSubLease,
@@ -2304,7 +2343,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
                              memory: Bytes;
                              pollMillis = 50; maxPolls = 0;
                              whileQueued: QueuedWaitHook = nil;
-                             memoryClampable = false): RunQuotaLease =
+                             memoryClampable = false;
+                             memorySized = false): RunQuotaLease =
   ## Ask for a sub-lease of `parent` with a CPU range, waiting while the
   ## parent's other sub-leases hold what it needs. The grant's
   ## `resources.cpu` is the width the daemon fitted into the range.
@@ -2315,7 +2355,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
   ## `diagDenied` means the request can never fit the parent.
   let candidateId = session.client[].nextRequestId + 1'u64
   let decisions = session.offerSubLease(parent, candidateId, label,
-    commandStatsId, cpuMin, cpuPreferred, memory, memoryClampable)
+    commandStatsId, cpuMin, cpuPreferred, memory, memoryClampable,
+    memorySized)
   var queued = false
   for decision in decisions:
     if decision.clientCandidateId == candidateId:

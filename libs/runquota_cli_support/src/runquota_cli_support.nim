@@ -1179,6 +1179,8 @@ proc runDebugAcquire(args: seq[string]): int =
   var session = client.registerSession("runquota acquire", versionString(),
     project, entryPoint)
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
+  if not memoryGiven:
+    request = request.withDefaultMemory()
   if machineId.len > 0:
     request = request.forMachine(machineId)
   if ioClassDeclared:

@@ -138,7 +138,8 @@ suite "state-dependent peak on the wire":
     check not decodeLeaseRequest(plain & trailing.data, decoded)
     check not decodeLeaseRequest(plain & marked.data & "\x00", decoded)
     # The bits above it are still reserved.
-    for reserved in [8'u32, 16'u32, 0x8000_0000'u32]:
+    # (8 is `MemoryIsDefaultBit` since `SizedSubLeaseMinor`.)
+    for reserved in [16'u32, 32'u32, 0x8000_0000'u32]:
       var bad = writer()
       bad.fixedWidth(2000'u32)
       bad.writeU32(reserved or StateDependentPeakBit)

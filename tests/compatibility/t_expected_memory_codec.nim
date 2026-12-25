@@ -136,8 +136,9 @@ suite "expected peak on the wire":
     unannounced.writeU64(5'u64)
     check not decodeLeaseRequest(plain & unannounced.data, decoded)
     # Every other bit is still reserved and refused.
-    # (4 is `StateDependentPeakBit` since `StateDependentPeakMinor`.)
-    for reserved in [8'u32, 16'u32, 0x8000_0000'u32]:
+    # (4 is `StateDependentPeakBit` since `StateDependentPeakMinor`, 8 is
+    # `MemoryIsDefaultBit` since `SizedSubLeaseMinor`.)
+    for reserved in [16'u32, 32'u32, 0x8000_0000'u32]:
       var bad = writer()
       bad.fixedWidth(2000'u32)
       bad.writeU32(reserved or ExpectedMemoryBit)
@@ -250,5 +251,5 @@ suite "expected peak on the wire":
       plain & blocks([0'u32, 0'u32]) & expected([0'u64, 0'u64]), decoded)
     # A reserved bit in a candidate's word.
     check not decodeCandidateOffer(
-      plain & blocks([0'u32, ExpectedMemoryBit or 8'u32]) &
+      plain & blocks([0'u32, ExpectedMemoryBit or 16'u32]) &
         expected([0'u64, 7'u64]), decoded)

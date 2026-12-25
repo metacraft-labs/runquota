@@ -1664,6 +1664,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         milliCpu(uint32(preferred) * 1000'u32), resizable = true)
     if perSlot:
       request = request.withMemoryPerSlot(bytes(DefaultMemoryPerSlot))
+    if not options.memoryGiven:
+      request = request.withDefaultMemory()
     request.commandStatsId = statsKey
     let memoryText =
       if perSlot: formatBinaryBytes(DefaultMemoryPerSlot) & " per slot"
@@ -1694,6 +1696,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     var request = resourceRequest(label,
       milliCpu(uint32(width) * 1000'u32),
       bytes(options.hostMemoryFor(width)))
+    if not options.memoryGiven:
+      request = request.withDefaultMemory()
     request.commandStatsId = statsKey
     try:
       lease = session.requestLeaseWaiting(request,

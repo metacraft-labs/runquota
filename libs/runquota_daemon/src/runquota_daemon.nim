@@ -3302,6 +3302,15 @@ proc purposeName(purpose: LeasePurpose): string =
   of leasePurposeWork: "work"
   of leasePurposeBenchmark: "benchmark"
 
+proc queuedDiagnostic(lease: LeaseRow): Diagnostic =
+  ## Why a request waits, with the sentence about a sized sub-lease larger
+  ## than its parent when there is one.
+  result = lease.queueDiagnostic
+  if lease.subLargerThanParent.len > 0:
+    if result.detail.len > 0:
+      result.detail.add "; "
+    result.detail.add lease.subLargerThanParent
+
 proc leaseDecision(lease: LeaseRow; kind: LeaseDecisionKind;
                    diagnostic = okDiagnostic()): LeaseDecision =
   LeaseDecision(
@@ -3309,7 +3318,12 @@ proc leaseDecision(lease: LeaseRow; kind: LeaseDecisionKind;
     leaseId: lease.id,
     kind: kind,
     resources: lease.resources,
-    diagnostic: if kind == leaseDecisionQueued: lease.queueDiagnostic else: diagnostic,
+    diagnostic:
+    if kind == leaseDecisionQueued: lease.queuedDiagnostic
+      elif kind == leaseDecisionGranted and lease.subLargerThanParent.len > 0:
+        # Said with the grant, for the engine to print: code `ok`.
+        diagnostic(diagOk, lease.subLargerThanParent)
+      else: diagnostic,
     reclaimed: kind == leaseDecisionGranted and lease.reclaimed,
     memoryCap:
     if kind == leaseDecisionGranted: lease.memoryCap
@@ -4178,6 +4192,12 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # the client reported (`watchedChildProcessId`).
       "\"foreign_pid_namespace\":" & $lease.foreignPidNamespace & "," &
       "\"parent_lease_id\":" & $lease.parentLeaseId & "," &
+      # A BUILD ENGINE'S SUB-LEASE and the figure it is judged by (0 when
+      # the action has none); what it holds is `resources.memory_bytes`.
+      "\"memory_sized\":" & $lease.subMemorySized & "," &
+      "\"sized_memory_bytes\":" & $lease.subSizedBytes & "," &
+      # Whether sized sub-leases of THIS lease are held to its memory.
+      "\"memory_is_figure\":" & $lease.memoryIsFigure & "," &
       # RECHARGED FROM THE LEASE FILE: a lease of an earlier daemon run whose
       # child was still recorded as running; no session of this run holds it.
       "\"recharged\":" & $lease.recharged & "," &
@@ -5975,6 +5995,19 @@ proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
   lease.growWantedMilli = lease.cpuPreferredMilli
   daemon.leases[id] = lease
 
+proc learnedMemoryBytes(daemon: RunQuotaDaemon; sessionId: SessionId;
+                        commandStatsId: string): uint64 =
+  ## The learned admission figure of a command in the session's scope, 0
+  ## when it has none. THE ONE PLACE admission reads that figure, for a
+  ## host lease and a sized sub-lease alike (`effectiveResources`), so what
+  ## the figure is keyed by can change here without touching the rule.
+  if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
+    let scope = daemon.sessions[sessionId.value].sessionScope()
+    let key = estimateTableKey(scope, commandStatsId)
+    if daemon.estimates.hasKey(key):
+      return daemon.estimates[key].conservativeMemoryBytes
+  0'u64
+
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
                         estimate: ClientEstimate; expected: ExpectedMemory;
@@ -6026,12 +6059,7 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
       result.memory = bytes(expected.bytes)
       expectedApplied = true
     return
-  var learned = 0'u64
-  if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
-    let scope = daemon.sessions[sessionId.value].sessionScope()
-    let key = estimateTableKey(scope, commandStatsId)
-    if daemon.estimates.hasKey(key):
-      learned = daemon.estimates[key].conservativeMemoryBytes
+  var learned = daemon.learnedMemoryBytes(sessionId, commandStatsId)
   if learned == 0'u64:
     return
   block:
@@ -6059,6 +6087,20 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   var applied = false
   daemon.effectiveResources(sessionId, commandStatsId, requested, estimate,
     ExpectedMemory(), applied)
+
+proc memoryIsRealFigure(context: ConnectionContext; isDefault: bool;
+                        requested, effective: ResourceVector;
+                        estimate: ClientEstimate;
+                        expected: ExpectedMemory): bool =
+  ## Whether a host lease's memory is a figure its sized sub-leases are held
+  ## to (`LeaseRow.memoryIsFigure`): the daemon raised it to the command's
+  ## learned figure, or the client stated it. A client below
+  ## `SizedSubLeaseMinor` cannot say that its memory is a default, so
+  ## nothing it sends counts as stated.
+  let sentHint = estimate.supplied or expected.present
+  if not sentHint and effective.memory.value > requested.memory.value:
+    return true
+  context.clientMinor >= SizedSubLeaseMinor and (sentHint or not isDefault)
 
 proc recordExpectedMemory(daemon: var RunQuotaDaemon; id: uint64;
                           expected: ExpectedMemory; applied: bool) =
@@ -7734,20 +7776,76 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
   # without it a request larger than its parent would be queued here and
   # then never fit (`subLeaseFit`) until its parent ended. Change the two
   # together.
-  if not msg.memoryClampable and
+  # A SIZED request is never denied for memory either: it is limited to the
+  # parent's whole memory at the grant (`sizedMemory`).
+  if not msg.memoryClampable and not msg.memorySized and
       msg.memoryBytes > parent.resources.memory.value:
     return "sub-lease exceeds its parent's memory: lease " &
       $msg.parentLeaseId.value & " (requested " & humanBytes(msg.memoryBytes) &
       ", parent " & humanBytes(parent.resources.memory.value) & ")"
   ""
 
+proc sizedMemory(parent, lease: LeaseRow): uint64 =
+  ## What a sized sub-lease holds of `parent`: its figure, or all of the
+  ## parent's memory when that is less, and nothing when the parent's memory
+  ## is only a default nobody chose.
+  if parent.memoryIsFigure: min(lease.subSizedBytes,
+      parent.resources.memory.value)
+  else: 0'u64
+
+proc subLeaseMemoryNow(parent, lease: LeaseRow): uint64 =
+  ## The memory a queued sub-lease needs of `parent` if it is granted now.
+  ##
+  ## CLAMPABLE MEMORY is lowered to what the parent has free NOW, 0
+  ## included, so it always fits and the request waits only for CPU: memory
+  ## caps are advisory, and a parent's declaration (a plain `run`'s 128 MiB
+  ## nobody chose) must not serialise its children. A request still waiting
+  ## for CPU is clamped again, against what is free when it is granted.
+  ## `subLeaseRefusal` relies on this clamp: it does not deny clampable
+  ## memory larger than the parent, so removing or narrowing the clamp here
+  ## leaves such requests queued until their parent ends. Change the two
+  ## together. The same holds for `sizedMemory`.
+  if lease.subMemorySized: parent.sizedMemory(lease)
+  elif lease.subMemoryClampable:
+    min(lease.resources.memory.value, parent.subLeaseFreeMemory())
+  else: lease.resources.memory.value
+
+proc sizedNote(parent, lease: LeaseRow): string =
+  ## Why a sized sub-lease runs beside no other that holds memory, "" when
+  ## its figure fits its parent.
+  if lease.subMemorySized and parent.memoryIsFigure and
+      lease.subSizedBytes > parent.resources.memory.value:
+    lease.label & " is expected to need " & humanBytes(lease.subSizedBytes) &
+      ", more than the " & humanBytes(parent.resources.memory.value) &
+      " of parent lease " & $parent.id.value & ": it takes all of it, so it " &
+      "runs beside no other action that holds memory. Start the parent " &
+      "with more memory to avoid this"
+  else: ""
+
+type SubLeaseQueueState = object
+  ## What the requests of one parent already looked at leave to later ones.
+  blocked: bool
+    ## The first waiting request waits for CPU, so nothing passes it.
+  waitsForMemory: bool
+    ## It waits for memory alone: a request that holds none may pass.
+  keptCpuMilli: uint32
+    ## Its minimum width, which a passing request must leave free.
+
 proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
   ## Grant what fits of the queued sub-leases, against their parents only.
   ##
-  ## IN ARRIVAL ORDER PER PARENT, WITHOUT BACKFILL: once one sub-lease of a
-  ## parent does not fit, later ones of the same parent wait behind it, so a
-  ## wide request is not starved by a stream of narrow ones. Parents are
-  ## independent of each other and of the host queue.
+  ## IN ARRIVAL ORDER PER PARENT, so a wide request is not starved by a
+  ## stream of narrow ones. Parents are independent of each other and of the
+  ## host queue.
+  ##
+  ## ONE EXCEPTION. While the first waiting request of a parent has its
+  ## minimum CPU free and waits only for MEMORY, a later one may pass it if
+  ## it holds no memory (a clampable one then gets 0 bytes) and leaves that
+  ## minimum CPU free. It takes nothing the first one waits for, so the
+  ## first is granted as soon as the memory is back, however many pass. Only
+  ## the FIRST one's minimum is kept: the next has the same protection once
+  ## it is first. A request that would hold memory never passes, and nothing
+  ## passes a first request that also waits for CPU.
   ##
   ## A queued sub-lease whose parent has stopped holding its reservation is
   ## DENIED, delivered on its session's next `GrantNext`: what it waits for
@@ -7759,7 +7857,7 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
   if queued.len == 0:
     return
   queued.sort()
-  var blockedParents: seq[uint64] = @[]
+  var queues = initTable[uint64, SubLeaseQueueState]()
   for (_, id) in queued:
     var lease = daemon.leases[id]
     let parentId = lease.parentLeaseId
@@ -7779,34 +7877,48 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
       daemon.admission.noteRejected(rejectWaitLimit)
       daemon.removeLeaseFromTable(id)
       continue
-    if parentId in blockedParents:
+    let parent = daemon.leases[parentId]
+    let note = parent.sizedNote(lease)
+    if note != lease.subLargerThanParent:
+      lease.subLargerThanParent = note
+      daemon.leases[id] = lease
+    var state = queues.getOrDefault(parentId)
+    if state.blocked:
       continue
-    # CLAMPABLE MEMORY is lowered to what the parent has free NOW, 0
-    # included, so it always fits and the request waits only for CPU: memory
-    # caps are advisory, and a parent's declaration (a plain `run`'s 128 MiB
-    # nobody chose) must not serialise its children. Lowered on a copy, and
-    # kept only with the grant: a request still waiting for CPU is clamped
-    # again, against what is free when it is granted.
-    # `subLeaseRefusal` relies on this clamp: it does not deny clampable
-    # memory larger than the parent, so removing or narrowing the clamp
-    # here leaves such requests queued until their parent ends. Change the
-    # two together.
-    let memory =
+    var memory = parent.subLeaseMemoryNow(lease)
+    var preferred = lease.resources.cpu.value
+    let minimum = lease.subCpuMinMilli
+    if state.waitsForMemory:
       if lease.subMemoryClampable:
-        min(lease.resources.memory.value,
-            daemon.leases[parentId].subLeaseFreeMemory())
-      else: lease.resources.memory.value
-    let width = daemon.leases[parentId].subLeaseFit(lease.subCpuMinMilli,
-      lease.resources.cpu.value, memory)
+        memory = 0'u64
+      let free = parent.subLeaseFit(1'u32, high(uint32), 0'u64)
+      let spare = if free > state.keptCpuMilli: free - state.keptCpuMilli
+                  else: 0'u32
+      if memory > 0'u64 or minimum > spare:
+        continue
+      preferred = min(preferred, spare)
+    let width = parent.subLeaseFit(minimum, preferred, memory)
     if width == 0'u32:
-      blockedParents.add(parentId)
+      # `memory` is above what is free, or the minimum width is. Only the
+      # first waiting request reaches this: a later one was sent on above.
+      let cpuFits = parent.subLeaseFit(minimum, preferred, 0'u64) > 0'u32
+      state.waitsForMemory = cpuFits
+      state.blocked = not cpuFits
+      state.keptCpuMilli = minimum
+      queues[parentId] = state
+      let what =
+        if cpuFits: "the parent's other sub-leases hold the memory this one needs"
+        else: "the parent's other sub-leases hold what this one needs"
       lease.queueDiagnostic = diagnostic(diagDenied,
         "waiting for the parent lease's capacity",
-        "the parent's other sub-leases hold what this one needs")
+        what)
       daemon.leases[id] = lease
       continue
     lease.resources.cpu = milliCpu(width)
     lease.resources.memory = bytes(memory)
+    if lease.subMemorySized:
+      # It is a parent with a real figure only if it holds one itself.
+      lease.memoryIsFigure = memory > 0'u64
     daemon.leases[id] = lease
     daemon.grantQueuedLease(id, false)
     result.add(id)
@@ -10260,6 +10372,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemon.leases[queued.id.value].stateDependentPeak = msg.stateDependentPeak
     daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
       expectedApplied)
+    daemon.leases[queued.id.value].memoryIsFigure = context.memoryIsRealFigure(
+      msg.memoryIsDefault, perSlotRequested(msg.resources, width), effective,
+      msg.estimate, msg.expectedMemory)
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
     # never runs out and it never takes the gate's timer (`gateTimerDue`).
@@ -10364,7 +10479,21 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         requestedAtUnixMillis: unixMillisNow(),
         parentLeaseId: parentId,
         subCpuMinMilli: msg.cpuMinMilli,
-        subMemoryClampable: msg.memoryClampable)
+        subMemoryClampable: msg.memoryClampable,
+        subMemorySized: msg.memorySized,
+        subSizedBytes:
+        if msg.memorySized:
+          # ONE RULE WITH HOST LEASES: what the action declares is a
+          # reservation, which only the learned figure may raise. This
+          # message carries no estimate and no expected peak, whose
+          # smaller figure would win.
+          daemon.effectiveResources(msg.sessionId, msg.commandStatsId,
+            resources, ClientEstimate()).memory.value
+        else: 0'u64,
+        # Any memory a sub-lease asks for was asked for by name: without
+          # `--mem` a client under a parent sends 0.
+        memoryIsFigure: not msg.memorySized and msg.memoryBytes > 0'u64 and
+        context.clientMinor >= SizedSubLeaseMinor)
       discard daemon.tryPromoteQueued(
         defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
       var row = daemon.leases[id.value]
@@ -10645,6 +10774,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.stateDependentPeak
         daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
           expectedApplied)
+        daemon.leases[lease.id.value].memoryIsFigure =
+          context.memoryIsRealFigure(candidate.memoryIsDefault,
+            perSlotRequested(candidate.resources, width), effective,
+            candidate.estimate, candidate.expectedMemory)
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)
     for id in offeredIds:

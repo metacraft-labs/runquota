@@ -434,6 +434,37 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   and say `the daemon speaks protocol minor N, which predates sub-leases`
   and `upgrade runquotad to protocol minor 5 or later`. An ordinary lease
   there would wait behind the reservation the parent already holds.
+- **A build engine inside a lease** (`runquota run --width 4 --mem 8GiB --
+  repro build`) asks for one *sized* sub-lease per action, and the memory you
+  give the outer command then limits how many of them run together:
+  - An action holds the larger of the memory it declares and the memory the
+    daemon has learned its command to need. It waits until the parent has
+    that much free. With neither figure it holds none and waits only for
+    width.
+  - An action expected to need more than the whole parent has is neither
+    refused nor sent to the host: it takes all of the parent's memory and
+    runs beside no other action that holds memory. The build says so once,
+    with both figures. Give the outer command more memory to avoid it.
+  - This applies only when somebody chose the parent's memory: you gave
+    `--mem` or `--expect-mem`, or the daemon raised it to what it has learned
+    of the command. Under a plain `runquota run --width 4 -- repro build`
+    actions hold no memory and only the width limits them.
+  - **A restart of the daemon ends this for leases that are already
+    running.** The daemon keeps charging such a lease to the host, but it no
+    longer knows whether somebody chose its memory. Actions started under it
+    after the restart hold no memory, whatever `--mem` it was given, and more
+    of them may run at once than its memory allows. A command started after
+    the restart is limited as usual.
+  - So size the outer command for the actions that should run together, not
+    for the largest one alone.
+  - While the first waiting action waits only for memory, a later one that
+    holds none may start before it, as long as it leaves the first one's
+    minimum width free.
+  - It needs a client and a daemon at protocol minor 38. With an older one of
+    either, actions hold no memory. `runquota leases --json` shows for each
+    lease whether it is sized (`memory_sized`), the figure it is judged by
+    (`sized_memory_bytes`) and whether its own memory is a figure somebody
+    chose (`memory_is_figure`).
 - `--expect-mem` is not sent for a sub-lease: its memory is the parent's,
   which the host already charged. With `--verbose`, `run` says
   `--expect-mem not sent: the lease is a sub-lease of parent lease ...`.

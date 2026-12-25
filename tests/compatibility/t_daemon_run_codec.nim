@@ -135,7 +135,7 @@ suite "daemon run on the wire":
     check decoded.parentRunId == 0xAABB'u64
     # A reserved bit is refused, as is a truncated word or a byte after it.
     var reserved = writer()
-    reserved.writeU32(SubLeaseMemoryClampBit or 2'u32)
+    reserved.writeU32(SubLeaseMemoryClampBit or 4'u32)
     check not decodeRequestSubLease(plain & reserved.data, decoded)
     check not decodeRequestSubLease(wire[0 ..< wire.len - 1], decoded)
     check not decodeRequestSubLease(wire & "\0", decoded)
@@ -163,7 +163,7 @@ suite "daemon run on the wire":
       decoded.width.preferredMilli == 2000'u32
     # A reserved bit is refused, as is a truncated word.
     var reserved = wire
-    reserved[^4] = char(9) # bit 3: still reserved (bit 1 is
+    reserved[^4] = char(17) # bit 4: still reserved (bit 1 is
                             # ExpectedMemoryBit, bit 2 StateDependentPeakBit)
     check not decodeLeaseRequest(reserved, decoded)
     check not decodeLeaseRequest(wire[0 .. ^2], decoded)

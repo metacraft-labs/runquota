@@ -432,6 +432,9 @@ type
       ## learned memory cap (`StateDependentPeakMinor`; see
       ## `StateDependentPeakBit`). A bit of the requester flags word, which is
       ## then always written; no bytes follow it.
+    memoryIsDefault*: bool
+      ## ``resources.memory`` is the client's built-in default, not a figure
+      ## its caller chose (`SizedSubLeaseMinor`; see `MemoryIsDefaultBit`).
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -469,6 +472,11 @@ type
       ## (`FreeMemoryClampMinor`, `SubLeaseMemoryClampBit`). Carried in a
       ## trailing flags word after ``parentRunId``, written only when set
       ## (and so only with ``sendParentRunId``).
+    memorySized*: bool
+      ## ``memoryBytes`` is what a build action declares, and the sub-lease
+      ## holds memory inside its parent (`SizedSubLeaseMinor`,
+      ## `SubLeaseSizedBit`). Carried in the same flags word; never set
+      ## together with ``memoryClampable``.
 
   LeaseCandidate* = object
     clientCandidateId*: uint64
@@ -493,6 +501,8 @@ type
     stateDependentPeak*: bool
       ## As `LeaseRequestMessage.stateDependentPeak`: its bit in the
       ## candidate's requester flags word, and nothing else.
+    memoryIsDefault*: bool
+      ## As `LeaseRequestMessage.memoryIsDefault`.
 
   CandidateOfferMessage* = object
     sessionId*: SessionId

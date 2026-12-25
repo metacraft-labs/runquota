@@ -644,6 +644,25 @@ type
       ## (`SubLeaseMemoryClampBit`): its `resources.memory` holds what was
       ## asked until the grant, which lowers it to the parent's free memory
       ## then, 0 included. Such a sub-lease never waits for memory.
+    subMemorySized*: bool
+      ## A build engine's sub-lease (`SubLeaseSizedBit`): it holds
+      ## `subSizedBytes` of its parent, or all the parent has when that is
+      ## less, and waits until that much is free.
+    subSizedBytes*: uint64
+      ## A sized sub-lease's figure: the larger of what the action declared
+      ## and what the daemon learned of its command. Fixed at the request;
+      ## the limit to the parent's memory is applied at the grant.
+    subLargerThanParent*: string
+      ## For a sized sub-lease whose figure is above its parent's memory: the
+      ## sentence that says so, sent with its decision. Empty otherwise.
+    memoryIsFigure*: bool
+      ## Whether this lease's memory is a REAL FIGURE, so that sized
+      ## sub-leases of it are held to it: its request stated it, or the
+      ## daemon raised it to a learned figure, and for a sized sub-lease,
+      ## it was granted more than 0. False for a client's built-in default,
+      ## for a client that cannot say which it is (below
+      ## `SizedSubLeaseMinor`), and for a lease recharged after a restart,
+      ## whose record does not say.
     subHeldCpuMilli*: uint32
     subHeldMemoryBytes*: uint64
       ## What this lease's granted sub-leases hold of it. Maintained on the
