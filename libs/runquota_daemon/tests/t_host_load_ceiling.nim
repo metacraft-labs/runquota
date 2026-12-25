@@ -28,6 +28,10 @@
 ##    Mutation: applying the ceiling to `promoteQueuedSubLeases`.
 ## 5. NO LEASE IS WIDENED above the ceiling, and it is widened below it.
 ##    Mutation: dropping the check from `widenIntoFreeSlots`.
+##    A RECLAIMED GRANT WAITS TOO: a request that fits only the CPU a
+##    running lease's tail is predicted to leave free is held above the
+##    ceiling and granted, reclaimed, below it. Mutation: applying the
+##    ceiling to requests that fit the ledger only.
 ## 6. `"off"` APPLIES NOTHING, AND AN UNREADABLE LOAD HOLDS NOTHING (and is
 ##    reported unavailable, with the reason).
 ## 7. COST: a pass with nothing to grant reads no load, and the load is
@@ -306,6 +310,44 @@ suite "the host-load ceiling holds every new host lease":
     discard daemon.tryPromoteQueued()
     check daemon.leases[id].cpuTargetMilli == 4000'u32
     check not daemon.hostLoad.holding
+
+  test "a reclaimed grant waits above the ceiling":
+    var (daemon, root) = testDaemon("reclaim")
+    writePressure(root, 0.0)
+    writeLoad(root, below)
+    writeAtomic(root / "busy", "0\n")
+    daemon.config.predictiveAdmission = true
+    daemon.config.admissionHorizonMillis = 1_000'i64
+    daemon.config.hostBusyFile = root / "busy"
+    let s = daemon.session(1, "a")
+    # The whole ledger, held by a lease that says it now needs one CPU.
+    let wide = daemon.ask(s, 8000)
+    check daemon.granted(wide)
+    var row = daemon.leases[wide]
+    row.plan = @[LeasePlanPhase(cpuMilli: 1000, expectedMillis: 0)]
+    row.planDeclaredAtMillis = monoMillis()
+    daemon.leases[wide] = row
+    writeLoad(root, above)
+    daemon.reread()
+    let tail = daemon.ask(s, 1000)
+    row = daemon.leases[tail]
+    row.acceptsReclaimed = true
+    daemon.leases[tail] = row
+    for _ in 1 .. 3:
+      daemon.reread()
+      discard daemon.tryPromoteQueued()
+      check not daemon.granted(tail)
+      check tail in daemon.loadHeldIds
+      check daemon.diagnosticOf(tail) == hostLoadDiagnostic(above)
+    check daemon.reclaimedGranted == 0
+    # THE CONTROL: only the ceiling held it. Below the limit the same
+    # request, with the ledger still full, is granted into the tail.
+    writeLoad(root, below)
+    daemon.reread()
+    discard daemon.tryPromoteQueued()
+    check daemon.granted(tail)
+    check daemon.leases[tail].reclaimed
+    check daemon.reclaimedGranted == 1
 
   test "\"off\" applies no ceiling, and an unreadable load holds nothing":
     var (offDaemon, offRoot) = testDaemon("off", limit = LoadLimitOff)
