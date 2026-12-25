@@ -5044,6 +5044,9 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
     ",\"deferring_since_unix_millis\":" &
       optMillis(status.deferringSinceUnixMillis) &
     ",\"forced_after_deferral\":" & $status.forcedAfterDeferral &
+    # Counter rows that could not be parsed are left out of the counts and
+    # counted here, never read as 0.
+    ",\"unshipped_pruned_unparsed\":" & $status.unshippedPrunedUnparsed &
     # Counters that could not be read are unknown, not zero: null, with why.
     (if status.unshippedPrunedFailure.len > 0:
       ",\"unshipped_pruned\":null,\"unshipped_pruned_error\":" &

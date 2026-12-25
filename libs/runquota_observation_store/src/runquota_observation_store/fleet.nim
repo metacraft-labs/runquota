@@ -101,7 +101,11 @@ type
     remaining*: bool
     artifacts*: seq[FleetArtifact]
     unshippedPruned*: seq[(string, int64)]
-      ## Per table, as of this export, in table order.
+      ## Per table, as of this export, in table order: the counters read at
+      ## the export's start plus what this export counted.
+    unshippedPrunedUnparsed*: int
+      ## Counter rows that could not be parsed at the export's start, and so
+      ## are missing from ``unshippedPruned``.
 
   FleetStatus* = object
     ok*: bool
@@ -120,6 +124,9 @@ type
     unshippedPrunedFailure*: string
       ## "" when the counters were read; else why not, and
       ## ``unshippedPruned`` is then empty because it is unknown, not zero.
+    unshippedPrunedUnparsed*: int
+      ## Counter rows that could not be parsed and are not in
+      ## ``unshippedPruned``: the counters shown are then a lower bound.
     deferringSinceUnixMillis*: Option[int64]
       ## When the daemon began deferring exports because a lease was live
       ## (`deferExport`); none when it is not deferring.
@@ -314,10 +321,12 @@ proc ensureExtensionJournalTriggers*(store: ObservationStore): bool =
 # Status
 # ---------------------------------------------------------------------------
 
-proc readUnshippedPruned(path: string;
-                         counters: var seq[(string, int64)]): string =
+proc readUnshippedPruned(path: string; counters: var seq[(string, int64)];
+                         unparsed: var int): string =
   ## The pruned-before-export counters into ``counters``. "" when read, else
-  ## why not: a failed read is not "nothing pruned".
+  ## why not: a failed read is not "nothing pruned". A row whose table name
+  ## or count cannot be parsed is left out and COUNTED in ``unparsed``, never
+  ## read as a count of 0.
   let outcome = runSqlite(path,
     "select hex(table_name) || '|' || row_count from fleet_unshipped_pruned " &
     "order by table_name;")
@@ -325,8 +334,12 @@ proc readUnshippedPruned(path: string;
     return outcome.error.strip()
   for line in outcome.lines:
     let parts = line.split('|')
-    if parts.len == 2:
-      counters.add((hexText(parts[0]), optInt(parts[1]).get(0)))
+    let name = if parts.len == 2: hexText(parts[0]) else: ""
+    let count = if parts.len == 2: optInt(parts[1]) else: none(int64)
+    if name.len == 0 or count.isNone:
+      inc unparsed
+      continue
+    counters.add((name, count.get))
   ""
 
 proc fleetStatus*(store: ObservationStore): FleetStatus =
@@ -351,7 +364,7 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
     let pending = runSqlite(store.path, "select count(*) from ship_journal;")
     result.backlog = optInt(pending.output.strip()).get(0)
     result.unshippedPrunedFailure = readUnshippedPruned(store.path,
-      result.unshippedPruned)
+      result.unshippedPruned, result.unshippedPrunedUnparsed)
     return
   let f = rows[0].split('|')
   if f.len != 10:
@@ -370,7 +383,7 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
   result.deferringSinceUnixMillis = optInt(f[8])
   result.forcedAfterDeferral = optInt(f[9]).get(0)
   result.unshippedPrunedFailure = readUnshippedPruned(store.path,
-    result.unshippedPruned)
+    result.unshippedPruned, result.unshippedPrunedUnparsed)
 
 # ---------------------------------------------------------------------------
 # AckExport
@@ -1242,6 +1255,7 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
   result.remaining = entries.len > limit
   if entries.len > limit:
     entries.setLen(limit)
+  result.unshippedPrunedUnparsed = status.unshippedPrunedUnparsed
   if entries.len == 0:
     result.ok = true
     result.unshippedPruned = status.unshippedPruned
@@ -1436,6 +1450,23 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       policy: policy, path: finalPath, sizeBytes: size,
       digest: fileDigest(finalPath), rows: rows))
 
+  # THE COUNTERS AS OF THIS EXPORT, decided BEFORE the write: the ones read
+  # at the start (`status`, whose failure already refused the export) plus
+  # what this export counts. The export is the counters' only writer, so
+  # this is what the write leaves, and nothing is read after it: a read that
+  # failed there would leave the range recorded and its counts unsent.
+  var totals = initTable[string, int64]()
+  for (table, rows) in status.unshippedPruned:
+    totals[table] = rows
+  for table, rows in pruned:
+    totals[table] = totals.getOrDefault(table, 0) + rows
+  var totalTables: seq[string] = @[]
+  for table in totals.keys:
+    totalTables.add(table)
+  totalTables.sort()
+  for table in totalTables:
+    result.unshippedPruned.add((table, totals[table]))
+
   # THE ONE WRITE: the range answered, and the pruned counts, in a short
   # transaction of its own after the read.
   var sql = "begin immediate;\ninsert into fleet_shipping (id) values (1) " &
@@ -1454,14 +1485,6 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
   sql.add("commit;\n")
   if not store.runStatement(sql):
     result.detail = "could not record the export: " & store.lastError
-    discardWritten(result.artifacts, "")
-    return
-  let prunedFailure = readUnshippedPruned(store.path, result.unshippedPruned)
-  if prunedFailure.len > 0:
-    # The range is recorded, so a re-export does not count its pruned rows
-    # twice; the artifacts are not sent without the counters they carry.
-    result.detail = "could not read the unshipped-pruned counters: " &
-      prunedFailure
     result.unshippedPruned = @[]
     discardWritten(result.artifacts, "")
     return

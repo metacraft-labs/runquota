@@ -1886,6 +1886,10 @@ proc runThinApp*(programName: string): int =
             if store{"unshipped_pruned"}.kind == JObject:
               for table, rows in store{"unshipped_pruned"}.pairs:
                 echo "pruned before export: ", table, " ", rows.getBiggestInt
+              let unparsed = store{"unshipped_pruned_unparsed"}.getBiggestInt
+              if unparsed > 0:
+                echo "pruned before export: ", unparsed, " counter row(s) ",
+                  "could not be parsed; the counts above are a lower bound"
             else:
               echo "pruned before export: unknown, the counters could not ",
                 "be read: ", store{"unshipped_pruned_error"}.getStr

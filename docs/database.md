@@ -1600,7 +1600,9 @@ never the token):
 `store` is `null` while capture is off. When the pruned-before-export
 counters cannot be read, `unshipped_pruned` is `null` and
 `unshipped_pruned_error` says why: the counts are unknown, not zero, and no
-export runs until they can be read. The `fleet-ship` measurement (on by
+export runs until they can be read. A counter row whose table name or count
+cannot be parsed is left out of `unshipped_pruned` and counted in
+`unshipped_pruned_unparsed`, so the counts shown are then a lower bound. The `fleet-ship` measurement (on by
 default, `runquotad --measurement fleet-ship=off`) is the daemon-side switch
 for the journal; it does nothing on a host without `[fleet]`.
 

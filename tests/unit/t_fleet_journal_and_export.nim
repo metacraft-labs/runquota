@@ -85,6 +85,12 @@
 ##   start (the next lease is forced at once); every ack clearing it (one
 ##   batch a day); the forced count not kept.
 ##
+## * PRUNED COUNTERS: an export decides the counters it answers BEFORE its
+##   write (those read at its start plus its own), never by a read after
+##   it. Mutation: only its own counts. A counter row that cannot be parsed
+##   is counted as unparsed in the status and the export, never read as 0.
+##   Mutation: read as 0.
+##
 ## NO MOCKS: real SQLite files, the real migration ladder, the real writer
 ## statements, retention and export.
 
@@ -653,6 +659,54 @@ suite "export since the cursor":
     check again.firstSeq == exported.firstSeq
     check scalar(store.path, "select row_count from fleet_unshipped_pruned " &
       "where table_name = 'executions';") == "1"
+
+  test "an export's counters are decided before its write, and carry the earlier counts":
+    # FALSIFYING MUTATION: the counters as this export counted them only,
+    # without those read at its start: the answer says 1, not 6, and
+    # disagrees with what the write left.
+    let dir = createTempDir("rqfleet_pruned_totals_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.write([run("a", Service, 1000)],
+      [execution("a", hw, Service, 1000)])
+    # Five rows were counted by earlier exports; this export's one is added.
+    check runSqlite(store.path, "insert into fleet_unshipped_pruned " &
+      "(table_name, row_count) values ('executions', 5);").ok
+    check runSqlite(store.path, "pragma foreign_keys = off;\ndelete from " &
+      "executions;").ok
+    let exported = store.exportSince(owners, 0, dir / "spool", 2000)
+    checkpoint exported.detail
+    check exported.ok
+    check exported.unshippedPruned == @[("executions", 6'i64)]
+    # The answer is what the write left.
+    check store.fleetStatus().unshippedPruned == exported.unshippedPruned
+
+  test "a counter row that cannot be parsed is counted, not read as 0":
+    # FALSIFYING MUTATION: such a row read as a count of 0 (as before): it
+    # appears in the counters as 0 and the unparsed count stays 0.
+    let dir = createTempDir("rqfleet_pruned_unparsed_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, _) = setup(dir)
+    check store.setJournalHost(Host)
+    # The column is declared integer, but SQLite keeps a text that is not a
+    # number as text.
+    check runSqlite(store.path, "insert into fleet_unshipped_pruned " &
+      "(table_name, row_count) values ('executions', 3), ('runs', 'x');").ok
+    let status = store.fleetStatus()
+    check status.ok
+    check status.unshippedPrunedFailure == ""
+    check status.unshippedPrunedUnparsed == 1
+    check status.unshippedPruned == @[("executions", 3'i64)]
+    # The export says so too, and still runs on the counters it could read.
+    let exported = store.exportSince(owners, 0, dir / "spool", 2000)
+    checkpoint exported.detail
+    check exported.ok
+    check exported.unshippedPrunedUnparsed == 1
 
   test "a full export carries none of the fleet tables":
     let dir = createTempDir("rqfleet_fullexport_", "")
