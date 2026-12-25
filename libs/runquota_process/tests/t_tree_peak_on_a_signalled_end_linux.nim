@@ -1,0 +1,246 @@
+## A placed tree's peak covers the whole tree on every end, also when its
+## root is killed by a signal while descendants hold the memory.
+##
+## WHY. Admission reserves memory for a command from its recorded peaks. A
+## run whose root was stopped by a signal used to record only what its root
+## had already waited for, so a step of several GB was recorded as a few MB
+## and the next run of it was admitted on that figure.
+##
+## THE CASE. A placed tree
+## with no memory cap runs a real `git commit` whose `pre-commit` hook execs
+## this binary, which allocates and touches 64 MiB, writes a marker and
+## sleeps. The test then sends SIGTERM to the tree's root (`git`), as a
+## `timeout` or a `systemctl stop` does, while the hook still holds the
+## memory. `wait4` cannot see the hook: `git` reaped nothing before it died.
+## The completion must still carry the tree's peak, measured by the tree's
+## own leaf (`memory.peak`), and the leaf must have been the tree's own.
+##
+## THE TIMEOUT ROOT (issue amended 2026-12-21: heavy-slot's root is
+## `timeout`): the root is `timeout 5 git commit ...`, which kills `git`
+## mid-hook, reaps it and EXITS 124 -- not signalled, yet the hook it never
+## reaped is lost to its rusage in the same way. The completion must carry
+## the leaf's peak, and the case shows that the root's `ru_maxrss` alone
+## does not.
+##
+## THE TREE'S CPU: a hook that spins on the CPU for 2 s under a SIGTERMed
+## root; the completion's CPU totals must carry it, from the leaf's
+## `cpu.stat`.
+##
+## CONTROL: the same hook allowed to finish, with the root exiting normally.
+## The completion reports the leaf's peak there too, so the signalled case
+## is not passing for a reason that would hold without the leaf.
+##
+## Falsifying mutations (to be applied to the fix and observed to fail
+## here): placing an uncapped tree in the group's `shared/` leaf (the peak is
+## then not the tree's own, and the leaf check fails); reading the leaf only
+## when a memory cap is wanted (the signalled case then reports no leaf
+## peak); not raising the completion's peak from the leaf (the signalled
+## case's `peakResidentMemoryBytes` is then the few MB `wait4` saw, and the
+## timeout-root case likewise); not raising the totals from the leaf's
+## `cpu.stat` (the CPU case then reads the killed root's few milliseconds).
+##
+## NO MOCKS: real git, a real hook, real processes and real cgroups of a
+## test-owned root below the user's delegated subtree
+## (`delegatedMemoryTestRoot`). Where the host gives the user no delegated
+## memory controller, the host cases are reported SKIPPED with the reason.
+import std/[monotimes, os, osproc, strutils, times, unittest]
+import runquota_core
+import runquota_process
+when defined(linux):
+  import std/posix
+  import cgroup_test_root
+
+const
+  MiB = 1'u64 shl 20
+  HookMiB = 64
+
+when defined(linux):
+  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
+      header: "<sys/mman.h>".}: cint
+
+  # Helper modes: this binary is the hook's program.
+  #   --alloc-hold <MiB> <hold-ms> <marker>
+  #   --burn-hold <burn-ms> <hold-ms> <marker>: spin on the CPU, then hold
+  if paramCount() == 4 and paramStr(1) == "--burn-hold":
+    let until = getMonoTime() + initDuration(milliseconds = parseInt(paramStr(2)))
+    var x = 0'u64
+    while getMonoTime() < until:
+      for k in 0 ..< 100_000:
+        x = x * 6364136223846793005'u64 + 1442695040888963407'u64
+    writeFile(paramStr(4), "burnt " & $(x and 1))
+    sleep(parseInt(paramStr(3)))
+    quit(0)
+  if paramCount() == 4 and paramStr(1) == "--alloc-hold":
+    let size = parseInt(paramStr(2)) * 1024 * 1024
+    let base = mmap(nil, size, PROT_READ or PROT_WRITE,
+      MAP_PRIVATE or MAP_ANONYMOUS_FLAG, -1, 0)
+    if base == MAP_FAILED:
+      quit(3)
+    let bytes = cast[ptr UncheckedArray[byte]](base)
+    var i = 0
+    while i < size:
+      bytes[i] = 1 # every page written, so the kernel charges it
+      i += 4096
+    writeFile(paramStr(4), "held")
+    sleep(parseInt(paramStr(3)))
+    quit(0)
+
+  proc scratchRepo(holdMs: int; marker: string; mode = "--alloc-hold";
+                   first = $HookMiB): string =
+    ## A git repository with one staged file and a `pre-commit` hook that
+    ## execs this binary's helper ``mode`` (`--alloc-hold <MiB>` or
+    ## `--burn-hold <burn-ms>`, then the hold and the marker), installed in
+    ## the repository's own hooks directory (`.git/hooks`), where git looks
+    ## by default.
+    result = getTempDir() / ("rq-treepeak-" & $getCurrentProcessId() & "-" &
+      $holdMs & mode)
+    removeDir(result)
+    createDir(result)
+    doAssert execCmd("git -C " & quoteShell(result) & " init -q") == 0
+    let hook = result / ".git" / "hooks" / "pre-commit"
+    createDir(hook.parentDir)
+    writeFile(hook, "#!/bin/sh\nexec " &
+      quoteShell(getAppFilename()) & " " & mode & " " & first & " " &
+      $holdMs & " " & quoteShell(marker) & "\n")
+    setFilePermissions(hook, {fpUserRead, fpUserWrite, fpUserExec})
+    writeFile(result / "f", "x\n")
+    doAssert execCmd("git -C " & quoteShell(result) & " add f") == 0
+
+  proc commitSpec(repo, root, group: string; prefix: seq[string] = @[]):
+      CommandSpec =
+    ## `git commit` in `repo` (after ``prefix``, e.g. a `timeout` root),
+    ## placed in `group` of the test root, with no memory cap: an ordinary
+    ## uncapped tree.
+    result = commandSpec(prefix & @["git", "-C", repo,
+      "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c",
+      "user.email=t@example.invalid", "commit", "-q", "-m", "x"])
+    result.cgroup = targetFor(CgroupRoot(state: crsExplicit, path: root),
+      group, sessionPriorityNormal, reclaimed = false)
+
+  proc waitForFile(path: string; timeoutMs: int): bool =
+    var waited = 0
+    while waited < timeoutMs:
+      if fileExists(path):
+        return true
+      sleep(50)
+      waited += 50
+    false
+
+  suite "a placed tree's peak on every end (Linux)":
+    var reason = ""
+    let testRoot = delegatedMemoryTestRoot(reason)
+
+    test "a SIGTERMed root: the hook's memory is the tree's peak":
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        let marker = getTempDir() / ("rq-treepeak-held-" &
+          $getCurrentProcessId())
+        removeFile(marker)
+        let repo = scratchRepo(30_000, marker)
+        var child = launchProcess(commitSpec(repo, testRoot, "signalled"))
+        let info = child.info
+        check waitForFile(marker, 20_000)
+        # The root is `git`; the hook (this binary) holds the memory.
+        check posix.kill(Pid(child.pid), SIGTERM) == 0
+        let done = child.waitForCompletion(30_000)
+        echo "    leaf ", info.cgroupPath, "; peak ", done.memoryPeakBytes,
+          " measured ", done.memoryCapMeasured, "; ru_maxrss ",
+          done.totals.maxRssBytes
+        child.close()
+        check done.signaled
+        # The tree had a leaf of its own, not the group's shared one.
+        check info.cgroupPath.len > 0
+        check not info.cgroupPath.endsWith("/shared")
+        # The leaf measured the whole tree, the unreaped hook included.
+        check done.memoryCapMeasured
+        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        # ...and the completion's own peak, which the finish sends and the
+        # row records for any tree, capped or not, carries it.
+        check done.peakResidentMemoryBytes >= HookMiB.uint64 * MiB
+        removeDir(repo)
+        removeFile(marker)
+
+    test "a timeout root that exits after killing its child: the hook's memory is the tree's peak":
+      # The 2026-12-21 observation (heavy-slot's root is `timeout`): the
+      # root is not signalled; it kills `git` mid-hook, reaps it and exits
+      # 124. `git` reaped nothing, so the root's rusage holds only `git`'s
+      # few MB.
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        let marker = getTempDir() / ("rq-treepeak-timeout-" &
+          $getCurrentProcessId())
+        removeFile(marker)
+        let repo = scratchRepo(30_000, marker)
+        # `followSymlinks = false`: where coreutils is one multicall binary
+        # (nixpkgs links `timeout` to `coreutils`), the resolved target
+        # would run as `coreutils 5 git ...`, which exits 1 at once.
+        let timeoutExe = findExe("timeout", followSymlinks = false)
+        check timeoutExe.len > 0
+        var child = launchProcess(commitSpec(repo, testRoot, "timeout-root",
+          @[timeoutExe, "5"]))
+        let done = child.waitForCompletion(30_000)
+        echo "    peak ", done.memoryPeakBytes, " measured ",
+          done.memoryCapMeasured, "; completion peak ",
+          done.peakResidentMemoryBytes, "; ru_maxrss ", done.totals.maxRssBytes,
+          "; exit ", done.exitCode, " signal ", done.signal
+        if not (done.exited and done.exitCode == 124):
+          echo "    root ", timeoutExe, " stderr: ", done.stderr
+        child.close()
+        check fileExists(marker) # the hook did hold the memory
+        check done.exited and done.exitCode == 124
+        check done.memoryCapMeasured
+        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        check done.peakResidentMemoryBytes >= HookMiB.uint64 * MiB
+        # ...which the root's rusage alone does not see (the defect).
+        check done.totals.maxRssBytes < HookMiB.uint64 * MiB
+        removeDir(repo)
+        removeFile(marker)
+
+    test "a SIGTERMed root: the hook's CPU is the tree's CPU":
+      # The finish's CPU covers the whole tree too: the hook spins for 2 s
+      # and is never reaped by the killed root.
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        let marker = getTempDir() / ("rq-treepeak-burnt-" &
+          $getCurrentProcessId())
+        removeFile(marker)
+        let repo = scratchRepo(30_000, marker, mode = "--burn-hold",
+          first = "2000")
+        var child = launchProcess(commitSpec(repo, testRoot, "burn"))
+        check waitForFile(marker, 20_000)
+        check posix.kill(Pid(child.pid), SIGTERM) == 0
+        let done = child.waitForCompletion(30_000)
+        echo "    user ", done.totals.cpuUserMicros, " us, sys ",
+          done.totals.cpuSysMicros, " us"
+        child.close()
+        check done.signaled
+        check done.totals.known
+        check done.totals.cpuUserMicros >= 1_500_000'u64
+        removeDir(repo)
+        removeFile(marker)
+
+    test "control: the same hook run to its end":
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        let marker = getTempDir() / ("rq-treepeak-done-" &
+          $getCurrentProcessId())
+        removeFile(marker)
+        let repo = scratchRepo(200, marker)
+        var child = launchProcess(commitSpec(repo, testRoot, "completed"))
+        let done = child.waitForCompletion(60_000)
+        child.close()
+        check done.exited and done.exitCode == 0
+        check done.memoryCapMeasured
+        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        # wait4 sees a hook that was reaped: the old figure agrees here.
+        check done.totals.maxRssBytes >= HookMiB.uint64 * MiB
+        removeDir(repo)
+        removeFile(marker)

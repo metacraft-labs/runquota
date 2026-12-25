@@ -79,18 +79,21 @@ when defined(linux):
 
   if paramCount() >= 3 and paramStr(1) == "--churn":
     # One of several concurrent launchers of the same group: launch
-    # `count` short children into the group's shared leaf, one after the
-    # other, each removing the leaf and the group directory when it is the
-    # last one out. Exit status: how many children were not placed, or
-    # did not run in the leaf (0 = every one was).
+    # `count` short children into the group, one after the other, each in
+    # a leaf of its own (every placed tree is measured by its own leaf), each
+    # removing its leaf and the group directory when it is the last one
+    # out. Exit status: how many children were not placed, or did not run
+    # in their own leaf of the group (0 = every one was).
     let target = targetFor(CgroupRoot(state: crsExplicit, path: paramStr(2)),
       "churn", sessionPriorityNormal, reclaimed = false)
     var misplaced = 0
     for _ in 0 ..< parseInt(paramStr(3)):
       let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
       let report = parts[2].splitWhitespace()
-      if parts[0] != target.leafPath or report.len < 2 or
-          report[1] != target.leafPath[CgroupMountPoint.len .. ^1]:
+      if parts[0].parentDir != target.dirPath or
+          not parts[0].extractFilename.startsWith(CapLeafPrefix) or
+          report.len < 2 or
+          report[1] != parts[0][CgroupMountPoint.len .. ^1]:
         inc misplaced
         stderr.writeLine("misplaced: " & parts[0] & " | " & parts[1] &
           " | " & parts[2])
@@ -441,12 +444,14 @@ when defined(linux):
         let target = targetFor(CgroupRoot(state: crsExplicit, path: testRoot),
           "unit", sessionPriorityHigh, reclaimed = false)
         let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
-        check parts[0] == target.leafPath
+        # A leaf of the tree's own, directly in the group's directory.
+        check parts[0].parentDir == target.dirPath
+        check parts[0].extractFilename.startsWith(CapLeafPrefix)
         check parts[1] == ""
         let report = parts[2].splitWhitespace()
         checkNice(childNice(parts[2]), launcherNice) # placed: no fallback nice
-        check report[1] == target.leafPath[CgroupMountPoint.len .. ^1]
-        check not dirExists(target.leafPath)
+        check report[1] == parts[0][CgroupMountPoint.len .. ^1]
+        check not dirExists(parts[0])
         check not dirExists(target.dirPath)
 
     test "concurrent launchers of one group never lose a tree to the other's clean-up":
@@ -484,7 +489,10 @@ when defined(linux):
         # and exempt) for children of its own refuses processes (cgroup v2's
         # no-internal-process rule: EBUSY), so the child's write into it
         # fails after the parent opened it. Only this test root's own
-        # directories are changed.
+        # directories are changed. A placed tree's leaf is its own and made
+        # by the launch, so the gate-only stage `controller` (the memory
+        # controller, the tree left in the group's shared leaf) puts it in
+        # the leaf this test can prepare to refuse it.
         let target = targetFor(CgroupRoot(state: crsExplicit, path: testRoot),
           "refuses", sessionPriorityLow, reclaimed = false)
         var problem = ""
@@ -492,7 +500,9 @@ when defined(linux):
         writeFile(testRoot / "cgroup.subtree_control", "+memory")
         writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
         writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
+        putEnv(MemoryCapStageEnvVar, "controller")
         let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
+        delEnv(MemoryCapStageEnvVar)
         check parts[0] == ""
         check "the child could not join " & target.leafPath in parts[1]
         checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))

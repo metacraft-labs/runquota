@@ -25,6 +25,17 @@ when defined(linux):
   import runquota_core
   import runquota_process
 
+  proc isTreeLeafOf*(cgroup, dir: string): bool =
+    ## Whether `cgroup` is a leaf a launcher made for one tree directly in
+    ## `dir`: `<dir>/cap-<launcher pid>-<n>`. Both as the test has them,
+    ## below the cgroup mount or relative to it.
+    let prefix = dir & "/" & CapLeafPrefix
+    if not cgroup.startsWith(prefix):
+      return false
+    let parts = cgroup[prefix.len .. ^1].split('-')
+    parts.len == 2 and parts[0].len > 0 and parts[1].len > 0 and
+      parts[0].allCharsInSet(Digits) and parts[1].allCharsInSet(Digits)
+
   var rootSequence = 0
 
   proc noCgroupLimits(path: string): string {.nimcall, gcsafe, raises: [].} =

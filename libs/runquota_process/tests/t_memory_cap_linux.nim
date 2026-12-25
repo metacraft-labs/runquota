@@ -764,25 +764,26 @@ when defined(linux):
         check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check viaFork.stdout.strip() ==
           info.cgroupPath[CgroupMountPoint.len .. ^1]
-        # An uncapped placed tree: the shared leaf, by `clone3` too, so no
-        # placed launch pays the migration's threadgroup lock. Mutation:
-        # keeping the fork for uncapped trees (this then sees a fork).
+        # An uncapped placed tree: a leaf of its own (every placed tree is
+        # measured by its own leaf), by `clone3` too, so no placed launch
+        # pays the migration's threadgroup lock. Mutation: keeping the fork
+        # for uncapped trees (this then sees a fork).
         var uncapped = commandSpec([app, "--report-cgroup"])
         uncapped.cgroup = targetFor(CgroupRoot(state: crsExplicit,
           path: testRoot), "clone3", sessionPriorityNormal, reclaimed = false)
         let plain = runToEnd(uncapped, info)
         check info.spawnedByClone3 == not hostPreload
-        check info.cgroupPath.extractFilename == SharedLeafName
+        check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check plain.stdout.strip() == info.cgroupPath[CgroupMountPoint.len .. ^1]
         # The same uncapped tree from a launcher with LD_PRELOAD: the
-        # ordinary fork and the child's own join, into the same leaf.
+        # ordinary fork and the child's own join, into a leaf of its own.
         putEnv("LD_PRELOAD", "/nonexistent-runquota-test-preload.so")
         var preloaded = uncapped
         preloaded.unsetEnv = @["LD_PRELOAD"]
         let plainFork = runToEnd(preloaded, info)
         delEnv("LD_PRELOAD")
         check not info.spawnedByClone3
-        check info.cgroupPath.extractFilename == SharedLeafName
+        check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check plainFork.stdout.strip() ==
           info.cgroupPath[CgroupMountPoint.len .. ^1]
 

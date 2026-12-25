@@ -2268,6 +2268,46 @@ proc memoryEventsAreLocal*(): bool =
   else:
     false
 
+proc readLeafCpu*(target: CgroupTarget; userMicros, sysMicros: var uint64;
+                  problem: var string): bool =
+  ## The leaf's CPU, read ONCE with its memory counters, after the tree's
+  ## root was reaped and before the leaf is removed: `user_usec` and
+  ## `system_usec` from `cpu.stat`, which every cgroup v2 leaf has whether or
+  ## not the cpu controller is enabled on it (the kernel's cgroup-v2.rst,
+  ## "cpu.stat"). They count every process that ran in the leaf, reaped or
+  ## not, where the root's `rusage` holds only the descendants each parent
+  ## reaped. A finish's figures must cover the whole tree, on every end.
+  ## False with `problem` when the file cannot be read or lacks either field.
+  userMicros = 0'u64
+  sysMicros = 0'u64
+  when defined(linux):
+    let path = target.leafPath / "cpu.stat"
+    var text = ""
+    var vanished = false
+    if not readCgroupFile(path, text, problem, vanished):
+      return false
+    var gotUser, gotSys = false
+    for line in text.splitLines():
+      let f = line.splitWhitespace()
+      if f.len != 2:
+        continue
+      try:
+        if f[0] == "user_usec":
+          userMicros = uint64(parseBiggestUInt(f[1]))
+          gotUser = true
+        elif f[0] == "system_usec":
+          sysMicros = uint64(parseBiggestUInt(f[1]))
+          gotSys = true
+      except ValueError:
+        discard
+    if not (gotUser and gotSys):
+      problem = "no user_usec / system_usec in " & path
+      return false
+    true
+  else:
+    problem = "a leaf cpu.stat exists only on Linux"
+    false
+
 proc readLeafMemory*(target: CgroupTarget; events: var MemoryEvents;
                      peakBytes: var uint64; peakKnown: var bool;
                      problem: var string;

@@ -431,10 +431,13 @@ when defined(linux):
               2) &
           " CPU-s, high build (2 processes) " &
           formatFloat(seconds(highCpu), ffDecimal, 2) & " CPU-s"
-        let lowLeaf = relativeCgroup(testRoot / groupDirName(lowGroup) /
-          SharedLeafName)
-        let highLeaf = relativeCgroup(testRoot / groupDirName(highGroup) /
-          SharedLeafName)
+        # Each tree is whole in one leaf of its own, in its group.
+        let lowLeaf = lows[0].cgroup
+        let highLeaf = highs[0].cgroup
+        check lowLeaf.isTreeLeafOf(relativeCgroup(testRoot /
+          groupDirName(lowGroup)))
+        check highLeaf.isTreeLeafOf(relativeCgroup(testRoot /
+          groupDirName(highGroup)))
         for record in lows:
           check record.cgroup == lowLeaf
         for record in highs:
@@ -493,8 +496,9 @@ when defined(linux):
           check ends.len == 2
           for record in ends:
             endNs = max(endNs, record.value)
-            check record.cgroup == relativeCgroup(testRoot /
-              groupDirName(buildGroup) / SharedLeafName)
+            check record.cgroup == ends[0].cgroup
+            check record.cgroup.isTreeLeafOf(relativeCgroup(testRoot /
+              groupDirName(buildGroup)))
           # WHEN THE WORK REALLY BEGAN. The arm is timed from `t0`, so a
           # build process that was not yet running at `t0` would count its
           # late start as slowdown. That is start-up, not priority, so it is
@@ -534,8 +538,8 @@ when defined(linux):
             parent = none(ParentLeaseRef)))
           lease.markStarting()
           var burner = launchProcess(spec)
-          check burner.info.cgroupPath == testRoot / ReclaimedDirName /
-            SharedLeafName
+          let burnerLeaf = burner.info.cgroupPath
+          check burnerLeaf.isTreeLeafOf(testRoot / ReclaimedDirName)
           # THE RECLAIM IS IN FORCE while the burner runs: its directory
           # carries weight 1. Read now, because the directory is removed
           # once its last tree has gone.
@@ -562,8 +566,7 @@ when defined(linux):
           let burners = records(dir, "rec" & $round)
           check burners.len == 4
           for record in burners:
-            check record.cgroup == relativeCgroup(testRoot / ReclaimedDirName /
-              SharedLeafName)
+            check record.cgroup == relativeCgroup(burnerLeaf)
             checkNice(record.nice, nicedBy(ReclaimedNiceIncrement))
         let best = min(alone)
         let bestBeside = min(beside)
@@ -720,7 +723,7 @@ when defined(linux):
           ["--width", "2", "--", cliPath(), "run", "--width", "1", "--verbose",
            "--", self, "--print-cgroup"]).finish()
         check code == 0
-        check relativeCgroup(testRoot / groupDirName(group) / SharedLeafName) in
+        check relativeCgroup(testRoot / groupDirName(group) / CapLeafPrefix) in
           text
         check "which its own launcher placed" in text
 

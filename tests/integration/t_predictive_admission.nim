@@ -472,10 +472,10 @@ when defined(linux) or defined(macosx):
       when defined(linux):
         if cgroupRoot.len > 0:
           let relativeRoot = cgroupRoot[CgroupMountPoint.len .. ^1]
-          check run.second.cgroup == relativeRoot & "/" & ReclaimedDirName &
-            "/" & SharedLeafName
+          check run.second.cgroup.isTreeLeafOf(relativeRoot & "/" &
+            ReclaimedDirName)
           check run.first.cgroup.startsWith(relativeRoot & "/" & GroupDirPrefix)
-          check run.first.cgroup.endsWith("/" & SharedLeafName)
+          check run.first.cgroup.isTreeLeafOf(run.first.cgroup.parentDir)
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:

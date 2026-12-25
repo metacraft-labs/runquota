@@ -494,11 +494,12 @@ few minutes apart, before the first build has grown, would both fit the same
 free memory.
 
 - A lease's current use is read only from its own tree.
-  - On Linux, when the tree is in a RunQuota placement leaf (a `shared` or
-    `cap-…` cgroup below `runquota.slice/group-<name>` or
-    `runquota.slice/reclaimed`), it is the leaf's `memory.current`. A
-    `shared` leaf holds every uncapped tree of its group, so the leases in it
-    are judged together.
+  - On Linux, when the tree is in a RunQuota placement leaf (a `cap-…` or
+    `shared` cgroup below `runquota.slice/group-<name>` or
+    `runquota.slice/reclaimed`), it is the leaf's `memory.current`. Each tree
+    has a `cap-…` leaf of its own. A `shared` leaf, which older launchers used
+    for uncapped trees, holds several, so the leases in it are judged
+    together.
   - Otherwise, on Linux, it is the sum of `VmRSS` over the child and its
     descendants
     ([proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html)).

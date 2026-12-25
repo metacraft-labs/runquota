@@ -2310,7 +2310,17 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # is classified from the leaf's counters after its root is reaped. None
     # of it can fail the launch: what could not be done is reported in
     # `memoryCapProblem`, and the tree runs without it.
-    let memoryWanted = spec.memoryCapBytes > 0'u64 or spec.memoryCapMeasure
+    #
+    # EVERY PLACED TREE IS MEASURED, capped or not, so that a finish's
+    # figures cover the whole tree, on every end. The root's `wait4`
+    # rusage holds only the descendants reaped before it: a root killed by a
+    # signal while a descendant holds the memory (a `git commit` whose hook
+    # runs clippy, stopped by `timeout`) reaps none, and the finish then
+    # carried a few MB for a multi-GB tree. A leaf of the tree's own counts
+    # every process that ran in it, reaped or not; the group's `shared/`
+    # leaf would count every tree of the group.
+    let memoryWanted = spec.memoryCapBytes > 0'u64 or spec.memoryCapMeasure or
+      spec.cgroup.placed
     var memoryStage = mcsClassify
     var memoryPrep: MemoryPreparation
     var memoryCapApplied = false
@@ -2346,8 +2356,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           else: "no cgroup root"
       if memoryWanted and target.placed:
         # The gate-only stage, read once per launch from the LAUNCHER's own
-        # environment and only for a capped tree, so an uncapped launch
-        # reads nothing it did not read before.
+        # environment, for every measured tree (every placed one).
         let stageText = getEnv(MemoryCapStageEnvVar)
         if not parseMemoryCapStage(stageText, memoryStage):
           memoryStageProblem = MemoryCapStageEnvVar & "='" & stageText &
@@ -2808,6 +2817,26 @@ when defined(linux):
     completion.memoryCapMeasured = true
     completion.memoryPeakBytes = peak
     completion.memoryPeakSource = if peakKnown: mpsCgroup else: mpsNone
+    # THE FINISH'S PEAK IS THE TREE'S. The leaf counted every process of the
+    # tree, reaped or not, so its peak bounds the completion's own figure
+    # from below. It rides in
+    # the ordinary peak field because the memory-cap block is sent only for
+    # a launch whose cap has a basis, and an uncapped tree's row must carry
+    # it too.
+    if peakKnown and peak > completion.peakResidentMemoryBytes:
+      completion.peakResidentMemoryBytes = peak
+    # THE FINISH'S CPU IS THE TREE'S TOO: the leaf's `cpu.stat` counts every process that ran in it, reaped or not, so it
+    # bounds the totals from below. A root that ended before its tree was
+    # reaped (a `timeout` root that killed its child, a SIGTERMed `git`)
+    # carried a second of CPU for an hour of clippy.
+    var leafUser, leafSys = 0'u64
+    var cpuProblem = ""
+    if completion.totals.known and
+        readLeafCpu(child.cgroupTarget, leafUser, leafSys, cpuProblem):
+      completion.totals.cpuUserMicros =
+        max(completion.totals.cpuUserMicros, leafUser)
+      completion.totals.cpuSysMicros =
+        max(completion.totals.cpuSysMicros, leafSys)
     completion.capExceeded = verdict.capExceeded
     completion.capKilled = verdict.capKilled
     completion.capReached = verdict.capReached
