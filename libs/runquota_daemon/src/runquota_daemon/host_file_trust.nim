@@ -59,20 +59,25 @@ when defined(posix):
       ## The file the walk judged, for a reader to open no other.
 
   proc posixWalk(path: string; owners: openArray[uint32];
-                 folder: bool): PosixJudged =
+                 folder: bool; root: string): PosixJudged =
     ## The walk of ``posixHostFileJudged``; with ``folder``, ``path`` must
     ## end at a directory a file may be MADE in: one that passes the folder
     ## rule and that its group and others cannot write at all, sticky or
     ## not (in a sticky folder another account could still make entries).
+    ## ``root``: the folder the walk takes as ``/``, for a test; every name
+    ## is looked up below it and an absolute link leads back to it. The
+    ## names said are the path's own.
     template refuse(why: string): untyped =
       return PosixJudged(refusal: why)
+    template at(name: string): string =
+      (if root == "/": name else: root & name)
     if not path.isAbsolute:
       refuse(path & " is not an absolute path")
     template owned(name: string; st: Stat): string =
       (if uint32(st.st_uid) notin owners: name & " is owned by uid " &
         $st.st_uid else: "")
     var st: Stat
-    if lstat("/", st) != 0:
+    if lstat(at("/").cstring, st) != 0:
       refuse("/ cannot be read (" & $strerror(errno) & ")")
     var refusal = owned("/", st)
     if refusal.len > 0:
@@ -97,7 +102,7 @@ when defined(posix):
           current = "/"
         continue
       let next = if current == "/": "/" & name else: current & "/" & name
-      if lstat(next.cstring, st) != 0:
+      if lstat(at(next).cstring, st) != 0:
         refuse(next & " cannot be read (" & $strerror(errno) & ")")
       refusal = owned(next, st)
       if refusal.len > 0:
@@ -107,7 +112,7 @@ when defined(posix):
         if hops > MaxLinkHops:
           refuse(path & " passes more than " & $MaxLinkHops & " links")
         let target =
-          try: expandSymlink(next)
+          try: expandSymlink(at(next))
           except OSError as err:
             refuse(next & " cannot be read (" & err.msg & ")")
         var rest: seq[string] = @[]
@@ -146,25 +151,25 @@ when defined(posix):
     else:
       PosixJudged(refusal: path & " names a directory")
 
-  proc posixHostFileJudged*(path: string;
-                            owners: openArray[uint32]): PosixJudged =
+  proc posixHostFileJudged*(path: string; owners: openArray[uint32];
+                            root = "/"): PosixJudged =
     ## ``posixHostFileRefusal``, and which file passed.
-    posixWalk(path, owners, folder = false)
+    posixWalk(path, owners, folder = false, root)
 
-  proc posixHostFolderJudged*(dir: string;
-                              owners: openArray[uint32]): PosixJudged =
+  proc posixHostFolderJudged*(dir: string; owners: openArray[uint32];
+                              root = "/"): PosixJudged =
     ## Whether a host file may be MADE in folder ``dir``: ``dir`` and every
     ## name on its path, links followed, pass as folders, and no account but
     ## the trusted ones may make entries in ``dir`` (sticky is not enough);
     ## and which folder passed, for a writer to open no other.
-    posixWalk(dir, owners, folder = true)
+    posixWalk(dir, owners, folder = true, root)
 
-  proc posixHostFileRefusal*(path: string;
-                             owners: openArray[uint32]): string =
+  proc posixHostFileRefusal*(path: string; owners: openArray[uint32];
+                             root = "/"): string =
     ## "" when every name on ``path``, links followed, passes the rule above
     ## with ``owners`` as the trusted accounts; otherwise the first that does
-    ## not, and why, in one phrase.
-    posixHostFileJudged(path, owners).refusal
+    ## not, and why, in one phrase. ``root``: as for ``posixWalk``.
+    posixHostFileJudged(path, owners, root).refusal
 
 
 proc windowsJudged(path: string; folders: seq[string]; read: HostObjectReader;

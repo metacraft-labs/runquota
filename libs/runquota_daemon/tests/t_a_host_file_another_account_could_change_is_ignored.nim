@@ -81,6 +81,36 @@ when defined(posix):
         check (dir & " may be changed by its group or others") in
           posixHostFileRefusal(file, [0'u32, selfUid])
 
+    test "the walk judges / itself, and an absolute link leads back to it":
+      # A folder of this test's own stands for /, so its mode can be set.
+      let top = root / "walk-root"
+      createDir(top)
+      setMode(top, 0o755)
+      createDir(top / "etc")
+      setMode(top / "etc", 0o755)
+      discard writeBudget(top / "etc", "runquotad.toml", 0o644)
+      createDir(top / "real")
+      setMode(top / "real", 0o755)
+      discard writeBudget(top / "real", "runquotad.toml", 0o644)
+      createSymlink("/real/runquotad.toml", top / "etc" / "linked.toml")
+      let owners = [0'u32, selfUid]
+      check posixHostFileRefusal("/etc/runquotad.toml", owners, top) == ""
+      check posixHostFileRefusal("/etc/linked.toml", owners, top) == ""
+      setMode(top / "real", 0o777)
+      check posixHostFileRefusal("/etc/linked.toml", owners, top) ==
+        "/real may be changed by its group or others (mode 0777)"
+      setMode(top / "real", 0o755)
+      setMode(top, 0o777)
+      check posixHostFileRefusal("/etc/runquotad.toml", owners, top) ==
+        "/ may be changed by its group or others (mode 0777)"
+      setMode(top, 0o1777)
+      if selfUid == 0:
+        skip() # root's own sticky / is allowed, as the store's folder is
+      else:
+        check posixHostFileRefusal("/etc/runquotad.toml", owners, top) ==
+          "/ may be changed by its group or others (mode 1777)"
+      setMode(top, 0o755)
+
     test "a link is followed, and judged with its target":
       let target = root / "private" / "runquotad.toml"
       let links = root / "links"
