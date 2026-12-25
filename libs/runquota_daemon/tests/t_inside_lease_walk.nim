@@ -107,6 +107,28 @@ suite "the inside_lease walk":
     check answer.kind == iaUnknown
     check answer.reason == iuOtherOwner
 
+  test "an other-owner answer names no lease, label or owner":
+    # The requester learns only that a lease of another owner is above it.
+    let crossed = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300, 0)),
+      (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 200, label: "their build")], crossed)
+    check answer.reason == iuOtherOwner
+    check answer.leaseId == 0'u64
+    check answer.label == ""
+    check answer.insideLeaseJson ==
+      "{\"answer\":\"unknown\",\"reason\":\"other-owner\"}"
+    check answer.insideLeaseSentence == ""
+
+  test "a hop whose uid cannot be read: unknown, never not-inside":
+    var blind = hop(20, 300)
+    blind.userKnown = false
+    let chain = table([(40'u64, hop(30, 400)), (30'u64, blind),
+      (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
+    let answer = walkAncestors(40, Me, [], chain)
+    check answer.kind == iaUnknown
+    check answer.reason == iuStampUnreadable
+
   test "a requester that is gone, or a stamp that reads 0: unknown":
     check walkAncestors(41, Me, [], chain).reason == iuGone
     check walkAncestors(41, Me, [], chain).kind == iaUnknown
