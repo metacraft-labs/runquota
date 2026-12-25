@@ -254,6 +254,9 @@ suite "host config: editing":
       writeHostConfigAtomically(dir / "runquotad.toml", sample)
     check not dirExists(dir)
     createDir(dir)
+    # Whatever the umask: a folder its group may write is refused for writing.
+    setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec,
+      fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
     defer: removeDir(dir)
     writeHostConfigAtomically(dir / "runquotad.toml", sample)
     check readFile(dir / "runquotad.toml") == sample

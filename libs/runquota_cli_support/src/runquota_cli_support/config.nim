@@ -296,6 +296,34 @@ proc runConfig*(args: seq[string]): int =
     # neither is lost (see "The edit lock" in host_config). The reload is
     # asked for after the release: it needs no lock, and holding one across
     # a request to the daemon would make every other edit wait for it.
+    # JUDGED BEFORE ANYTHING IS WRITTEN, the edit lock included. A file
+    # another account could change is ignored by every reader, so an edit of
+    # it would say "wrote" and change nothing; and the folder is judged for
+    # writing, so nothing is made where another account could make entries
+    # or swap what is written. Refused, with why. A folder that does not
+    # exist is left to the lock, which names the install step that makes it.
+    let readerNamedIt = not isHostsOwnConfigPath(options.file)
+    let folder = parentDir(absolutePath(options.file))
+    var fileRefusal, folderRefusal = ""
+    let exists = fileExists(options.file)
+    if dirExists(folder):
+      if exists:
+        fileRefusal = hostFileRefusal(options.file, readerNamedIt)
+      folderRefusal = hostFolderRefusal(folder, readerNamedIt)
+    if fileRefusal.len > 0:
+      # The readers ignore it: an edit would change nothing they read.
+      echo "runquota config " & options.verb & ": " &
+        ignoredHostFileText(options.file, fileRefusal) & "; nothing written"
+      return 1
+    if folderRefusal.len > 0:
+      # Writing is judged more strictly than reading: a file the readers
+      # read may still be in a folder where nothing may be made.
+      echo "runquota config " & options.verb & ": " & options.file &
+        (if exists: " may not be written: " else: " may not be made: ") &
+        folderRefusal & "; only an administrator (root), or for a file " &
+        "named with --file the account that names it, may make entries " &
+        "in its folder; nothing written"
+      return 1
     var lock: HostConfigEditLock
     try:
       lock = acquireHostConfigEditLock(options.file)
@@ -304,15 +332,6 @@ proc runConfig*(args: seq[string]): int =
       return 1
     var changed = false
     try:
-      # A file another account could change is ignored by every reader, so
-      # an edit of it would say "wrote" and change nothing: refused, with why.
-      if fileExists(options.file):
-        let refusal = hostFileRefusal(options.file,
-          readerNamedIt = not isHostsOwnConfigPath(options.file))
-        if refusal.len > 0:
-          echo "runquota config " & options.verb & ": " &
-            ignoredHostFileText(options.file, refusal) & "; nothing written"
-          return 1
       var text: string
       try:
         text = editHostConfig(options.file, options.key, options.value,

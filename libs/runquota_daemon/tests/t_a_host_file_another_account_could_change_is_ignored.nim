@@ -6,11 +6,12 @@
 ## own; the production rule's "root only" side is checked by asking for
 ## owners {0}, which every file this (non-root) test makes then fails.
 
-import std/[options, os, strutils, tempfiles, unittest]
+import std/[options, os, sequtils, strutils, tempfiles, unittest]
 
 import runquota_core/directory_trust
 import runquota_daemon/host_config
 import runquota_daemon/host_file_trust
+import runquota_daemon/host_file_write
 
 when defined(posix):
   import std/posix
@@ -235,6 +236,152 @@ when defined(posix):
         setMode(file, 0o644)
         check readHostConfig(file).ignoredReason == ""
 
+    test "a folder is judged for writing before anything is made in it":
+      let open = root / "open-folder"
+      createDir(open)
+      setMode(open, 0o777)
+      check (open & " may be changed by its group or others") in
+        hostFolderRefusal(open, readerNamedIt = true)
+      # A sticky folder this account owns: refused for writing, by the read
+      # rule already (only root's sticky folders pass it).
+      let sticky = root / "sticky-write"
+      createDir(sticky)
+      setMode(sticky, 0o1777)
+      if selfUid == 0:
+        skip()
+      else:
+        check (sticky & " may be changed by its group or others") in
+          hostFolderRefusal(sticky, readerNamedIt = true)
+      check hostFolderRefusal(root / "private", readerNamedIt = true) == ""
+      createSymlink(open, root / "private" / "to-open")
+      check (open & " may be changed by its group or others") in
+        hostFolderRefusal(root / "private" / "to-open", readerNamedIt = true)
+      check "is not a directory" in hostFolderRefusal(
+        root / "private" / "runquotad.toml", readerNamedIt = true)
+      # The host's own rule trusts root alone: this account's folder fails.
+      check (" is owned by uid " & $selfUid) in
+        hostFolderRefusal(root / "private", readerNamedIt = false)
+
+    test "a sticky folder root owns may be read through, not written in":
+      # /tmp: root's, 1777. A file in a folder below it may be read; a file
+      # may not be MADE in /tmp itself, where every account makes entries.
+      var st: Stat
+      if lstat("/tmp", st) != 0 or st.st_uid != 0 or
+          (int(st.st_mode) and 0o1777) != 0o1777:
+        skip()
+      else:
+        check posixHostFolderJudged("/tmp", [0'u32, selfUid]).refusal ==
+          "/tmp lets its group or others make entries in it (mode 1777)"
+        check posixHostFolderJudged(root / "private",
+          [0'u32, selfUid]).refusal == ""
+
+    test "the folder written in is the very folder judged":
+      let dir = root / "write-swap"
+      createDir(dir)
+      setMode(dir, 0o755)
+      let other = root / "write-other"
+      createDir(other)
+      setMode(other, 0o755)
+      expect HostFileWriteError:
+        var folder = openHostFolder(dir, readerNamedIt = true,
+          proc () {.gcsafe.} =
+          {.cast(gcsafe).}:
+            moveDir(dir, root / "write-away")
+            moveDir(other, dir))
+        folder.close()
+      check toSeq(walkDir(dir)).len == 0
+
+    test "the write follows no link and leaves no other name behind":
+      let dir = root / "write"
+      createDir(dir)
+      setMode(dir, 0o755)
+      let file = dir / "runquotad.toml"
+      let elsewhere = root / "elsewhere.txt"
+      writeFile(elsewhere, "untouched\n")
+      # A link where the file goes: refused, its target untouched.
+      createSymlink(elsewhere, file)
+      expect HostConfigError:
+        writeHostConfigAtomically(file, Budget)
+      check readFile(elsewhere) == "untouched\n"
+      check symlinkExists(file)
+      removeFile(file)
+      # Written: 0644 whatever the umask, and nothing but the file is left.
+      let old = umask(Mode(0o077))
+      writeHostConfigAtomically(file, Budget)
+      writeHostConfigAtomically(file, Budget & "\n")
+      discard umask(old)
+      var st: Stat
+      check stat(file.cstring, st) == 0
+      check (int(st.st_mode) and 0o777) == 0o644
+      check readFile(file) == Budget & "\n"
+      var names: seq[string] = @[]
+      for kind, entry in walkDir(dir, relative = true):
+        names.add(entry)
+      check names == @["runquotad.toml"]
+      # Into a folder others may make entries in: refused, nothing made.
+      let open = root / "write-open"
+      createDir(open)
+      setMode(open, 0o777)
+      expect HostConfigError:
+        writeHostConfigAtomically(open / "runquotad.toml", Budget)
+      check toSeq(walkDir(open)).len == 0
+
+    test "the new file is made, never opened: a name already there fails the write":
+      # The name is random, so nobody can know it; were it known, a link or
+      # a file there must fail the write and be left as it is.
+      let dir = root / "made"
+      createDir(dir)
+      setMode(dir, 0o755)
+      let elsewhere = root / "made-elsewhere.txt"
+      writeFile(elsewhere, "untouched\n")
+      createSymlink(elsewhere, dir / ".planted")
+      var folder = openHostFolder(dir, readerNamedIt = true)
+      expect HostFileWriteError:
+        folder.replaceFileIn("runquotad.toml", Budget, tempName = ".planted")
+      folder.close()
+      check readFile(elsewhere) == "untouched\n"
+      check symlinkExists(dir / ".planted")
+      check not fileExists(dir / "runquotad.toml")
+
+    test "the lock and the new file are made in the folder judged, not by its name":
+      let dir = root / "by-fd"
+      createDir(dir)
+      setMode(dir, 0o755)
+      var folder = openHostFolder(dir, readerNamedIt = true)
+      # The judged folder moves away and another takes its name.
+      moveDir(dir, root / "by-fd-judged")
+      createDir(dir)
+      setMode(dir, 0o755)
+      let lock = openLockIn(folder, ".runquotad.toml.lock")
+      discard posix.close(lock)
+      folder.replaceFileIn("runquotad.toml", Budget)
+      folder.close()
+      check fileExists(root / "by-fd-judged" / "runquotad.toml")
+      check fileExists(root / "by-fd-judged" / ".runquotad.toml.lock")
+      check toSeq(walkDir(dir)).len == 0
+
+    test "the edit lock follows no link and must be a file":
+      let dir = root / "lock"
+      createDir(dir)
+      setMode(dir, 0o755)
+      let file = dir / "runquotad.toml"
+      createSymlink(root / "lock-made-elsewhere", hostConfigEditLockPath(file))
+      expect HostConfigError:
+        var lock = acquireHostConfigEditLock(file)
+        lock.release()
+      check not fileExists(root / "lock-made-elsewhere")
+      removeFile(hostConfigEditLockPath(file))
+      createDir(hostConfigEditLockPath(file))
+      expect HostConfigError:
+        var lock = acquireHostConfigEditLock(file)
+        lock.release()
+      # A FIFO opens for reading and writing: only the kind check refuses it.
+      removeDir(hostConfigEditLockPath(file))
+      doAssert mkfifo(cstring(hostConfigEditLockPath(file)), Mode(0o644)) == 0
+      expect HostConfigError:
+        var lock = acquireHostConfigEditLock(file)
+        lock.release()
+
     test "a missing file is the empty file, not an ignored one":
       let host = readHostConfig(root / "private" / "absent.toml")
       check host.ignoredReason == ""
@@ -401,8 +548,62 @@ suite "a Windows host file and its folder (pure rule)":
     check ("the host's settings belong in " & path) in notice
     check "unless" notin notice
 
+  test "a new file's folder is judged by the same rule":
+    let read = proc (p: string): HostObjectSecurity {.gcsafe, raises: [].} =
+      if p == r"C:\Program Files\runquota": jobsWrite() else: adminOnly()
+    check windowsHostFolderRefusal(r"C:\Program Files\other", read, "") == ""
+    check windowsHostFolderRefusal(folder, read, "").startsWith(
+      r"C:\Program Files\runquota: ")
+    check windowsHostFolderRefusal(r"C:\", read, "").len > 0
+
   test "a file owned by another account is refused":
     let read = proc (p: string): HostObjectSecurity {.gcsafe, raises: [].} =
       if p == path: security(NetworkService, @[]) else: adminOnly()
     check windowsHostFileRefusal(path, read, "S-1-5-21-1-2-3-500") ==
       path & ": it is owned by " & NetworkService
+
+when defined(windows):
+  # NATIVE Windows only: the writer's real calls. Run on a Windows host; the
+  # host-file case needs an elevated run (an owner other than the maker's).
+  suite "the Windows writer, natively":
+    let root = createTempDir("runquota-host-file-", "")
+
+    test "a folder at the edit lock's name is refused":
+      let file = root / "lock" / "runquotad.toml"
+      createDir(root / "lock")
+      # The folder itself passes, so a refusal below is the lock's own.
+      check hostFolderRefusal(root / "lock", readerNamedIt = true) == ""
+      createDir(hostConfigEditLockPath(file))
+      expect HostConfigError:
+        var lock = acquireHostConfigEditLock(file)
+        lock.release()
+
+    test "a write replaces the file and leaves nothing else":
+      let dir = root / "write"
+      createDir(dir)
+      let folder = HostFolder(path: dir, adminOwner: false)
+      folder.replaceFileIn("runquotad.toml", Budget)
+      folder.replaceFileIn("runquotad.toml", Budget & "\n")
+      check readFile(dir / "runquotad.toml") == Budget & "\n"
+      var names: seq[string] = @[]
+      for kind, entry in walkDir(dir, relative = true):
+        names.add(entry)
+      check names == @["runquotad.toml"]
+
+    test "the host's own file is made with an administrators' owner and rights":
+      let dir = root / "host"
+      createDir(dir)
+      let folder = HostFolder(path: dir, adminOwner: true)
+      var made = true
+      try:
+        folder.replaceFileIn("runquotad.toml", Budget)
+      except HostFileWriteError as e:
+        # Not elevated: no owner but the maker's. Any other failure fails.
+        check "(run it as an administrator)" in e.msg
+        made = false
+      if not made:
+        skip()
+      else:
+        let written = readPathSecurity(dir / "runquotad.toml")
+        check written.security.ownerSid == SidAdministrators
+        check hostObjectRefusal(written, @trustedPrincipals) == ""

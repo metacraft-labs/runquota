@@ -38,6 +38,7 @@ import ./cpu_pressure
 import ./io_pressure
 import ./host_load
 import ./host_file_trust
+import ./host_file_write
 
 when defined(posix):
   import std/posix
@@ -1657,9 +1658,10 @@ proc writeHostConfigAtomically*(path, text: string) =
   ## declared by `services.runquotad.hostConfig` and links into the store; a
   ## rename over it would be undone, silently, by the next activation.
   ##
-  ## On Windows the new file inherits the directory's ACL (the documented one
-  ## is inheritable), so the rename leaves the file with the access the
-  ## install step gave the directory. On POSIX it is `0644`: the daemon's
+  ## On Windows a link (reparse point) is refused too. The host's own file
+  ## is made with its own rights (owner Administrators; full control for
+  ## SYSTEM and Administrators, read for Users, nothing inherited); a file
+  ## named with --file takes its folder's. On POSIX it is `0644`: the daemon's
   ## account reads it, and a budget is not a secret.
   let dir = parentDir(path)
   if dir.len > 0 and not dirExists(dir):
@@ -1667,32 +1669,18 @@ proc writeHostConfigAtomically*(path, text: string) =
       "created by the install step (the runquota package or the Nix " &
       "module), never by `runquota config`; see \"Provisioning the " &
       "host-wide state directory\" in runquota's docs/database.md")
-  if symlinkExists(path):
-    raise newException(HostConfigError, path & " is a symbolic link: it " &
-      "is managed declaratively (services.runquotad.hostConfig under Nix), " &
-      "so change it there")
-  let temp = (if dir.len > 0: dir else: ".") /
-    ("." & extractFilename(path) & ".tmp-" & $getCurrentProcessId())
+  # Through the judged folder alone (`host_file_write`): no link followed,
+  # a new file made under a random name, renamed in the same folder.
   try:
-    var file: File
-    if not open(file, temp, fmWrite):
-      raise newException(IOError, "cannot create " & temp)
+    var folder = openHostFolder(absolutePath(if dir.len > 0: dir else: "."),
+      readerNamedIt = not isHostsOwnConfigPath(path))
     try:
-      file.write(text)
-      file.flushFile()
-      when defined(posix):
-        discard fsync(file.getOsFileHandle())
+      replaceFileIn(folder, extractFilename(path), text)
     finally:
-      file.close()
-    when defined(posix):
-      setFilePermissions(temp, {fpUserRead, fpUserWrite, fpGroupRead,
-        fpOthersRead})
-    moveFile(temp, path)
-  except CatchableError as err:
-    try:
-      removeFile(temp)
-    except CatchableError:
-      discard
+      folder.close()
+  except HostFileWriteError as err:
+    if " is a symbolic link: " in err.msg:
+      raise newException(HostConfigError, err.msg)
     raise newException(HostConfigError, "cannot write " & path & ": " &
       err.msg & ". The host file needs the rights the install step gave " &
       "its directory: an elevated prompt on Windows (Administrators or " &
@@ -1768,14 +1756,20 @@ proc acquireHostConfigEditLock*(path: string): HostConfigEditLock =
       "module), never by `runquota config`; see \"Provisioning the " &
       "host-wide state directory\" in runquota's docs/database.md")
   let lockPath = hostConfigEditLockPath(path)
+  # Opened in the judged folder, no link followed (`host_file_write`).
+  var folder: HostFolder
+  try:
+    folder = openHostFolder(absolutePath(if dir.len > 0: dir else: "."),
+      readerNamedIt = not isHostsOwnConfigPath(path))
+  except HostFileWriteError as err:
+    raise newException(HostConfigError, "cannot open the edit lock " &
+      lockPath & ": " & err.msg)
+  defer: folder.close()
   when defined(windows):
-    let handle = createFileW(newWideCString(lockPath),
-      GENERIC_READ or GENERIC_WRITE,
-      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
-      OpenAlways, FILE_ATTRIBUTE_NORMAL, 0)
-    if handle == INVALID_HANDLE_VALUE:
-      raise newException(HostConfigError, "cannot open the edit lock " &
-        lockPath & ": " & osErrorMsg(osLastError()))
+    let handle =
+      try: openLockIn(folder, extractFilename(lockPath))
+      except HostFileWriteError as err:
+        raise newException(HostConfigError, err.msg)
     var overlapped: array[32, byte]
     if lockFileEx(handle, LockfileExclusiveLock, 0, 1, 0,
         addr overlapped) == 0:
@@ -1785,11 +1779,10 @@ proc acquireHostConfigEditLock*(path: string): HostConfigEditLock =
         lockPath & ": " & message)
     HostConfigEditLock(handle: handle, held: true)
   else:
-    let fd = posix.open(cstring(lockPath), O_RDWR or O_CREAT or O_CLOEXEC,
-      Mode(0o644))
-    if fd < 0:
-      raise newException(HostConfigError, "cannot open the edit lock " &
-        lockPath & ": " & osErrorMsg(osLastError()))
+    let fd =
+      try: openLockIn(folder, extractFilename(lockPath))
+      except HostFileWriteError as err:
+        raise newException(HostConfigError, err.msg)
     while flockCall(fd, LOCK_EX) != 0:
       if errno != EINTR:
         let message = osErrorMsg(osLastError())

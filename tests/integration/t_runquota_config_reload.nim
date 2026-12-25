@@ -17,7 +17,7 @@
 ## depend on the shared host's load.
 
 import private_broker_owner
-import std/[os, osproc, streams, strutils, unittest]
+import std/[os, osproc, sequtils, streams, strutils, unittest]
 
 from runquota_ipc import endpointDirectoryPermissions, endpointForPath
 import runquota_client
@@ -371,6 +371,20 @@ suite "runquota config and a running daemon":
       check edit.code == 1
       check "nothing written" in edit.output
       check "cpu_milli = 1234" in readFile(file)
+      # A NEW file in a folder others may write: judged by its folder before
+      # anything is written, the edit lock included.
+      let openDir = root / "open-folder"
+      createDir(openDir)
+      setFilePermissions(openDir, {fpUserRead, fpUserWrite, fpUserExec,
+        fpGroupRead, fpGroupWrite, fpGroupExec, fpOthersRead, fpOthersWrite,
+        fpOthersExec})
+      let fresh = runCli("config", "set", "machine.cpu_milli", "2000",
+        "--file", openDir / "new.toml")
+      check fresh.code == 1
+      check (openDir / "new.toml" & " may not be made: " & openDir &
+        " may be changed by its group or others") in fresh.output
+      check "nothing written" in fresh.output
+      check toSeq(walkDir(openDir)).len == 0
       # The same file, once only its owner may write it, is read.
       setFilePermissions(file, {fpUserRead, fpUserWrite, fpGroupRead,
         fpOthersRead})

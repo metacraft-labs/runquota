@@ -58,9 +58,12 @@ when defined(posix):
     device*, inode*: uint64
       ## The file the walk judged, for a reader to open no other.
 
-  proc posixHostFileJudged*(path: string;
-                            owners: openArray[uint32]): PosixJudged =
-    ## ``posixHostFileRefusal``, and which file passed.
+  proc posixWalk(path: string; owners: openArray[uint32];
+                 folder: bool): PosixJudged =
+    ## The walk of ``posixHostFileJudged``; with ``folder``, ``path`` must
+    ## end at a directory a file may be MADE in: one that passes the folder
+    ## rule and that its group and others cannot write at all, sticky or
+    ## not (in a sticky folder another account could still make entries).
     template refuse(why: string): untyped =
       return PosixJudged(refusal: why)
     if not path.isAbsolute:
@@ -121,9 +124,15 @@ when defined(posix):
         if othersWrite and not (sticky and st.st_uid == 0):
           refuse(next & " may be changed by its group or others (mode " & toOct(
               mode and 0o7777, 4) & ")")
+        if folder and not pending.anyIt(it.len > 0 and it != "."):
+          if othersWrite:
+            refuse(next & " lets its group or others make entries in it " &
+              "(mode " & toOct(mode and 0o7777, 4) & ")")
+          return PosixJudged(device: uint64(st.st_dev),
+            inode: uint64(st.st_ino))
         current = next
         continue
-      if pending.anyIt(it.len > 0 and it != "."):
+      if folder or pending.anyIt(it.len > 0 and it != "."):
         refuse(next & " is not a directory")
       if not S_ISREG(st.st_mode):
         refuse(next & " is not a regular file")
@@ -131,7 +140,24 @@ when defined(posix):
         refuse(next & " may be changed by its group or others (mode " &
           toOct(mode and 0o7777, 4) & ")")
       return PosixJudged(device: uint64(st.st_dev), inode: uint64(st.st_ino))
-    PosixJudged(refusal: path & " names a directory")
+    if folder:
+      # The walk ended at "/" itself.
+      PosixJudged(refusal: path & " is not a folder a host file may be in")
+    else:
+      PosixJudged(refusal: path & " names a directory")
+
+  proc posixHostFileJudged*(path: string;
+                            owners: openArray[uint32]): PosixJudged =
+    ## ``posixHostFileRefusal``, and which file passed.
+    posixWalk(path, owners, folder = false)
+
+  proc posixHostFolderJudged*(dir: string;
+                              owners: openArray[uint32]): PosixJudged =
+    ## Whether a host file may be MADE in folder ``dir``: ``dir`` and every
+    ## name on its path, links followed, pass as folders, and no account but
+    ## the trusted ones may make entries in ``dir`` (sticky is not enough);
+    ## and which folder passed, for a writer to open no other.
+    posixWalk(dir, owners, folder = true)
 
   proc posixHostFileRefusal*(path: string;
                              owners: openArray[uint32]): string =
@@ -164,6 +190,16 @@ proc windowsFolders(dir: string): seq[string] =
     if folder.len <= 3:
       break # the drive root
     result.add(folder)
+
+proc windowsHostFolderRefusal*(dir: string; read: HostObjectReader;
+                               selfSid: string): string =
+  ## "" when a host file may be MADE in ``dir``: ``dir`` and every folder
+  ## above it pass the rule (``windowsHostFileRefusal``'s folder part).
+  ## Pure, given ``read``.
+  let folders = windowsFolders(dir)
+  if folders.len == 0:
+    return dir & " is not a folder below the drive root"
+  windowsJudged("", folders, read, selfSid)
 
 proc windowsHostFileRefusal*(path: string; read: HostObjectReader;
                              selfSid: string): string =
@@ -200,6 +236,23 @@ proc hostFileRefusal*(path: string; readerNamedIt: bool): string =
     posixHostFileRefusal(path, trustedOwners(readerNamedIt))
   else:
     ""
+
+proc hostFolderRefusal*(dir: string; readerNamedIt: bool): string =
+  ## "" when a host file may be MADE in folder ``dir`` (judged BEFORE
+  ## anything is written there, the edit lock included); otherwise why not.
+  when defined(windows):
+    windowsHostFolderRefusal(dir, readPathSecurity,
+      trustedSelfSid(readerNamedIt))
+  elif defined(posix):
+    posixHostFolderJudged(dir, trustedOwners(readerNamedIt)).refusal
+  else:
+    ""
+
+when defined(posix):
+  proc hostFolderJudged*(dir: string; readerNamedIt: bool): PosixJudged =
+    ## ``hostFolderRefusal``, and which folder passed (device, inode), so
+    ## that a writer opens that folder and no other.
+    posixHostFolderJudged(dir, trustedOwners(readerNamedIt))
 
 type HostFileRead* = object
   ## What `readTrustedHostFile` found.
