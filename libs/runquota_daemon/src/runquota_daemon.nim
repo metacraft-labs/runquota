@@ -4964,6 +4964,9 @@ proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool =
   ## opened, and a host identity that persisted. An identity that could not
   ## be persisted is a refusal, so rows would have no honest `host_id` to
   ## carry, and statistics without a host dimension must not be written.
+  ## A waiting store-file finding (the Windows narrower's) is applied first,
+  ## here under the daemon-wide lock, so no capture write follows it.
+  applyStoreFileFinding(daemon.observationStore)
   daemon.observationStore.captureEnabled and daemon.observationHostId.len > 0
 
 # ---------------------------------------------------------------------------
@@ -5345,6 +5348,8 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
   ## "the report was applied and then replaced" — which is exactly what a
   ## partially-applied report would look like: same number of live reports,
   ## different figures in them.
+  # A waiting store-file finding first, so the status below is current.
+  applyStoreFileFinding(daemon.observationStore)
   "{\"observations\":{" &
     "\"capture_enabled\":" & $(daemon.observationCaptureEnabled()) & "," &
     "\"store_path\":" & jsonEscape(daemon.observationStore.path) & "," &

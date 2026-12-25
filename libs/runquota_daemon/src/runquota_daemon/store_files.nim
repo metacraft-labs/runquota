@@ -44,11 +44,13 @@ when defined(posix):
   var oDirectory {.importc: "O_DIRECTORY", header: "<fcntl.h>".}: cint
 
 when defined(windows):
-  import std/[locks, winlean]
+  import std/winlean
   from runquota_ipc/segment_mode import SegmentSecurity, initSegmentSecurity,
     initSegmentDirectorySecurity
 
-import std/[os, strutils, times]
+import std/[locks, os, strutils, times]
+
+import runquota_core/process_owned
 
 import runquota_ipc
 import runquota_observation_store
@@ -303,6 +305,89 @@ proc setAsideStoreNotOwnedBy*(path: string; daemonUid: int): StoreSetAside =
     discard path
     discard daemonUid
 
+# THE NARROWER'S FINDING, HANDED TO THE DAEMON. The narrower runs on a thread
+# of its own (Windows, below), and it does not write the store: what it found
+# -- the store files it could not narrow -- is recorded here, and a daemon
+# thread applies it to the store under the daemon-wide lock, the lock every
+# other reader and writer of the store holds (``applyStoreFileFinding``).
+# Two reasons, both about the store's ``report`` string:
+#   * OWNERSHIP. Under ORC a string belongs to the thread that allocated it,
+#     and freeing it after that thread has exited dereferences a dead heap
+#     (``runquota_core/process_owned``). The store outlives the narrower
+#     thread, so a report the narrower allocated was freed, at the latest when
+#     the store was destroyed after the thread was joined, from a heap that no
+#     longer existed. The finding is kept in process-owned memory instead, and
+#     the report is composed on the daemon thread that stores it.
+#   * MUTUAL EXCLUSION. The daemon writes the report under the daemon-wide
+#     lock (a failed declaration or write folded into the store), which the
+#     narrower never takes. With the narrower out of the store, every access
+#     to the report is under that one lock.
+# The cost: capture turns off when a daemon thread next asks whether capture
+# is enabled or reads the store's status, not at the moment the pass ran.
+# Nothing blocking runs under ``findingLock``: it guards one short copy.
+
+var
+  findingLock: Lock
+  storeFileFinding: OwnedStrings
+    ## At most one finding: the store files a pass could not narrow, not yet
+    ## applied. Process-owned bytes, so which thread frees them does not
+    ## matter.
+initLock(findingLock)
+
+proc recordStoreFileFinding*(exposed: string) =
+  ## Records that ``exposed`` (the narrower's "which files, how") could not be
+  ## narrowed, for the daemon to apply. Called on the narrower's thread; the
+  ## bytes are copied into process-owned memory. A finding already waiting is
+  ## kept: it is the first, and the one the report should name.
+  if exposed.len == 0:
+    return
+  acquire(findingLock)
+  try:
+    if storeFileFinding.len == 0:
+      storeFileFinding.add(exposed)
+  finally:
+    release(findingLock)
+
+proc takeStoreFileFinding(): string =
+  acquire(findingLock)
+  try:
+    if storeFileFinding.len > 0:
+      result = storeFileFinding.at(0)
+      storeFileFinding.clear()
+  finally:
+    release(findingLock)
+
+proc storeFileFindingPending*(): bool =
+  ## Whether a finding waits to be applied (for the tests).
+  acquire(findingLock)
+  try:
+    result = storeFileFinding.len > 0
+  finally:
+    release(findingLock)
+
+proc applyStoreFileFinding*(store: ObservationStore) =
+  ## Applies a waiting narrower finding to ``store``: capture off, the report
+  ## saying which files. Call it on a daemon thread under the daemon-wide
+  ## lock, where every other access to the store is made. A store whose
+  ## capture is already off keeps the report it has: the earlier reason is
+  ## the one that stopped it.
+  if store.isNil or store.status == ssVerifying:
+    # A store still being verified -- the placeholder the daemon serves while
+    # the real one opens -- leaves the finding waiting for the real store;
+    # applied to the placeholder it would be lost.
+    return
+  let exposed = takeStoreFileFinding()
+  if exposed.len == 0 or not store.captureEnabled:
+    return
+  let report = "runquota observation store: " & exposed & "; capture disabled"
+  store.degradeCapture(report)
+  # SAID, because nothing else would: the startup lines that print the
+  # store's report have long been printed when capture turns off here.
+  try:
+    stderr.writeLine("runquotad: " & report)
+  except IOError:
+    discard
+
 when defined(windows):
   ## THE DEFENSIVE BACKSTOP, NOT THE PRIMARY MECHANISM. `narrowStoreDirectory`
   ## is what keeps `-wal`/`-shm` narrow now: an inheritable DACL on the
@@ -324,8 +409,7 @@ when defined(windows):
   ## project.
 
   type
-    NarrowerArgs = tuple[path: string; intervalMillis: int;
-                        store: ObservationStore]
+    NarrowerArgs = tuple[path: string; intervalMillis: int]
 
   var narrowerThread: Thread[NarrowerArgs]
   var narrowerLock: Lock
@@ -339,25 +423,9 @@ when defined(windows):
     release(narrowerLock)
 
   proc narrowPass(args: NarrowerArgs) =
-    let exposed = narrowStoreFiles(args.path)
-    if exposed.len > 0 and args.store.captureEnabled:
-      let report = "runquota observation store: " & exposed &
-        "; capture disabled"
-      # UNDER `narrowerLock`, which `observationStoreReport` takes to read
-      # the report: this thread writes it while the daemon's own threads
-      # may be reading it for the `observations` inspection.
-      acquire(narrowerLock)
-      try:
-        args.store.degradeCapture(report)
-      finally:
-        release(narrowerLock)
-      # SAID, because nothing else would: the startup lines that print the
-      # store's report have long been printed when this pass turns capture
-      # off.
-      try:
-        stderr.writeLine("runquotad: " & report)
-      except IOError:
-        discard
+    # Narrows, and hands what it could not narrow to the daemon: this thread
+    # never touches the store (see THE NARROWER'S FINDING above).
+    recordStoreFileFinding(narrowStoreFiles(args.path))
 
   proc narrowerLoop(args: NarrowerArgs) {.thread.} =
     {.cast(gcsafe).}:
@@ -377,7 +445,9 @@ when defined(windows):
                                store: ObservationStore) =
     ## Starts the periodic re-narrow for ``path``. A non-positive interval,
     ## an empty path or a nil store leaves it inactive, as the ambient
-    ## sampler and retention sweeper represent being turned off.
+    ## sampler and retention sweeper represent being turned off. The thread
+    ## does not receive the store: it records findings, which the daemon
+    ## applies to ``store`` (``applyStoreFileFinding``).
     acquire(narrowerLock)
     let already = narrowerActive
     if not already:
@@ -386,8 +456,7 @@ when defined(windows):
     release(narrowerLock)
     if already or path.len == 0 or intervalMillis <= 0 or store.isNil:
       return
-    createThread(narrowerThread, narrowerLoop,
-      (path, intervalMillis, store))
+    createThread(narrowerThread, narrowerLoop, (path, intervalMillis))
 
   proc stopStoreFileNarrower*() =
     acquire(narrowerLock)
@@ -406,19 +475,13 @@ when defined(windows):
     release(narrowerLock)
 
 proc observationStoreReport*(store: ObservationStore): string =
-  ## ``store.report``, read so that the periodic pass cannot be writing it
-  ## at the same moment (on Windows it runs on a thread of its own and
-  ## writes the report when it turns capture off). "" for no store.
+  ## ``store.report``, with a waiting narrower finding applied first. Called
+  ## under the daemon-wide lock, which every writer of the report holds; the
+  ## narrower thread does not write it. "" for no store.
   if store.isNil:
     return ""
-  when defined(windows):
-    acquire(narrowerLock)
-    try:
-      result = store.report
-    finally:
-      release(narrowerLock)
-  else:
-    result = store.report
+  applyStoreFileFinding(store)
+  store.report
 
 proc createArtifactFile*(path: string): string =
   ## Creates a fleet artifact EMPTY and narrow, and FAILS when anything is
