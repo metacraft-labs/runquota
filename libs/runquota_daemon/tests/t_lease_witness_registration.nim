@@ -9,12 +9,13 @@
 ## NO MOCKS: the real procedures, on a daemon object that serves no socket.
 
 when defined(linux):
-  import std/[json, os, strutils, tables, unittest]
+  import std/[json, options, os, strutils, tables, unittest]
 
   import runquota_core
   import runquota_ipc
   import runquota_daemon {.all.}
   import runquota_daemon/child_identity
+  import runquota_daemon/host_administrator
 
   let own = uint64(getCurrentProcessId())
 
@@ -94,12 +95,23 @@ when defined(linux):
       var lease = ownLease(1)
       lease.witness = LeaseWitness(path: "/sys/fs/cgroup/short", inode: 1)
       daemon.leases[1] = lease
-      check parseJson(daemon.leaseFileEntriesJson){"affected"}.getInt(-1) == 0
+      let everything = Viewer(administrator: true)
+      check parseJson(daemon.leaseFileEntriesJson(everything)){
+        "affected"}.getInt(-1) == 0
       lease.witness.path = "/sys/fs/cgroup/" & repeat('x', 2000)
       daemon.leases[1] = lease
-      let missing = parseJson(daemon.leaseFileEntriesJson)
+      let missing = parseJson(daemon.leaseFileEntriesJson(everything))
       check missing{"affected"}.getInt() == 1
       check $missing{"leases"}[0]{"kinds_left_out"} == "[1]"
+      # The lease's owner sees it named; another user sees the count only.
+      let owner = ownerIdOf(lease.peer)
+      check owner.isSome
+      let mine = parseJson(daemon.leaseFileEntriesJson(Viewer(owner: owner)))
+      check mine{"leases"}.len == 1
+      let other = parseJson(daemon.leaseFileEntriesJson(
+        Viewer(owner: some(owner.get + 1))))
+      check other{"affected"}.getInt() == 1
+      check other{"leases"}.len == 0
 else:
   import ../../../tests/support/reasoned_skip
   platformUnavailable("t_lease_witness_registration", "Linux",

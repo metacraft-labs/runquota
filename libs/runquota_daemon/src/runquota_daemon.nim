@@ -2310,11 +2310,12 @@ proc leaseFileReport*(daemon: RunQuotaDaemon): string =
       "; no lease is granted until it can be created, which each " &
       "admission decision retries"
 
-proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
+proc leaseFileEntriesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## The leases whose record lacks an entry, by name, and why: each is
   ## charged as its fixed fields and strings give, but what the entry would
   ## have told the next daemon (or this one) is not known, and that explains
-  ## how the lease is then treated.
+  ## how the lease is then treated. `affected` counts every such lease; one
+  ## of another owner is not named (`host_administrator.sees`).
   const MostNamed = 16
   var affected = 0
   var named: seq[string] = @[]
@@ -2326,7 +2327,7 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
     if leftOut.len == 0 and lease.fileEntryProblem.len == 0:
       continue
     inc affected
-    if named.len < MostNamed:
+    if named.len < MostNamed and viewer.sees(ownerIdOf(lease.peer)):
       var problems: seq[string] = @[]
       if lease.fileEntryProblem.len > 0:
         problems.add(lease.fileEntryProblem)
@@ -2337,7 +2338,7 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
         ",\"problem\":" & jsonEscape(problems.join("; ")) & "}")
   "{\"affected\":" & $affected & ",\"leases\":[" & named.join(",") & "]}"
 
-proc leaseFileJson(daemon: RunQuotaDaemon): string =
+proc leaseFileJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   let file = daemon.leaseFile
   let state =
     case file.state
@@ -2358,7 +2359,7 @@ proc leaseFileJson(daemon: RunQuotaDaemon): string =
     ",\"charged_as_host\":" & $daemon.leaseFileBrokenTree &
     ",\"discarded\":" & jsonEscape(daemon.leaseFileDiscarded) &
     ",\"unrecorded\":" & $daemon.leaseFileUnrecorded &
-    ",\"entries_missing\":" & daemon.leaseFileEntriesJson() & "}"
+    ",\"entries_missing\":" & daemon.leaseFileEntriesJson(viewer) & "}"
 
 proc milliCpuText(cpu: MilliCpu): string =
   ## CPU in the ONE spelling the product uses for it: milli-CPU with an `m`
@@ -4247,7 +4248,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     # THIS RUN, and the lease file that carries its running leases to the
     # next one: a file it refused is named here with the version found.
     ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
-    ",\"lease_file\":" & daemon.leaseFileJson() & "}"
+    ",\"lease_file\":" & daemon.leaseFileJson(viewer) & "}"
 
 proc planJson(plan: openArray[LeasePlanPhase]): string =
   ## A declared plan as inspected: `null` when none, else its phases.
