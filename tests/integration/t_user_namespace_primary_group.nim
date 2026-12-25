@@ -18,6 +18,9 @@
 ##   tries each group in turn: `sg` wants a password for a group whose
 ##   `/etc/gshadow` entry does not list the account, and that prompt must
 ##   fail at once rather than wait.
+##   When the condition cannot be recreated (no `sg`, or no group `sg` lets
+##   the account into), this case runs alone and fails, naming the missing
+##   prerequisite.
 ## * `a_raw_unshare_is_refused` -- the negative control, and what makes the
 ##   next case mean something: the same `unshare --map-auto` started
 ##   directly is refused by `newuidmap`. Without it a host that accepted any
@@ -125,6 +128,19 @@ when defined(linux):
     quit(runWithoutTerminal([hostTool("sg"), getEnv(ProbeVar), "-c", "true"]))
 
   let primary = Gid(primaryGroupId())
+
+  proc failForPrerequisite(message: string) {.noreturn.} =
+    ## Report a missing prerequisite as a failed case, then stop. Quitting
+    ## before any suite left no result line at all, which the runner's
+    ## verdict (`scripts/test_case_verdict.sh`) refuses as "no case ran".
+    ## The prerequisites fail the test rather than skip it (header), so the
+    ## case they belong to runs and fails, naming what is missing.
+    suite "a subordinate-id namespace from another real gid":
+      test "the_session_has_another_real_gid":
+        echo message
+        fail()
+    quit(1)
+
   if getgid() == primary and getEnv(ReexecVar).len == 0:
     # Recreate the condition: the account's primary gid is the only one
     # `newuidmap` accepts, so run the cases with another one. `sg` asks for
@@ -135,10 +151,9 @@ when defined(linux):
     let groups = supplementaryGroupsToSwitchTo()
     let sg = hostTool("sg")
     if groups.len == 0 or sg.len == 0:
-      echo "PREREQUISITE MISSING: recreating a non-primary real gid needs " &
-        "sg(1) (found '" & sg & "') and a named supplementary group other " &
-        "than the primary one (found none)"
-      quit(1)
+      failForPrerequisite("PREREQUISITE MISSING: recreating a non-primary " &
+        "real gid needs sg(1) (found '" & sg & "') and a named " &
+        "supplementary group other than the primary one (found none)")
     # The copy creates this file before anything else, which tells a case
     # that failed from an `sg` that never started the copy.
     # It lives in a fresh private directory, so no other account can plant
@@ -156,11 +171,11 @@ when defined(linux):
         quit(code)
       refusals.add "sg " & group & " exited " & $code
     removeDir(markerDir)
-    echo "PREREQUISITE MISSING: sg(1) let this account into none of its " &
-      "supplementary groups without a password (" & refusals.join("; ") &
-      "). A group password cannot be given to a test; make the account a " &
-      "member of one of them in /etc/gshadow (`gpasswd -a`)"
-    quit(1)
+    failForPrerequisite("PREREQUISITE MISSING: sg(1) let this account into " &
+      "none of its supplementary groups without a password (" &
+      refusals.join("; ") & "). A group password cannot be given to a " &
+      "test; make the account a member of one of them in /etc/gshadow " &
+      "(`gpasswd -a`)")
 
   if getEnv(ReexecVar).len > 0:
     writeFile(getEnv(ReexecVar), "")
