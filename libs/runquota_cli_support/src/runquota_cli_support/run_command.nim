@@ -262,6 +262,9 @@ proc exitWithStatus*(status: int) {.noreturn.} =
   stderr.flushFile()
   if status in 0 .. 127:
     quit(status)
+  when defined(posix):
+    # The low eight bits of 256 are 0: a failure must not read as success.
+    if status notin 0 .. 255: cExit(255)
   cExit(cint(status))
 
 proc defaultPreferredWidth*(): int =
