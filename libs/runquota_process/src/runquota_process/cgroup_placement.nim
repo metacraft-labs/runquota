@@ -20,11 +20,11 @@
 ##                                grant and memory.max = its memory cap,
 ##                                each only where it has one
 ##       shared/                  only when a launch names it: holds the
-##                                trees whose memory cap mode is off and
-##                                that have no CPU cap, those of launches
-##                                below the `leaf` stage, which only the
-##                                overhead gate uses, and of older
-##                                launchers without a cap
+##                                trees that lie inside their caller's
+##                                own unit, whose memory cap mode is off
+##                                (or below the `leaf` stage) and that have
+##                                no CPU cap, and those of older launchers
+##                                without a cap
 ##     reclaimed/                 cpu.weight 1
 ##       shared/, cap-<pid>-<n>/
 ##     memory-capped/             no CPU file written (`memoryOnlyPlacement`)
@@ -263,7 +263,9 @@ type
     ## so that each stage's cost can be measured on its own; each stage
     ## includes the ones before it. The gate compares each stage with the
     ## one before it, except `mcsControllerRoot` and `mcsController`, which
-    ## it compares each with no cap.
+    ## it compares each with no cap, and `mcsLeaf`, which it cannot compare:
+    ## a tree outside its caller's unit has a leaf of its own at every stage
+    ## (`ownLeafTarget`), and the gate's trees are all placed there.
     mcsControllerRoot = "controller-root"
       ## `+memory` in the root's `cgroup.subtree_control` only: the group
       ## directory gets a memory cgroup of its own and the tree, left in its
@@ -275,11 +277,10 @@ type
       ## `+memory` in the root's and the group's `cgroup.subtree_control`
       ## only; the tree stays in the leaf it would have had without a cap.
     mcsLeaf = "leaf"
-      ## And a leaf of its own per capped tree, entered by an ordinary
-      ## `fork` with no limits written.
+      ## And a leaf of its own per capped tree, with no limits written.
     mcsLimits = "limits"
       ## And the limit writes (`memory.max`, `memory.swap.max`,
-      ## `memory.oom.group`), and spawning with `clone3(CLONE_INTO_CGROUP)`.
+      ## `memory.oom.group`).
     mcsClassify = "classify"
       ## And the reads at the end of the tree that classify how it ended
       ## (`memory.events.local`, `memory.peak`). The full mechanism.

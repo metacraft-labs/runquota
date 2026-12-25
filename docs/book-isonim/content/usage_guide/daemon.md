@@ -499,7 +499,8 @@ free memory.
     `shared` cgroup below `runquota.slice/group-<name>` or
     `runquota.slice/reclaimed`), it is the leaf's `memory.current`. Each tree
     has a `cap-…` leaf of its own, unless its memory cap mode is off
-    (`RUNQUOTA_MEMORY_CAP=none`, or `memoryCap = "off"` in the host file). A
+    (`RUNQUOTA_MEMORY_CAP=none`, or `memoryCap = "off"` in the host file) and
+    the leaf lies inside the systemd unit the run was started in. A
     `shared` leaf, which those trees and older launchers use, holds several,
     so the leases in it are judged together.
   - Otherwise, on Linux, it is the sum of `VmRSS` over the child and its

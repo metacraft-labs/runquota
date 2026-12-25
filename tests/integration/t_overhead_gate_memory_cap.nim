@@ -7,23 +7,28 @@
 ## * The pairing (`memoryCapArms`): `memory-cap` is the whole mechanism
 ##   against none of it; `memory-cap:<stage>` is that stage against the
 ##   stage before it, so each comparison adds exactly one stage, and an
-##   unknown stage is a usage error. Mutation: pairing a stage against
-##   the bottom arm (two stages at once) fails the one-step property.
+##   unknown stage is a usage error. So is `leaf`: the gate's trees have a
+##   leaf of their own at `controller` too, and its arms would be the same.
+##   Mutations: pairing a stage against the bottom arm (two stages at once)
+##   fails the one-step property; accepting `leaf`.
 ## * The argument parsing: `--switch=memory-cap[:STAGE]` reaches the
 ##   configuration as given.
 ## * The probe (`memoryCapProbeLevel`): the level a tree's own cgroup shows
 ##   (none, controller, leaf, limits), from the probe script's output, and
-##   `controller-root`: no memory files on the tree's shared leaf but on the
-##   group directory above it. Each real-launch arm gets a root of its own,
+##   `controller-root`: no memory files on the tree's leaf but on the group
+##   directory above it. Each real-launch arm gets a root of its own,
 ##   as in the gate. Mutation: the placement enabling the controller in the
 ##   group directory at `controller-root` too (the ON arm then shows
-##   `controller` and the check refuses it).
+##   `leaf` and the check refuses it).
 ## * THE CONFIGURATION CHECK PASSES ONLY ARMS THAT REALLY APPLY THEIR
 ##   STAGE, AND REFUSES A VACUOUS ON ARM, with real launches: for every
 ##   switch, each arm's environment, exactly as the gate builds it
 ##   (`memoryCapArms`), is resolved into a launch, the gate's probe script
 ##   runs in that launch's real cgroup, and `memoryCapConfigProblem` must
 ##   accept what it saw. An arm whose cap is left out must be refused.
+##   In a delegated unit with a limit the test's roots lie inside the test's
+##   own unit, where the gate never runs: a tree at `controller` then stays
+##   in the shared leaf, and the check must refuse that.
 ##   Mutations: the switch leaving the ON arm's cap out (every switch's
 ##   real launch then shows a lower level, and the check that must accept
 ##   fails); a check that accepts any level (the vacuous arm is accepted).
@@ -81,7 +86,7 @@ when defined(linux):
 
   suite "the overhead gate's memory-cap switch":
     test "each comparison adds exactly one stage":
-      let order = [mclNone, mclController, mclLeaf, mclLimits]
+      let order = [mclNone, mclLeaf, mclLimits]
       proc rank(level: MemoryCapLevel): int = order.find(level)
       let whole = memoryCapArms("memory-cap")
       check whole[armOff].cap == GateNoMemoryCap
@@ -89,8 +94,8 @@ when defined(linux):
       check whole[armOn].cap == GateMemoryCap
       check whole[armOn].stage == ""
       check whole[armOn].level == mclLimits
-      var previous = "off"
-      for stage in ["controller", "leaf", "limits", "classify"]:
+      for (previous, stage) in [("off", "controller"), ("leaf", "limits"),
+          ("limits", "classify")]:
         let arms = memoryCapArms("memory-cap:" & stage)
         check arms[armOn].stage == stage
         check arms[armOn].cap == GateMemoryCap
@@ -107,7 +112,14 @@ when defined(linux):
           check arms[armOff].level == arms[armOn].level
         else:
           check rank(arms[armOn].level) == rank(arms[armOff].level) + 1
-        previous = stage
+      # The stage left out: `controller` shows what `leaf` shows.
+      check memoryCapArms("memory-cap:controller")[armOn].level ==
+        memoryCapArms("memory-cap:limits")[armOff].level
+      try:
+        discard memoryCapArms("memory-cap:leaf")
+        check false
+      except ValueError as refusal:
+        check "both arms would do the same" in refusal.msg
       # `controller-root` is a measurement beside the chain, not a step of
       # it: the controller in the root only, against no cap.
       let rootOnly = memoryCapArms("memory-cap:controller-root")
@@ -185,7 +197,7 @@ when defined(linux):
         check "RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/inherited" notin env
       for entry in unplaced:
         check not entry.startsWith("RUNQUOTA_CGROUP_ROOT=")
-      for switch in ["memory-cap:leaf", "memory-cap:default"]:
+      for switch in ["memory-cap:controller", "memory-cap:default"]:
         checkpoint(switch)
         var cfg = parseGateArgs(["--case=reprobuild-64", "--switch=" & switch])
         let scratch = createTempDir("rqgrb", "")
@@ -197,8 +209,8 @@ when defined(linux):
           check "whole memory cap" in refusal.msg
 
     test "the switch is parsed as given":
-      let cfg = parseGateArgs(["--case=run-64", "--switch=memory-cap:leaf"])
-      check cfg.switch == "memory-cap:leaf"
+      let cfg = parseGateArgs(["--case=run-64", "--switch=memory-cap:limits"])
+      check cfg.switch == "memory-cap:limits"
       check isMemoryCapSwitch(cfg.switch)
       check isMemoryCapSwitch("memory-cap")
       check not isMemoryCapSwitch("cgroups")
@@ -220,7 +232,13 @@ when defined(linux):
         "parentmemory=1\n", GateMemoryCapBytes) == mclControllerRoot
       check memoryCapProbeLevel("cgroup=/u/r/group-x/shared\nmemory=0\n" &
         "parentmemory=0\n", GateMemoryCapBytes) == mclNone
+      # The same in a leaf of the tree's own, which is where a tree outside
+      # its launcher's unit is.
       check memoryCapProbeLevel("cgroup=/u/r/group-x/cap-1-2\nmemory=0\n" &
+        "parentmemory=1\n", GateMemoryCapBytes) == mclControllerRoot
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/cap-1-2\nmemory=0\n" &
+        "parentmemory=0\n", GateMemoryCapBytes) == mclNone
+      check memoryCapProbeLevel("cgroup=/u/r/other/cap-1-2\nmemory=0\n" &
         "parentmemory=1\n", GateMemoryCapBytes) == mclUnknown
       # A tree left in the launcher's own cgroup (placement refused): its
       # slice has memory files, but it is not placed, so it is no level the
@@ -236,8 +254,11 @@ when defined(linux):
       check "on arm" in vacuous
       check "vacuous" in vacuous
       check memoryCapConfigProblem(arms, [mclLimits, mclLimits]).len > 0
-      check memoryCapConfigProblem(memoryCapArms("memory-cap:leaf"),
-        [mclController, mclController]).len > 0
+      check memoryCapConfigProblem(memoryCapArms("memory-cap:limits"),
+        [mclLeaf, mclLeaf]).len > 0
+      # A tree in the shared leaf was not placed as the gate configured it.
+      check memoryCapConfigProblem(memoryCapArms("memory-cap:controller"),
+        [mclNone, mclController]).len > 0
 
     test "the report names the spawn path, and LD_PRELOAD is warned about":
       # The launcher creates every placed tree with clone3, capped or not
@@ -247,7 +268,7 @@ when defined(linux):
       let preload = @["PATH=/bin", "LD_PRELOAD=/x/shim.so"]
       let clean = @["PATH=/bin", "LD_PRELOAD="]
       for switch in ["memory-cap", "memory-cap:controller-root",
-          "memory-cap:controller", "memory-cap:leaf", "memory-cap:limits",
+          "memory-cap:controller", "memory-cap:limits",
           "memory-cap:classify", "memory-cap:default"]:
         checkpoint(switch)
         let arms = memoryCapArms(switch)
@@ -308,9 +329,13 @@ when defined(linux):
         echo "SKIPPED: " & reason
         skip()
       else:
+        # As the launcher decides it (`leafWithinCaller`).
+        let insideCaller = leafWithinCaller(root,
+          callerUnitDir(readFile("/proc/self/cgroup")))
+        echo "  the test's roots lie " &
+          (if insideCaller: "inside" else: "outside") & " its own unit"
         for switch in ["memory-cap", "memory-cap:controller-root",
-                       "memory-cap:controller",
-                       "memory-cap:leaf", "memory-cap:limits",
+                       "memory-cap:controller", "memory-cap:limits",
                        "memory-cap:classify"]:
           let arms = memoryCapArms(switch)
           var observed: array[Arm, MemoryCapLevel]
@@ -319,7 +344,11 @@ when defined(linux):
               switch.replace(":", "-") & "-" & $arm)
           checkpoint switch & ": off " & $observed[armOff] & ", on " &
             $observed[armOn]
-          check memoryCapConfigProblem(arms, observed) == ""
+          if insideCaller and switch == "memory-cap:controller":
+            check observed == [mclNone, mclController]
+            check memoryCapConfigProblem(arms, observed).len > 0
+          else:
+            check memoryCapConfigProblem(arms, observed) == ""
         # The vacuous ON arm: the cap left out (the mode off for the run),
         # the stage still asked for.
         let arms = memoryCapArms("memory-cap")

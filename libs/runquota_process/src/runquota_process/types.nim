@@ -105,10 +105,12 @@ type
       ## The memory-cap mode is OFF for this launch (`RUNQUOTA_MEMORY_CAP=none`
       ## or the host file's `memoryCap = "off"`): nothing is measured. On
       ## Linux a placed tree is otherwise always measured, by a leaf of its
-      ## own; this one joins its group's shared leaf, without the memory
-      ## controller, unless a CPU cap gives it a leaf. So its finish has only
-      ## what the root had reaped, an OOM kill does not end the whole tree,
-      ## and without a CPU cap a lost lease has no witness. A cap or
+      ## own with the memory controller; this one gets no controller. Inside
+      ## its caller's unit it joins its group's shared leaf, unless a CPU cap
+      ## gives it a leaf; outside, it has a leaf of its own
+      ## (`ownLeafTarget`). So its finish has only what the root had reaped,
+      ## an OOM kill does not end the whole tree, and in the shared leaf a
+      ## lost lease has no witness. A cap or
       ## `memoryCapMeasure` outranks it. `launchProcess` reads it in ONE place
       ## (`memoryWanted`).
     cgroup*: CgroupTarget

@@ -39,10 +39,13 @@
 ## `memory-cap` on `reprobuild-64` too, see that case).
 ## The per-task memory cap must add no measurable overhead, so it is judged
 ## one stage of its Linux mechanism at a time (`MemoryCapStage`:
-## `controller`, `leaf`, `limits`, `classify`, each including the ones
-## before it; `controller-root`, the controller enabled in the root only, is
-## the measure of whether its cost grows per level, and like `controller`
-## it is compared with no cap), with cgroup placement ON IN BOTH ARMS so only the cap
+## `controller`, `limits`, `classify`, each including the ones before it;
+## `controller-root`, the controller enabled in the root only, is the
+## measure of whether its cost grows per level, and like `controller` it is
+## compared with no cap). The stage `leaf` has no comparison here: the gate's
+## roots lie outside the gate's own unit, and a tree placed there gets a leaf
+## of its own at every stage and with the cap mode off, so its two arms would
+## do the same. All with cgroup placement ON IN BOTH ARMS so only the cap
 ## differs. Each arm has a gate-owned cgroup root of its own, because
 ## enabling the memory controller on a root is itself what the first stage
 ## costs. The bottom arm is the cap mode off: `RUNQUOTA_MEMORY_CAP=none`,
@@ -336,12 +339,16 @@ type
     mclNone = "none"
       ## No memory controller on the tree's cgroup.
     mclControllerRoot = "controller-root"
-      ## No memory controller on the tree's cgroup (the shared leaf), but
-      ## one on the group directory above it, which it is charged to.
+      ## No memory controller on the tree's cgroup, but one on the group
+      ## directory above it, which it is charged to.
     mclController = "controller"
-      ## The memory controller, in the group's shared leaf.
+      ## The memory controller, in the group's shared leaf. No arm of the
+      ## gate names it: a tree outside its launcher's unit has a leaf of its
+      ## own, and one in the shared leaf comes from a launcher that does not
+      ## do what the gate measures (an older one, given by `--cli`).
     mclLeaf = "leaf"
-      ## A `cap-` leaf of its own, `memory.max` = max.
+      ## The memory controller, in a `cap-` leaf of the tree's own,
+      ## `memory.max` = max: what the stages `controller` and `leaf` show.
     mclLimits = "limits"
       ## A `cap-` leaf with `memory.max` = the gate's cap and
       ## `memory.oom.group` = 1.
@@ -436,7 +443,6 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   ##   memory-cap              none                     cap 1G, all stages
   ##   memory-cap:controller-root none                  cap 1G, controller-root
   ##   memory-cap:controller   none                     cap 1G, controller
-  ##   memory-cap:leaf         cap 1G, controller       cap 1G, leaf
   ##   memory-cap:limits       cap 1G, leaf             cap 1G, limits
   ##   memory-cap:classify     cap 1G, limits           cap 1G, classify
   ##   memory-cap:default      none                     unset (the default)
@@ -446,7 +452,9 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   ## without the feature. A per-run size is a cap in the host file's mode,
   ## kill when the file turns the cap off or is silent. The configuration
   ## check (`memoryCapConfigProblem`) refuses a host where either arm does
-  ## not show its level. ValueError for an unknown stage.
+  ## not show its level. ValueError for an unknown stage, and for `leaf`:
+  ## every tree of the gate has a leaf of its own already at `controller`
+  ## (see the header), so that comparison would pass a cost of nothing.
   ##
   ## ON MACOS (`macos`) the cap has one mechanism, the launcher's own
   ## readings of the tree, so there is one comparison: plain `memory-cap`,
@@ -474,7 +482,7 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
     MemoryCapArm(cap: GateMemoryCap, stage: $stage, level:
       case stage
       of mcsControllerRoot: mclControllerRoot
-      of mcsController: mclController
+      of mcsController: mclLeaf
       of mcsLeaf: mclLeaf
       of mcsLimits, mcsClassify: mclLimits)
   if switch == MemoryCapSwitch:
@@ -489,12 +497,16 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   var stage: MemoryCapStage
   if name.len == 0 or not parseMemoryCapStage(name, stage):
     raise newException(ValueError, "unknown memory-cap stage '" & name &
-      "'; expected controller-root, controller, leaf, limits, classify " &
-      "or default")
+      "'; expected controller-root, controller, limits, classify or " &
+      "default")
   case stage
   of mcsControllerRoot: [none, capped(mcsControllerRoot)]
   of mcsController: [none, capped(mcsController)]
-  of mcsLeaf: [capped(mcsController), capped(mcsLeaf)]
+  of mcsLeaf:
+    raise newException(ValueError, "--switch=" & switch & " compares " &
+      "nothing: the gate's trees have a leaf of their own at the stage " &
+      "'controller' too, so both arms would do the same; measure " &
+      "controller, or limits against leaf")
   of mcsLimits: [capped(mcsLeaf), capped(mcsLimits)]
   of mcsClassify: [capped(mcsLimits), capped(mcsClassify)]
 
@@ -608,18 +620,21 @@ proc memoryCapProbeLevel*(probeOutput: string; capBytes: uint64):
   if not seen or cgroup.len == 0:
     return mclUnknown
   if memory == "0":
-    # The group directory above a shared leaf carries the memory files only
-    # when the root enabled the controller for it (`controller-root`).
+    # The group directory above the leaf carries the memory files only when
+    # the root enabled the controller for it (`controller-root`).
     # Without the probe's `parentmemory` line (an older probe) nothing is
     # claimed about the parent, and the tree reads as uncapped.
-    # Only a placed tree counts: the shared leaf of a group (or reclaimed)
-    # directory. A tree left in the launcher's own cgroup (placement
-    # refused) also has a parent with memory files, a systemd slice's.
+    # Only a placed tree counts: a leaf of its own, or the shared one, in a
+    # group (or reclaimed) directory. A tree left in the launcher's own
+    # cgroup (placement refused) also has a parent with memory files, a
+    # systemd slice's.
     let parentName = cgroup.parentDir.extractFilename
-    let placedShared = cgroup.extractFilename == SharedLeafName and
+    let leafName = cgroup.extractFilename
+    let placed = (leafName == SharedLeafName or
+      leafName.startsWith(CapLeafPrefix)) and
       (parentName.startsWith(GroupDirPrefix) or
        parentName == ReclaimedDirName)
-    if parentMemory == "1" and placedShared:
+    if parentMemory == "1" and placed:
       return mclControllerRoot
     if parentMemory in ["0", ""]:
       return mclNone
@@ -3385,7 +3400,7 @@ runquota_overhead_gate --case=reprobuild-64|run-64|fleet-ship|cargo-jobserver|sy
                               Windows) on run-64; plain memory-cap also on
                               reprobuild-64 (below). Linux: placement on in both
                               arms, the whole mechanism against none, or
-                              STAGE (controller-root|controller|leaf|limits|classify)
+                              STAGE (controller-root|controller|limits|classify)
                               against the stage before it (controller-root
                               and controller against none), or :default
                               (Linux): RUNQUOTA_MEMORY_CAP unset in the ON
