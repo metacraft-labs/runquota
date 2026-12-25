@@ -120,6 +120,12 @@ proc noteHostLinkGranted*(milli: uint32) {.gcsafe.} =
       wakeLink()
 
 when defined(linux):
+  type HostLinkConnect = proc (cid, port: uint32): cint {.nimcall, gcsafe.}
+
+  var hostLinkConnect: HostLinkConnect = vsockConnect
+    ## How the link thread connects to the host. Only a test replaces it,
+    ## to drive the real thread without a hypervisor.
+
   proc readExactFd(fd: cint; size: int; timeoutMs: int;
       data: var string): bool =
     data = newString(size)
@@ -310,7 +316,7 @@ when defined(linux):
         release(linkStatusLock)
         var fd = cint(-1)
         try:
-          fd = vsockConnect(linkCid, linkPort)
+          fd = hostLinkConnect(linkCid, linkPort)
         except OSError as error:
           setLinkStatus(hlLost, error.msg)
         var wasLinked = false

@@ -1363,6 +1363,9 @@ type
     nextLinkId*: uint64
     vmLinksAccepted*: uint64
     vmLinksRefused*: uint64
+    vmLinksTimedOut*: uint64
+      ## Links closed because no `MachineLink` attached them within the
+      ## handshake deadline (`vmLinkHandshakeMillis`).
     vmReportsAccepted*: uint64
     vmReportsRefused*: uint64
       ## Host-link counters: links attached and refused, reports applied and

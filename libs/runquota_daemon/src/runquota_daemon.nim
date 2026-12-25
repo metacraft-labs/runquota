@@ -4004,6 +4004,7 @@ proc vmLinkJson(daemon: RunQuotaDaemon): string =
         else: jsonEscape(daemon.vmLinkError)) &
     ",\"links_accepted\":" & $daemon.vmLinksAccepted &
     ",\"links_refused\":" & $daemon.vmLinksRefused &
+    ",\"links_timed_out\":" & $daemon.vmLinksTimedOut &
     ",\"reports_accepted\":" & $daemon.vmReportsAccepted &
     ",\"reports_refused\":" & $daemon.vmReportsRefused & "}"
 
@@ -12293,18 +12294,34 @@ proc noteConnectionFailure(message: string) {.gcsafe.} =
 # I/O; the one write (`MachineLinked`) happens after it is released.
 # ---------------------------------------------------------------------------
 
-const MaxVmLinks = 256
+const
+  MaxVmLinks = 256
+  VmLinkHandshakeMillis = 5000'i64
+    ## How long an accepted link may take to attach (`MachineLink`). A guest
+    ## sends it as soon as it connects; a connection that does not -- silent,
+    ## or trickling bytes -- is closed when this runs out, so it cannot hold
+    ## one of the `MaxVmLinks` slots for ever. An attached link has no
+    ## deadline.
 
 when defined(linux):
-  type VmLinkConnection = object
-    fd: cint
-    cid: uint32
-    linkId: uint64
-    leaseId: uint64
-      ## The VM the link is attached to; 0 until `MachineLink` succeeded.
-    buffer: string
+  type
+    VmLinkConnection = object
+      fd: cint
+      cid: uint32
+      linkId: uint64
+      acceptedAtMillis: int64
+        ## When it was accepted: the handshake deadline runs from here.
+      leaseId: uint64
+        ## The VM the link is attached to; 0 until `MachineLink` succeeded.
+      buffer: string
+    VmLinkAccept = proc (listener: cint; peerCid: var uint32): cint {.
+      nimcall, gcsafe.}
 
   var
+    vmLinkAccept: VmLinkAccept = vsockAccept
+      ## How the listener accepts a link and learns its peer's CID. Only a
+      ## test replaces it, to drive this loop without a hypervisor.
+    vmLinkHandshakeMillis = VmLinkHandshakeMillis
     vmLinkThread: Thread[void]
     vmLinkRunning = false
     vmLinkListenFd = cint(-1)
@@ -12398,9 +12415,17 @@ when defined(linux):
         var fds = newSeq[TPollfd](2 + links.len)
         fds[0] = TPollfd(fd: vmLinkListenFd, events: POLLIN)
         fds[1] = TPollfd(fd: vmLinkWakeReadFd, events: POLLIN)
+        # Wake no later than the first unattached link's deadline.
+        var timeout = -1
+        let started = monoMillis()
         for i, link in links:
           fds[2 + i] = TPollfd(fd: link.fd, events: POLLIN)
-        if poll(addr fds[0], Tnfds(fds.len), -1) < 0:
+          if link.leaseId == 0'u64:
+            let left = max(0'i64,
+              link.acceptedAtMillis + vmLinkHandshakeMillis - started)
+            if timeout < 0 or left < int64(timeout):
+              timeout = int(left)
+        if poll(addr fds[0], Tnfds(fds.len), cint(timeout)) < 0:
           if osLastError().int32 == EINTR: continue
           break
         if vmLinkStopFlag.load():
@@ -12427,6 +12452,19 @@ when defined(linux):
           if keep[i] and (fds[2 + i].revents and
               (POLLIN or POLLHUP or POLLERR)) != 0:
             keep[i] = links[i].readVmLink()
+        # A link still unattached at its deadline is closed: whatever it
+        # sent, it did not link, and it must not keep a slot.
+        let now = monoMillis()
+        var timedOut = 0'u64
+        for i in 0 ..< links.len:
+          if keep[i] and links[i].leaseId == 0'u64 and
+              now >= links[i].acceptedAtMillis + vmLinkHandshakeMillis:
+            keep[i] = false
+            inc timedOut
+        if timedOut > 0'u64:
+          acquire(sharedDaemon.lock)
+          sharedDaemon.daemon.vmLinksTimedOut += timedOut
+          release(sharedDaemon.lock)
         var remaining: seq[VmLinkConnection] = @[]
         for i in 0 ..< links.len:
           if keep[i]:
@@ -12437,26 +12475,29 @@ when defined(linux):
         links = remaining
         if (fds[0].revents and POLLIN) != 0:
           var cid = 0'u32
-          let fd = vsockAccept(vmLinkListenFd, cid)
+          let fd = vmLinkAccept(vmLinkListenFd, cid)
           if fd >= 0:
             if links.len >= MaxVmLinks:
-              discard posix.close(fd)
+              # Counted before it is closed, as a timed-out link is: whoever
+              # sees the close then finds it in `links_refused`.
               acquire(sharedDaemon.lock)
               inc sharedDaemon.daemon.vmLinksRefused
               release(sharedDaemon.lock)
+              discard posix.close(fd)
             else:
               setNonBlocking(fd)
               acquire(sharedDaemon.lock)
               inc sharedDaemon.daemon.nextLinkId
               let linkId = sharedDaemon.daemon.nextLinkId
               release(sharedDaemon.lock)
-              links.add(VmLinkConnection(fd: fd, cid: cid, linkId: linkId))
+              links.add(VmLinkConnection(fd: fd, cid: cid, linkId: linkId,
+                acceptedAtMillis: monoMillis()))
       for link in links.mitems:
         link.closeVmLink()
 
-  proc startVmLinkListener(port: uint32): string =
-    ## Listen for guest links. "" on success, else why not; the daemon
-    ## serves leases either way, and every VM is then charged its shape.
+  proc startVmLinkListenerOnFd(listenFd: cint): string =
+    ## Serve guest links accepted from `listenFd` (`vmLinkAccept`) on the
+    ## listener thread. "" on success, else why not.
     var fds: array[2, cint]
     if pipe(fds) != 0:
       return "cannot create the link listener's wake pipe: " &
@@ -12464,18 +12505,25 @@ when defined(linux):
     for fd in fds:
       discard fcntl(fd, F_SETFD, FD_CLOEXEC)
       setNonBlocking(fd)
-    try:
-      vmLinkListenFd = vsockListen(port)
-    except OSError as error:
-      discard posix.close(fds[0])
-      discard posix.close(fds[1])
-      return error.msg
+    vmLinkListenFd = listenFd
     vmLinkWakeReadFd = fds[0]
     vmLinkWakeFd = fds[1]
     vmLinkStopFlag.store(false)
     createThread(vmLinkThread, vmLinkListenerMain)
     vmLinkRunning = true
     ""
+
+  proc startVmLinkListener(port: uint32): string =
+    ## Listen for guest links. "" on success, else why not; the daemon
+    ## serves leases either way, and every VM is then charged its shape.
+    var listenFd: cint
+    try:
+      listenFd = vsockListen(port)
+    except OSError as error:
+      return error.msg
+    result = startVmLinkListenerOnFd(listenFd)
+    if result.len > 0:
+      discard posix.close(listenFd)
 
   proc stopVmLinkListener() =
     if not vmLinkRunning:
