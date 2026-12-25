@@ -259,21 +259,34 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
     if options.fromStdin:
       var line = ""
       if not stdin.readLine(line):
-        lease.release()
-        stderr.writeLine("runquota vm hold: no VM was started; released")
-        return 0
-      let fields = line.splitWhitespace()
-      try:
-        if fields.len < 1 or fields.len > 2:
-          raise newException(ValueError, "expected '<pid> [<vsock-cid>]'")
-        pid = uint64(parseBiggestUInt(fields[0]))
-        if fields.len == 2:
-          cid = uint32(parseUInt(fields[1]))
-      except ValueError, RangeDefect:
-        lease.release()
-        stderr.writeLine("runquota vm hold: could not read '" & line &
-          "' as '<pid> [<vsock-cid>]'; released")
-        return 2
+        # THE PROVIDER ENDED BEFORE IT REPORTED THE VM. It may have started
+        # the VM first: then releasing would leave a running VM uncounted.
+        # With a probe, ask it within the grace, as after a restart: a
+        # running process is held (at the full shape; a link only if the
+        # probe names a CID), and gone or not running releases.
+        if options.restartGraceSec > 0:
+          stderr.writeLine("runquota vm hold: the provider ended before " &
+            "reporting the VM; asking the probe")
+          detachStreams()
+          pid = followRestart(options, 0'u64, cid)
+        if pid == 0'u64:
+          lease.release()
+          if options.restartGraceSec == 0:
+            stderr.writeLine("runquota vm hold: no VM was started; released")
+          return 0
+      else:
+        let fields = line.splitWhitespace()
+        try:
+          if fields.len < 1 or fields.len > 2:
+            raise newException(ValueError, "expected '<pid> [<vsock-cid>]'")
+          pid = uint64(parseBiggestUInt(fields[0]))
+          if fields.len == 2:
+            cid = uint32(parseUInt(fields[1]))
+        except ValueError, RangeDefect:
+          lease.release()
+          stderr.writeLine("runquota vm hold: could not read '" & line &
+            "' as '<pid> [<vsock-cid>]'; released")
+          return 2
     let kind = if cid != 0'u32: vmLinkVsock else: vmLinkNone
     var linkKind = kind
     try:
