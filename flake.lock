@@ -1173,11 +1173,11 @@
     "nim-shm-lease": {
       "flake": false,
       "locked": {
-        "lastModified": 1796638973,
-        "narHash": "sha256-X+ix1hY3iwu11sqjngUC8EEc0lfYbCyt5CNrY2j9TLU=",
+        "lastModified": 1796751467,
+        "narHash": "sha256-CD7I/lzxmZVTzBSATaj5QK4RGPeNlnvoeCDV8+WM8kI=",
         "owner": "metacraft-labs",
         "repo": "nim-shm-lease",
-        "rev": "41089ceb88875a2fec2a090b9c7c27cf7515fe0a",
+        "rev": "034e641df1a3e81ca05e356e399c862ef66c3951",
         "type": "github"
       },
       "original": {
