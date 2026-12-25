@@ -232,20 +232,25 @@ when defined(posix):
   import runquota_ipc
   import runquota_protocol/client_namespaces
 
-  proc helloOkPayload(socketPath: string; hello: HelloMessage): string =
+  template helloOkPayload(socketPath: string; hello: HelloMessage): string =
     ## The raw `HelloOk` payload a real daemon answers `hello` with on
     ## `socketPath`. Spoken on the wire directly, because the client library
     ## decodes the answer and keeps no bytes; a decoder that accepts the
     ## trailing class would hide exactly the field this case is about.
-    var connection = connectEndpoint(endpointForPath(socketPath))
-    defer: connection.close()
-    connection.sendFrame(encodeFrame(rqHello, FrameFlagRequest, 1'u64,
-      encodeHello(hello)))
-    var frame: RqspFrame
-    var diagnostic = okDiagnostic()
-    check connection.receiveFrame(frame, diagnostic, 5000)
-    check frame.header.messageKind == rqHelloOk
-    frame.payload
+    ##
+    ## A template because it checks ("Checks in a helper", tests/README.md).
+    block:
+      var connection = connectEndpoint(endpointForPath(socketPath))
+      var frame: RqspFrame
+      try:
+        connection.sendFrame(encodeFrame(rqHello, FrameFlagRequest, 1'u64,
+          encodeHello(hello)))
+        var diagnostic = okDiagnostic()
+        check connection.receiveFrame(frame, diagnostic, 5000)
+        check frame.header.messageKind == rqHelloOk
+      finally:
+        connection.close()
+      frame.payload
 
   proc classAwareHello(): HelloMessage =
     ## The Hello the current client library sends (`runquota_client.connect`).

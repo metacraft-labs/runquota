@@ -37,19 +37,23 @@ when defined(posix):
   import daemon_restart_fixture
   import sized_sub_lease_fixture
 
-  proc overlap(client: var RunQuotaClient; session: var RunQuotaSession;
-               parent: ParentLeaseRef): bool =
+  template overlap(client: var RunQuotaClient; session: var RunQuotaSession;
+                   parent: ParentLeaseRef): bool =
     ## Whether two sized requests of 600 MiB run at once under `parent`.
     ## When they do they must hold nothing, and when not, 600 MiB.
-    var first = session.askFor(parent, "first", 600 * MiB)
-    var second = session.askFor(parent, "second", 600 * MiB)
-    check first.granted
-    result = second.granted
-    check client.rowOf("first").memoryHeld ==
-      (if result: 0'u64 else: 600 * MiB)
-    first.lease.release()
-    check session.awaitGrant(second)
-    second.lease.release()
+    ##
+    ## A template because it checks ("Checks in a helper", tests/README.md).
+    block:
+      var first = session.askFor(parent, "first", 600 * MiB)
+      var second = session.askFor(parent, "second", 600 * MiB)
+      check first.granted
+      let together = second.granted
+      check client.rowOf("first").memoryHeld ==
+        (if together: 0'u64 else: 600 * MiB)
+      first.lease.release()
+      check session.awaitGrant(second)
+      second.lease.release()
+      together
 
   proc connectAnnouncing(socket: string; minor: uint16): RunQuotaClient =
     ## A client whose `Hello` announces `minor` and that sends what a client

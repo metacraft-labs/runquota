@@ -538,8 +538,15 @@ for test_file in "${test_files[@]}"; do
   done <<<"${verdict}"
 
   if [ "${status}" -ne 0 ]; then
-    echo "=== TEST FAILED (exit ${status}): ${test_file}" >&2
-    failures+=("${test_name} (exit ${status}) [${test_file}]")
+    # WITH ITS VIOLATIONS: a check that failed in a helper proc leaves every
+    # case `[OK]`, and "exit 1" alone would send the reader looking for a
+    # `[FAILED]` line that is not there.
+    joined=""
+    for violation in ${violations[@]+"${violations[@]}"}; do
+      joined+="; ${violation}"
+    done
+    echo "=== TEST FAILED (exit ${status}${joined}): ${test_file}" >&2
+    failures+=("${test_name} (exit ${status}${joined}) [${test_file}]")
     continue
   fi
   if [ "${#violations[@]}" -gt 0 ]; then

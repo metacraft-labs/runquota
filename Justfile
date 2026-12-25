@@ -18,6 +18,7 @@ test:
     bash scripts/run_tests.sh 2>&1 | tee test-logs/test.log || rc=$?; \
     bash scripts/static_helper_gate.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     bash tests/test_runner_streams_only_this_runs_test_log.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
+    bash tests/test_runner_names_a_check_that_no_case_carries.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     bash tests/test_downstream_lane_substitutes_runquota.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     exit $rc
 

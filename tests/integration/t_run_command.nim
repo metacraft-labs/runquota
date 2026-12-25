@@ -782,7 +782,8 @@ when defined(posix):
           "playwright", "npm"]:
         check name in result.output
 
-    proc teachTwoBusy(env: StringTableRef; key: string) =
+    # Templates because they check ("Checks in a helper", tests/README.md).
+    template teachTwoBusy(env: StringTableRef; key: string) =
       ## Three runs granted the whole 4-slot budget (`--width 1:4`) that
       ## keep two CPUs busy for 4 s, with `profiles` on: the daemon records
       ## each run's peak from the CPU profile `run` sends only then.
@@ -795,7 +796,7 @@ when defined(posix):
         check teach.code == 0
         check "width=4" in teach.output
 
-    proc teachOneBusy(env: StringTableRef; key: string) =
+    template teachOneBusy(env: StringTableRef; key: string) =
       ## Three runs granted 3 slots (`--width 1:3`) that keep one CPU busy
       ## for 3 s, with `profiles` on. Room left unused then needs 4 CPUs free
       ## of other load, which a shared host has far more often than the 5 a

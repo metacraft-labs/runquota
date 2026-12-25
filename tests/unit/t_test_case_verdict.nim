@@ -24,13 +24,20 @@
 ##    had on Linux and Windows).
 ## 6. `skipBecause` after a failed check leaves the case FAILED: `skip()`
 ##    alone would overwrite the failure with `[SKIPPED]`.
-## 7. CONTROL: an ordinary passing case passes, so the verdict does not reject
-##    everything.
+## 7. A check that fails on another thread leaves its case `[OK]`, and is a
+##    violation that names the case and the check, whatever the exit status.
+##    A thread and not a helper `proc`: Nim compilers differ on the `proc`,
+##    and none of them marks the case from a thread.
+## 8. A check that fails outside every case is a violation too.
+## 9. CONTROLS: an ordinary passing case passes, so the verdict does not reject
+##    everything; a failed check in a case that reports `[FAILED]`, and a case
+##    that prints the words "Check failed" itself, are no violation.
 ##
 ## Each clause names the change that makes it fail. Mutations: make the
 ## script stop reporting the zero-case violation (1 fails); stop requiring a
 ## reason line (4 fails); drop the `SKIPPED:`-then-`[OK]` rule (5 fails); make
-## `skipBecause` call `skip()` unconditionally (6 fails).
+## `skipBecause` call `skip()` unconditionally (6 fails); drop the rule for a
+## failed check under `[OK]` (7 fails), or the one after the last line (8 fails).
 ##
 ## NO MOCKS: the real compiler, real binaries, the real script under `bash`.
 
@@ -104,6 +111,33 @@ if mode == "failedThenSkipped":
     test "a check fails before the skip":
       check 1 == 2
       skipBecause("too late to skip")
+
+proc checkOnAThread() {.thread.} =
+  {.cast(gcsafe).}:
+    check 1 == 2
+
+if mode in ["threadCheck", "threadCheckQuiet"]:
+  suite "threads":
+    test "a check fails on another thread":
+      var worker: Thread[void]
+      createThread(worker, checkOnAThread)
+      joinThread(worker)
+    test "an ordinary case after it":
+      check true
+  if mode == "threadCheckQuiet":
+    quit(0)
+
+if mode == "checkOutsideACase":
+  suite "outside":
+    test "an ordinary case":
+      check true
+  check 1 == 2
+
+if mode == "saysTheWords":
+  suite "words":
+    test "a case that prints the words":
+      echo "Check failed: this is only text"
+      check true
 """ % [nimLiteral(SupportModule)]
 
 type
@@ -250,6 +284,43 @@ suite "the runner's verdict on what a test binary ran":
     check ran.exitCode != 0
     let verdict = verdictOf(dir, ran)
     check verdict.cases == (0, 1, 0)
+
+  test "a failed check whose case reported [OK] is a violation":
+    # The second mode ends with `quit(0)`: the verdict is all that is left.
+    for (mode, exitCode) in {"threadCheck": 1, "threadCheckQuiet": 0}:
+      let ran = run(modes, mode)
+      checkpoint mode & "\n" & ran.output
+      check ran.exitCode == exitCode
+      let verdict = verdictOf(dir, ran)
+      check verdict.exitCode == 1
+      check verdict.cases == (2, 0, 0)
+      check verdict.violations.len == 1 and
+        verdict.violations[0].startsWith("case \"a check fails on another " &
+          "thread\" reported [OK] after a failed check: ") and
+        "Check failed: 1 == 2" in verdict.violations[0]
+
+  test "a failed check outside every case is a violation":
+    let ran = run(modes, "checkOutsideACase")
+    checkpoint ran.output
+    let verdict = verdictOf(dir, ran)
+    check verdict.exitCode == 1
+    check verdict.cases == (1, 0, 0)
+    check verdict.violations.len == 1 and
+      verdict.violations[0].startsWith("no case reported a result after " &
+        "a failed check: ")
+
+  test "CONTROL: a failed check in a failed case is no violation":
+    let verdict = verdictOf(dir, run(modes, "failedThenSkipped"))
+    check verdict.exitCode == 0
+    check verdict.violations.len == 0
+
+  test "CONTROL: a case that prints the words is no violation":
+    let ran = run(modes, "saysTheWords")
+    checkpoint ran.output
+    let verdict = verdictOf(dir, ran)
+    check verdict.exitCode == 0
+    check verdict.cases == (1, 0, 0)
+    check verdict.violations.len == 0
 
   test "CONTROL: an ordinary passing case passes":
     let ran = run(modes, "pass")

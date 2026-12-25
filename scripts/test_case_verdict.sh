@@ -54,7 +54,16 @@
 #     announces that the CASE did not run, so `[OK]` after it is a pass for a
 #     clause that never executed. A case that skips one clause of several says
 #     so in another form (`SKIPPED (the reclaimed cgroup check only): ...`),
-#     which this rule leaves alone.
+#     which this rule leaves alone;
+#   * a failed check with no `[FAILED]` case to carry it. `check` marks the
+#     case it is written in. In a helper `proc`, or on another thread, it
+#     cannot reach that case: it prints `Check failed: ...`, sets the exit
+#     status, and the case reports `[OK]`. The exit status is then the only
+#     trace, and a later `quit(0)` removes that one too. The result line
+#     after the check must be `[FAILED]`; one with no result line after it
+#     is a violation as well. Only the console formatter's own line counts,
+#     `<file>(<line>, <column>): Check failed: ...`, not a test that prints
+#     the words.
 #
 # OUTPUT, one record per line, for `scripts/run_tests.sh` to read:
 #
@@ -84,13 +93,24 @@ failed=0
 skipped=0
 reason=""
 announced_skip=""
+failed_check=""
 violations=0
 ansi_re=$'^(.*)\033\\[[0-9;]*[A-Za-z](.*)$'
+check_re='\([0-9]+, [0-9]+\): Check failed: '
 reason_re='^(SKIPPED|CAPABILITY|skip):[[:space:]]*(.*)$'
 
 violation() {
   printf 'violation\t%s\n' "$1"
   violations=$((violations + 1))
+}
+
+# A check that failed since the last result line, under a result line that is
+# not `[FAILED]`: `$1` names what came instead.
+unmarked_check() {
+  if [ -n "${failed_check}" ]; then
+    violation "$1 after a failed check: ${failed_check}; a check in a helper proc or on another thread does not mark its case (use a template, or return the value and check it in the case)"
+    failed_check=""
+  fi
 }
 
 # The text after a result marker: the case's name.
@@ -111,11 +131,13 @@ while IFS= read -r line || [ -n "${line}" ]; do
     if [ -n "${announced_skip}" ]; then
       violation "case \"$(case_name "[OK]")\" printed \"SKIPPED: ${announced_skip}\" and still reported [OK]; a case whose clause did not run must skip, not pass"
     fi
+    unmarked_check "case \"$(case_name "[OK]")\" reported [OK]"
     reason=""
     announced_skip=""
     ;;
   "[FAILED]"*)
     failed=$((failed + 1))
+    failed_check=""
     reason=""
     announced_skip=""
     ;;
@@ -125,11 +147,15 @@ while IFS= read -r line || [ -n "${line}" ]; do
     if [ -z "${reason}" ]; then
       violation "case \"${name}\" skipped without a reason line (SKIPPED: / CAPABILITY: / skip:)"
     fi
+    unmarked_check "case \"${name}\" reported [SKIPPED]"
     printf 'skipped-case\t%s\t%s\n' "${name}" "${reason}"
     reason=""
     announced_skip=""
     ;;
   *)
+    if [ -z "${failed_check}" ] && [[ ${trimmed} =~ ${check_re} ]]; then
+      failed_check="${trimmed//$'\t'/ }"
+    fi
     if [[ ${trimmed} =~ ${reason_re} ]] && [ -n "${BASH_REMATCH[2]}" ]; then
       text="${BASH_REMATCH[2]}"
       reason="${reason:+${reason}; }${text}"
@@ -140,6 +166,7 @@ while IFS= read -r line || [ -n "${line}" ]; do
     ;;
   esac
 done <"${log}"
+unmarked_check "no case reported a result"
 
 printf 'cases\t%d\t%d\t%d\n' "${ok}" "${failed}" "${skipped}"
 if [ $((ok + failed + skipped)) -eq 0 ]; then
