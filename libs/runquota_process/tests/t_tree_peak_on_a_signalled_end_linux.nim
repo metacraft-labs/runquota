@@ -63,6 +63,10 @@ when defined(linux):
 const
   MiB = 1'u64 shl 20
   HookMiB = 64
+  ## What a figure that includes the hook reaches at least. Half: memory that
+  ## a host short of memory swaps out while the hook still allocates is in no
+  ## peak. The root alone uses a few MiB.
+  HookSeen = HookMiB.uint64 * MiB div 2
   BurnLimitMs = 90_000
     ## The longest a hook may take to use its CPU time on a full host.
 
@@ -209,7 +213,7 @@ when defined(linux):
         check not info.cgroupPath.endsWith("/shared")
         # The leaf measured the whole tree, the unreaped hook included.
         check done.memoryCapMeasured
-        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        check done.memoryPeakBytes >= HookSeen
         # ...in a field of its own: it counts page cache, so it is not
         # folded into the peak a later run of the command is sized by.
         check done.peakResidentMemoryBytes < HookMiB.uint64 * MiB
@@ -247,7 +251,7 @@ when defined(linux):
         check fileExists(marker) # the hook did hold the memory
         check done.exited and done.exitCode == 124
         check done.memoryCapMeasured
-        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        check done.memoryPeakBytes >= HookSeen
         # ...which the root's rusage alone does not see (the defect).
         check done.totals.maxRssBytes < HookMiB.uint64 * MiB
         removeDir(repo)
@@ -383,9 +387,9 @@ when defined(linux):
         child.close()
         check done.exited and done.exitCode == 0
         check done.memoryCapMeasured
-        check done.memoryPeakBytes >= HookMiB.uint64 * MiB
+        check done.memoryPeakBytes >= HookSeen
         # wait4 sees a hook that was reaped: the old figure agrees here.
-        check done.totals.maxRssBytes >= HookMiB.uint64 * MiB
+        check done.totals.maxRssBytes >= HookSeen
         # Every process was waited for: nothing says a part is missing.
         check not done.leafCpuBeyondTotals
         check not done.figuresCoverPartOfTree()

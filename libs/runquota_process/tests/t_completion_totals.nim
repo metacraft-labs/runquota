@@ -6,7 +6,7 @@
 ## both reports a macOS child 1024 times larger than it was, and the daemon
 ## stores that as the command's peak memory -- the figure admission sizes
 ## the next run with. The child below touches a known amount of memory, so
-## the reported peak must land between that amount and a few times it.
+## the reported peak must land between half of that amount and four times it.
 ## Falsifying mutation: scale `ru_maxrss` by 1024 on macOS (or leave it
 ## unscaled on Linux) and the peak is off by three orders of magnitude, far
 ## outside the window.
@@ -14,6 +14,12 @@
 ## NO MOCKS: the real launcher, a real child (this binary re-executed), the
 ## kernel's own accounting. The window is wide on purpose (the allocator and
 ## the runtime add some resident memory); the bug it catches is 1000x.
+##
+## WHY HALF, not the whole amount. The peak is of memory that is resident at
+## one time, and a host that is short of memory swaps the first pages out while
+## the child still touches the last ones. One such run reported 0.2 % less than
+## was touched. The kernel's counter is approximate as well. A missing or extra
+## factor of 1024 is still far outside.
 import std/[os, strutils, unittest]
 
 import runquota_process
@@ -46,7 +52,7 @@ when defined(posix):
       check completion.totals.known
       let touched = uint64(TouchMiB) * 1024'u64 * 1024'u64
       checkpoint "maxRssBytes " & $completion.totals.maxRssBytes
-      check completion.totals.maxRssBytes >= touched
+      check completion.totals.maxRssBytes >= touched div 2
       check completion.totals.maxRssBytes <= touched * 4'u64
       # The loop is tens of milliseconds of CPU at the least; the touch of
       # 192 MiB adds system time. Zero would mean the rusage was dropped.

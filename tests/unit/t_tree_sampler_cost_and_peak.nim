@@ -198,9 +198,10 @@ when defined(linux):
         let single = completion.totals.maxRssBytes
         checkpoint "sampled peak " & $peak & " B, ru_maxrss " & $single & " B"
         check completion.totals.known
-        # ONE holder's worth, at least: the control that `ru_maxrss` saw a
-        # holder at all, so the comparison below is not against nothing.
-        check single >= uint64(holdMiB) * 1024'u64 * 1024'u64
+        # HALF of one holder's worth, at least: the control that `ru_maxrss`
+        # saw a holder at all, so the comparison below is not against nothing.
+        # Not all of it: a host short of memory swaps some of it out.
+        check single >= uint64(holdMiB) * 1024'u64 * 1024'u64 div 2'u64
         # The four held at once, sampled as one tree.
         check peak > 2'u64 * single
         check peak >= uint64(holders * holdMiB) * 1024'u64 * 1024'u64 *
