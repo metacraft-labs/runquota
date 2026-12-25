@@ -1352,7 +1352,8 @@ proc runRun*(args: seq[string];
       cpuProfile = completion.cpuProfile,
       sizing = completion.finishSizing(),
       memoryCap = capBlock,
-      partialTree = completion.figuresCoverPartOfTree())
+      partialTree = completion.figuresCoverPartOfTree(),
+      memoryFigures = completion.finishMemoryFigures())
     lease.release()
     pressure.reportEnded(session)
     session.closeSession()

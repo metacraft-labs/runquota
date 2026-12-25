@@ -322,6 +322,18 @@ proc finishMemoryCap*(completion: ProcessCompletion;
     capReached: completion.capReached and not killedForCap,
     exceededAdvisory: completion.capExceeded and not killedForCap)
 
+proc finishMemoryFigures*(completion: ProcessCompletion): FinishMemoryFigures =
+  ## The memory figures of the finish: what the launcher read of the tree's
+  ## own cgroup, each with its flag. With `memory-need` off nothing was read
+  ## and the finish has no such block.
+  let need = completion.memoryNeed
+  FinishMemoryFigures(
+    needKnown: need.known, needBytes: need.bytes,
+    needCoversRun: need.coversRun,
+    leafPeakKnown: need.leafPeakKnown, leafPeakBytes: need.leafPeakBytes,
+    leafSwapPeakKnown: need.leafSwapPeakKnown,
+    leafSwapPeakBytes: need.leafSwapPeakBytes)
+
 proc factorText(factorMilli: uint32): string =
   ## `2`, `1.5`, `2.25`: the factor as the host file writes it.
   result = $(factorMilli div 1000'u32)

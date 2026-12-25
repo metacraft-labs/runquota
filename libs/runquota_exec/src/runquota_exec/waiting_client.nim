@@ -56,6 +56,7 @@ proc withoutLearnableFigures*(completion: ProcessCompletion):
   result.memoryCapMeasured = false
   result.memoryPeakBytes = 0'u64
   result.memoryPeakSource = mpsNone
+  result.memoryNeed = MemoryNeed()
   result.cpuProfile = CpuProfile()
   result.memoryProfile = MemoryProfile()
 

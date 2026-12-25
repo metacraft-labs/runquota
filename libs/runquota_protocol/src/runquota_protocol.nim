@@ -27,8 +27,8 @@ const ClassSocketsServed* = defined(linux)
 const RqspProtocolMinor* = (when ClassSocketsServed: 41'u16 else: 41'u16)
   ## MINOR 41 (`MemoryFiguresMinor`) ON BOTH ARMS: a finish may carry the
   ## memory its tree could not give back and the memory and swap peaks of the
-  ## tree's own cgroup. No launcher here measures them yet; a daemon records what a
-  ## client sends.
+  ## tree's own cgroup. The launchers here send them with `memory-need` on; a
+  ## daemon records what a client sends.
   ##
   ## MINOR 40 (`LeaseWitnessMinor`) ON BOTH ARMS: `LeaseRunning` may name the
   ## cgroup of the lease's tree. Only a Linux client has one to name; a

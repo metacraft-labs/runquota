@@ -1043,9 +1043,10 @@ Schema version 19 adds six nullable columns to `executions`: `need_bytes`,
 `stated_memory_bytes` and `capture_reason`. Rows from before hold NULL in
 all of them, which means "not recorded"; `need_covers_run` is there
 exactly when `need_bytes` is. They are recorded and shown, and nothing is
-sized, capped or admitted by them. **No RunQuota launcher sends the need or
-the two peaks yet**, so these stay NULL until one does or another client
-reports them. `leaf_swap_peak_bytes` is the swap the run's cgroup used at its
+sized, capped or admitted by them. RunQuota's launchers
+send the need and the two peaks only with the `memory-need` measurement on,
+which is off by default, and only for a tree in a cgroup of its own (Linux);
+otherwise these stay NULL unless another client reports them. `leaf_swap_peak_bytes` is the swap the run's cgroup used at its
 peak, which `leaf_peak_bytes` does not count; 0 is a measured zero. `need_bytes` is
 the largest of several readings; with `need_covers_run` 0 the readings stopped
 before the run ended. The largest need of a key is computed from

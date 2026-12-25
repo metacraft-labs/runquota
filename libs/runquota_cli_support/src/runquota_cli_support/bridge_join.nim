@@ -489,7 +489,8 @@ when defined(posix):
           totals = completion.totals,
           cpuProfile = completion.cpuProfile,
           sizing = completion.finishSizing(),
-          partialTree = completion.figuresCoverPartOfTree())
+          partialTree = completion.figuresCoverPartOfTree(),
+          memoryFigures = completion.finishMemoryFigures())
         lease.release()
         session.closeSession()
       except RunQuotaClientError as error:

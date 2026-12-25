@@ -174,8 +174,9 @@ exit codes are those of the other verbs. `--json` carries the same figures:
 The two memory figures `leaf_peak_bytes` and `need_bytes` are for reading
 only: no reservation and no memory cap is taken from them. `null` means not
 measured, never zero. Both fall again when retention removes the rows that
-held them. RunQuota's own launchers do not send these two figures yet, so they
-are missing for a run started with `runquota run`.
+held them. RunQuota's own launchers send these two figures only with
+[`memory-need`](/usage_guide/observations) on, which is off by default, and
+only for a run in a cgroup of its own (Linux).
 
 ### Which runs count for the durations
 

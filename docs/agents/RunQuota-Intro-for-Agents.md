@@ -83,7 +83,7 @@ One row per executed process. The columns you will use most:
 | `exit_status`, `termination` | How it ended. **The daemon records an OOM kill or a timeout as such**, so never infer one from an exit status. |
 | `attempt`, `retry_of` | Whether this run retried an earlier one. Retries are linked, not merged. |
 | `peak_rss_bytes`, `max_processes`, `major_page_faults` | How much memory it needed, how many processes it fanned out to, and whether it was thrashing. |
-| `leaf_peak_bytes`, `need_bytes`, `need_covers_run` | The peak with page cache, and the memory the run could not give back (its largest reading; with `need_covers_run` 0 the readings stopped before the end). `null` when not measured, never zero; `runquota run` does not measure them yet. |
+| `leaf_peak_bytes`, `need_bytes`, `need_covers_run` | The peak with page cache, and the memory the run could not give back (its largest reading; with `need_covers_run` 0 the readings stopped before the end). `null` when not measured, never zero; `runquota run` measures them only with `memory-need` on (off by default; Linux). |
 | `leaf_swap_peak_bytes` | The swap the run's cgroup used at its peak. `null` when not measured, as above. |
 | `stated_memory_bytes` | The size the caller stated for this run: the larger of `--mem` and `--expect-mem`. `null` when none was stated. |
 | `capture_reason` | Why `capture_completeness` is not `complete`, when a reason is stated. |
