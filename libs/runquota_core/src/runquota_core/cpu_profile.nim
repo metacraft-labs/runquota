@@ -307,6 +307,33 @@ proc finish*(sampler: var CpuProfileSampler; nowMillis: int64;
     sampler.coarsen()
   sampler.closeSample(nowMillis, cpu)
 
+proc missedReadings*(durationMillis, intervalMillis: int64;
+                     sampleCount: int): int64 =
+  ## MISSED READINGS of a stored profile: how many of its readings were not
+  ## taken on time, derived from what the store already holds. -1 when it
+  ## cannot be derived: no profile (no interval or no samples) or no
+  ## duration. ``durationMillis`` must be the launcher's own launch-to-reap
+  ## figure (``FinishTotals.durationMillis``), the span the profile covers.
+  ##
+  ## A reading on time closes one interval's sample; one late by a whole
+  ## interval or more closes ONE sample over the whole gap (``observe``), so
+  ## the profile has fewer samples than the run has intervals. Nothing here
+  ## says WHY a reading was missed: a starved host and a busy launcher look
+  ## the same.
+  ##
+  ## OFF BY AT MOST ONE: the run's intervals are rounded to the nearest
+  ## whole one, as ``finish`` folds a tail shorter than half an interval
+  ## into the previous sample, and a reading late by about half an interval
+  ## at the end can land either side of that. COUNTED AT THE FINAL
+  ## INTERVAL: when the interval doubles, pairs of samples merge, so a
+  ## reading missed before ``k`` doublings counts as about 1/2^k of one. The
+  ## final interval itself depends on the misses: they delay the 256th
+  ## sample, so a run with many may end one doubling short.
+  if intervalMillis <= 0 or sampleCount <= 0 or durationMillis <= 0:
+    return -1
+  let intervals = (durationMillis + intervalMillis div 2) div intervalMillis
+  max(0'i64, intervals - int64(sampleCount))
+
 proc saturatingU16(value: uint64): uint16 =
   if value > 65535'u64: 65535'u16 else: uint16(value)
 

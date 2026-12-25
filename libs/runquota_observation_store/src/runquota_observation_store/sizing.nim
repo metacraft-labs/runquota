@@ -17,6 +17,7 @@
 
 import std/[algorithm, options, sequtils, sets, strutils, tables]
 
+import runquota_core/cpu_profile
 import runquota_core/identity_ids
 
 import ./redaction, ./sizing_replay, ./sqlite_cli, ./store, ./types
@@ -586,8 +587,19 @@ proc sizingExportLines*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
         line.add("]")
       line.add(",\"cpu_profile\":")
       if e.cpuProfileIntervalMillis > 0 and e.cpuProfile.len > 0:
+        # MISSED READINGS (`runquota_core/cpu_profile.missedReadings`) only
+        # where the duration is the launcher's own, which is exactly where
+        # the finish carried totals (the CPU columns are not NULL); else
+        # null. Never a cause: the figure cannot tell one.
+        let missed =
+          if e.cpuUserMillis.isSome:
+            missedReadings(e.durationMillis, e.cpuProfileIntervalMillis,
+              e.cpuProfile.len)
+          else: -1'i64
         line.add("{\"interval_ms\":" & $e.cpuProfileIntervalMillis &
-          ",\"samples\":" & u16Array(e.cpuProfile) & "}")
+          ",\"samples\":" & u16Array(e.cpuProfile) &
+          ",\"missed_readings\":" & (if missed >= 0: $missed else: "null") &
+          "}")
       else:
         line.add("null")
       line.add(",\"memory_profile\":")

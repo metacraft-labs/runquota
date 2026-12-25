@@ -96,7 +96,15 @@ second. When a run outgrows 256 samples, adjacent pairs merge and the
 interval doubles, so a profile never holds more than 256 samples and the
 reads get rarer as the run lengthens. The profile is stored in
 `execution_cpu_profiles` (schema version 7), one row per execution, removed
-with it by retention. The daemon folds the profiles of uncontended runs, and
+with it by retention. A reading taken late by a whole interval or more
+closes one sample over the whole gap, so such a profile has fewer samples
+than the run has intervals. `runquota observations export --format sizing`
+gives each profile's `missed_readings`, derived from the run's duration and
+its samples: the readings not taken on time, whatever the cause (a starved
+host and a busy launcher look the same). It may be off by one, it counts at
+the profile's final interval (a reading missed before the interval doubled
+counts as half, and misses also delay the doubling), and it is `null` when
+the record's duration is not the launcher's own. The daemon folds the profiles of uncontended runs, and
 the totals of every run, into the command's learned CPU estimate: a 20-point
 curve of CPUs against the fraction of the run elapsed, and an expected
 duration per granted width. These are reported under `cpu_estimates` in the

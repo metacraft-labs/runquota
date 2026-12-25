@@ -410,7 +410,12 @@ const
     SizingExitStatuses &
     "  output: NDJSON on stdout, one record per line, each with a 'type'\n" &
     "    of header (first), run, execution or ambient; the status goes to\n" &
-    "    stderr\n"),
+    "    stderr\n" &
+    "  an execution's cpu_profile, when it has one: interval_ms, samples and\n" &
+    "    missed_readings, the readings not taken on time (the cause is not\n" &
+    "    known: a starved host and a busy launcher look the same), derived\n" &
+    "    from the duration and the samples, so it may be off by one; null\n" &
+    "    when the record's duration is not the launcher's own\n"),
     VerbHelp(verb: "stats-table",
       synopsis: "  runquota stats-table [KEY]\n",
       details:
