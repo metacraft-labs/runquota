@@ -175,12 +175,17 @@ command:
 - the command exited, but processes it had started kept running and using CPU
   (the second case below).
 
-A run without a daemon is recorded `degraded` as well, but its duration is
-measured like any other and counts.
+A run without a daemon is recorded `degraded` as well, but its duration
+counts. It is the difference of two readings of the system clock, so a clock
+that was set during the run changes it.
+
+The rule is applied when the rows are read, so it also holds for rows recorded
+by older versions. Those did not look for processes left behind: such a run
+from then says `complete` and counts.
 
 **Leftovers that use little CPU are not noticed**, nor are any where the
 command had no cgroup of its own (macOS, Windows, or Linux without a usable
-cgroup). Such a run still counts, with the time until its command ended.
+cgroup) or [its CPU could not be read](/reference/troubleshooting#the-cpu-of-the-commands-cgroup-could-not-be-read). Such a run still counts, with the time until its command ended.
 
 A command that exits with a status because one of *its* children was killed
 has exited: `sh -c` returning 143 counts, and is under `failed`.
