@@ -19,7 +19,12 @@
 ## * a daemon that cannot finish its orderly stop within the budget is
 ##   reported AT THE STOP, naming that it was killed and the socket it left;
 ## * CONTROL: an orderly stop leaves nothing at the endpoint, and the next
-##   daemon binds it.
+##   daemon binds it;
+## * a process that still runs at its limit has not finished, and asking does
+##   not end it. The cases about a lost lease rest on that answer.
+##   CONTROL: one that ends within its limit has finished.
+##   Mutations: `finishedWithin` that waits with `waitForExit(limit)`, which
+##   KILLS the process at the limit, and one that answers true there.
 ##
 ## NO MOCKS: the built `runquotad`, a real socket, real signals. The stop that
 ## cannot finish is made with SIGSTOP: a stopped process is the real-process
@@ -73,6 +78,20 @@ when defined(posix):
       check not pathExists(scene.socket)
       scene.startDaemon()
       check pathExists(scene.socket)
+
+    test "a process still running at its limit has not finished, and goes on":
+      let running = startProcess("sleep", args = ["60"], options = {poUsePath})
+      defer: killAndClose(running)
+      check not running.finishedWithin(300)
+      check running.running
+      check processAlive(running.processID)
+
+    test "control: a process that ends within its limit has finished":
+      let ending = startProcess("sh", args = ["-c", "sleep 0.2; exit 3"],
+        options = {poUsePath})
+      defer: killAndClose(ending)
+      check ending.finishedWithin(30_000)
+      check ending.peekExitCode() == 3
 else:
   import ../support/reasoned_skip
   platformUnavailable(
