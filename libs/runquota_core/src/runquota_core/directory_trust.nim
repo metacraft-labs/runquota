@@ -77,14 +77,17 @@ type
 const
   SidLocalSystem* = "S-1-5-18"
   SidAdministrators* = "S-1-5-32-544"
+  # ``NT SERVICE\TrustedInstaller``, the owner of Windows' own files. The same
+  # on every host: a service's SID is computed from its name (``sc.exe showsid
+  # TrustedInstaller`` prints it).
   SidTrustedInstaller* =
-    "S-1-5-80-956008885-3425870498-1574568898-2148866318-1893165700"
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
   SidCreatorOwner* = "S-1-3-0"
   trustedPrincipals* = [SidLocalSystem, SidAdministrators, SidTrustedInstaller]
 
   InheritOnlyAce* = 0x08'u8
 
-  FileAddFile = 0x0002'u32         ## also FILE_WRITE_DATA
+  FileAddFile = 0x0002'u32 ## also FILE_WRITE_DATA
   FileAddSubdirectory = 0x0004'u32 ## also FILE_APPEND_DATA
   FileDeleteChild = 0x0040'u32
   DeleteRight = 0x0001_0000'u32

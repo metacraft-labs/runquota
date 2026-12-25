@@ -13,9 +13,11 @@
 ## `readDirectorySecurity`, which reads real ACLs and exists only on
 ## Windows. What is under test is the walk and the rule, not the Win32
 ## call; `t_sqlite_library_search_windows` covers the real reader on a
-## Windows host.
+## Windows host, and so does the owner case below.
 
 import std/[strutils, tables, unittest]
+when defined(windows):
+  import std/os
 
 import runquota_core/directory_trust
 
@@ -59,6 +61,21 @@ proc fromTable(path: string): DirectorySecurity {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     acls.getOrDefault(path, DirectorySecurity(readable: false,
       error: "no such directory in the fixture"))
+
+suite "well-known principals":
+  test "TrustedInstaller is the SID Windows computes for that service":
+    # The directories below are built from the module's own constant, so a
+    # wrong value there goes unseen in them. This is the value written out a
+    # second time, as `sc.exe showsid TrustedInstaller` prints it.
+    check SidTrustedInstaller ==
+      "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+
+  when defined(windows):
+    test "TrustedInstaller owns the system directory of this host":
+      let security = readDirectorySecurity(getEnv("SystemRoot") / "System32")
+      checkpoint security.error
+      check security.readable
+      check security.ownerSid == SidTrustedInstaller
 
 suite "directory trust rule":
   test "a directory only the system can change is trusted":
