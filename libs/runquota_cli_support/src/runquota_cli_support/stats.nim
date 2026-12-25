@@ -148,6 +148,13 @@ type
     p50Millis*, p90Millis*, maxMillis*: int64
     peakPresent*: bool
     peakRssBytes*: int64
+    needRuns*: int
+      ## The runs whose need was read to their end: only those count for
+      ## `needBytes`, the largest of them. 0: unknown, never "needs nothing".
+    needBytes*: int64
+    leafPeakPresent*: bool
+    leafPeakBytes*: int64
+      ## The largest peak of a run's own cgroup, page cache included.
     ended*: OrderedTable[string, int]
       ## `ok` (exited 0), `failed` (exited non-zero), then each other
       ## termination by name.
@@ -492,6 +499,17 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     if present and (not summary.peakPresent or peak > summary.peakRssBytes):
       summary.peakPresent = true
       summary.peakRssBytes = peak
+    # A NEED THAT IS ONLY A LOWER BOUND is left out: the largest of such
+    # figures would read as what the command needs.
+    let covers = intField(row, "need_covers_run", present) == 1 and present
+    let need = intField(row, "need_bytes", present)
+    if present and covers:
+      inc summary.needRuns
+      summary.needBytes = max(summary.needBytes, need)
+    let leafPeak = intField(row, "leaf_peak_bytes", present)
+    if present:
+      summary.leafPeakPresent = true
+      summary.leafPeakBytes = max(summary.leafPeakBytes, leafPeak)
     if passed and not summary.lastPassPresent:
       summary.lastPassPresent = true
       summary.lastPass = outcomeOf(row)
@@ -518,7 +536,8 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     if uint32(result.rowsRead) >= options.limit and options.limit > 0'u32:
       result.caveats.add("this summary covers only the newest " &
         $options.limit & " rows of this key; older rows are not in it. " &
-        "The limit is at most " & $MaxSummaryLimit & ".")
+        "The limit is at most " & $MaxSummaryLimit & ", and less when the " &
+        "rows are too large for one answer.")
     for summary in result.summaries:
       if not summary.durationsPresent:
         result.caveats.add("profile " & summary.profile.profileId &
@@ -626,6 +645,13 @@ proc summaryLine*(summary: ProfileSummary; label = ""): string =
       "peak rss " & formatSize(summary.peakRssBytes, prefix = bpIEC,
         includeSpace = true)
     else: "peak rss unknown")
+  # Said only where it was measured: most keys have neither figure.
+  if summary.leafPeakPresent:
+    parts.add("with page cache " & formatSize(summary.leafPeakBytes,
+      prefix = bpIEC, includeSpace = true))
+  if summary.needRuns > 0:
+    parts.add("need " & formatSize(summary.needBytes, prefix = bpIEC,
+      includeSpace = true) & " (n " & $summary.needRuns & ")")
   var ended: seq[string] = @[]
   for name, count in summary.ended:
     if count > 0: ended.add(name & " " & $count)
@@ -673,6 +699,11 @@ proc summaryJson(summary: ProfileSummary): string =
     else: "null") &
     ",\"peak_rss_bytes\":" &
     (if summary.peakPresent: $summary.peakRssBytes else: "null") &
+    ",\"leaf_peak_bytes\":" &
+    (if summary.leafPeakPresent: $summary.leafPeakBytes else: "null") &
+    ",\"need_bytes\":" &
+    (if summary.needRuns > 0: $summary.needBytes else: "null") &
+    ",\"need_runs\":" & $summary.needRuns &
     ",\"ended\":{" & ended.join(",") & "}" &
     ",\"last_pass\":" & outcomeJson(summary.lastPassPresent, summary.lastPass) &
     ",\"last_fail\":" & outcomeJson(summary.lastFailPresent, summary.lastFail) &

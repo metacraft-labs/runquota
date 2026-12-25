@@ -13,7 +13,10 @@
 ## the servers of test processes that are gone (`reapOrphans`). ClickHouse's
 ## own watchdog is turned off, so the process a fixture holds is the server.
 ##
-## The config differs from the deployment's on purpose in two ways: the
+## A SERVER MAY USE 2 GiB, not the 90% of the host's memory that is
+## ClickHouse's default, so the runs beside it keep theirs.
+##
+## The config differs from the deployment's on purpose in two more ways: the
 ## users, `hub` and `reader`, have passwords and loopback-only networks, and
 ## `system.query_log` is enabled with a short flush interval, so a test can
 ## check what the query log keeps.
@@ -66,7 +69,12 @@ proc zoneinfoDir(): string =
 proc serversRoot(): string =
   ## One directory per user, the same in every shell (a dev shell's TMPDIR
   ## is its own, so a later shell would not see an earlier one's servers).
-  result = "/tmp" / ("rq-hub-tests-" & $getuid())
+  ## RUNQUOTA_HUB_TEST_ROOT names another, for a run that must keep all it
+  ## writes in one place.
+  result = getEnv("RUNQUOTA_HUB_TEST_ROOT")
+  if result.len == 0:
+    result = "/tmp" / ("rq-hub-tests-" & $getuid())
+  doAssert result.isAbsolute, "RUNQUOTA_HUB_TEST_ROOT must be absolute"
   createDir(result)
   setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
 
@@ -123,6 +131,7 @@ proc startClickHouse*(): ClickHouseFixture =
   <format_schema_path>$1/format_schemas/</format_schema_path>
   <timezone>UTC</timezone>
   <mark_cache_size>67108864</mark_cache_size>
+  <max_server_memory_usage>2147483648</max_server_memory_usage>
   <query_log>
     <database>system</database>
     <table>query_log</table>

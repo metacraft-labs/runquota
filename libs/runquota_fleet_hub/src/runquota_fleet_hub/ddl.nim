@@ -86,7 +86,8 @@ import ./views
 export hub_table
 
 const
-  hubSchemaRevision* = 6'i64
+  hubSchemaRevision* = 7'i64
+    ## 7: `key_daily` keeps the largest need (`rollups`).
     ## 6: the benchmark tables and registries (`benchmarks`).
     ## 5: `key_daily` keyed by owner too, `owner_consent`, `owner_erasure`
     ## and the erased-row counts (`consent`).
@@ -519,6 +520,11 @@ proc migrateToRevision5(ch: ClickHouse; database: string;
   for table in tables:
     if table.name == "key_daily":
       keyDaily = table
+    elif table.name == "executions":
+      # The rollup's query reads columns that the spine gained later.
+      let failure = migrateTable(ch, database, table)
+      if failure.len > 0:
+        return failure & ": a migration written by hand is needed"
   if keyDaily.name.len == 0:
     return "the revision 5 migration found no key_daily definition"
   try:
@@ -526,8 +532,8 @@ proc migrateToRevision5(ch: ClickHouse; database: string;
     discard ch.execute("DROP TABLE IF EXISTS " & d & "key_daily")
     discard ch.execute(createTableStatement(keyDaily, database))
     if existingColumns(ch, database, "executions").len > 0:
-      discard ch.execute("INSERT INTO " & d & "key_daily " &
-        keyDailySelect(d & "executions FINAL", ""))
+      discard ch.execute(keyDailyInsert(d & "key_daily",
+        d & "executions FINAL", ""))
   except ClickHouseError as error:
     return "the revision 5 migration stopped at key_daily: " & error.msg
   ""

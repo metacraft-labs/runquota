@@ -158,7 +158,7 @@ suite "sizing codec":
     check not plain.partialTree
     # The first bit past the last one defined is still refused.
     var next = writer()
-    next.writeU32(1024'u32)
+    next.writeU32(2048'u32)
     check decodeLeaseFinished(bare & next.data, plain) == lfdMalformedPayload
 
   test "QuerySizing round trips and refuses unknown values":

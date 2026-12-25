@@ -1440,26 +1440,19 @@ const
   DefaultTopLimit = 20'u32
   DefaultExportLimit = 250'u32
     ## BOUNDED BY THE FRAME, AND THE NUMBERS ARE MEASURED RATHER THAN
-    ## GUESSED. A full export row is **1424 bytes** on this schema — 49
-    ## columns, most of them the `runs` and `host_profiles` context that
-    ## makes a row readable on its own. A response must fit inside
-    ## `DefaultMaxFrameBytes` (1 MiB), and measurement against a 2001-row
-    ## store puts the wall between 600 rows (855 KB, works) and 700 rows
-    ## (fails). So:
+    ## GUESSED. At schema 19 a row with a short key and no commit is 1540
+    ## bytes of JSON (measured, 600 rows). A commit, a branch, a workspace id
+    ## and the memory figures bring it to about 1650 (computed). The wire adds
+    ## 170 bytes to each row, and an answer must fit inside
+    ## `DefaultMaxFrameBytes` (1 MiB):
     ##
-    ##   --limit 250  ->  356 KB   the default: pleasant, streams instantly
-    ##   --limit 600  ->  855 KB   the measured ceiling, ~18% headroom
-    ##   --limit 700  ->  refused: the answer does not fit in a frame
+    ##   --limit 250  ->  about 400 KB of JSON   the default: streams instantly
+    ##   --limit 600  ->  fits only while a row stays under about 1575 bytes;
+    ##                    with all of the above about 570 rows fit
     ##
-    ## Schema version 6 added a 50th column, `owner_name`, and the figures
-    ## above were NOT re-measured for it. By arithmetic it adds
-    ## `,"owner_name":"..."` -- about 35 bytes for a POSIX login name, about
-    ## 45 for a Windows `DOMAIN\user` -- so 600 rows grow by roughly 27 KB,
-    ## to about 880 KB: still under the frame, with less headroom.
-    ##
-    ## The ceiling is a ROW COUNT standing in for a BYTE COUNT, so a store
-    ## with unusually wide rows (long branch names, long workspace ids)
-    ## could still cross it under 600. That is why the transport failure
+    ## The ceiling is a ROW COUNT standing in for a BYTE COUNT, so wider rows
+    ## cross it under 600. `summary` then asks for fewer (`summaryRows`);
+    ## `export` is refused, and says how large the answer was. That is why the transport failure
     ## below is handled as a first-class outcome rather than left to a
     ## catch-all: the static cap makes it rare, and the handler makes it
     ## legible when the cap is wrong.
@@ -1591,7 +1584,7 @@ proc runStatsExport(options: StatsOptions): int =
     view = unreachableView(options,
       error.msg & " — a response this size may have exceeded the " &
       "transport's frame limit; retry with a smaller --limit (rows are " &
-      "about 1.4 KB each).")
+      "about 1.6 KB each).")
   if options.json:
     echo renderJson(view)
   else:
@@ -1602,10 +1595,29 @@ proc runStatsExport(options: StatsOptions): int =
       echo renderNdjson(view)
   exitCode(view.status)
 
+proc summaryRows(client: var RunQuotaClient;
+                 options: var StatsOptions): StatsResponseMessage =
+  ## The rows a summary is folded from. ROWS TOO WIDE FOR ONE ANSWER MAKE IT
+  ## COVER FEWER, not fail: nobody chose the default of 600. The limit that
+  ## worked is left in `options`, so the answer states what it covers.
+  while true:
+    try:
+      return client.queryStats(statsSubjectExport, options.statsKey,
+        scope = statsScopeOf(options), span = statsSpanOf(options),
+        limit = options.limit)
+    except RunQuotaRefusedError as error:
+      # The daemon's words for an answer larger than a frame; the connection
+      # stays usable after it.
+      if "one frame carries at most" notin error.diagnostic.message or
+          options.limit <= 1'u32:
+        raise
+      options.limit = max(1'u32, options.limit * 3'u32 div 4'u32)
+
 proc runStatsSummary(options: StatsOptions): int =
   ## The export query, folded per hardware profile by `viewOfSummary`. A
   ## transport failure is reported as the instrument failing (exit 4), as
   ## `export` reports it, never as an empty summary.
+  var options = options
   var client: RunQuotaClient
   var failure = 0
   if not connectForStats(options, client, failure):
@@ -1613,9 +1625,7 @@ proc runStatsSummary(options: StatsOptions): int =
   defer: client.close()
   var view: StatsAnswerView
   try:
-    let answer = client.queryStats(statsSubjectExport, options.statsKey,
-      scope = statsScopeOf(options), span = statsSpanOf(options),
-      limit = options.limit)
+    let answer = client.summaryRows(options)
     let probe =
       if answer.extensionRows.len == 0 and answer.captureEnabled:
         probeRowCount(client, statsSubjectExport, options.statsKey)
@@ -1767,7 +1777,7 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
     return "--limit " & $options.limit & " is outside the 'stats " &
       $options.verb & "' " &
       "range of 1 to " & $MaxExportLimit & " rows: a response must fit " &
-      "one 1 MiB protocol frame and a full row is about 1.4 KB. The rows " &
+      "one 1 MiB protocol frame and a full row is about 1.6 KB. The rows " &
       "are the newest ones; export one KEY at a time to reach further " &
       "back, or retry with --limit " & $MaxExportLimit & " or less."
   ""

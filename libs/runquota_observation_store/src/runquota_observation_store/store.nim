@@ -410,7 +410,8 @@ const
     "major_page_faults", "io_read_bytes", "io_write_bytes",
     "capture_completeness", "dropped_observations", "owner_uid",
     "requested_at_unix_millis", "cpu_granted_milli", "after_execution_ids",
-    "task_id"]
+    "task_id", "need_bytes", "need_covers_run", "leaf_peak_bytes",
+    "leaf_swap_peak_bytes", "stated_memory_bytes", "capture_reason"]
 
   ambientColumns = [
     "host_id", "sampled_at_unix_millis", "cpu_busy_pct",
@@ -544,7 +545,12 @@ proc executionValues(row: ExecutionRow): seq[SqlValue] =
     sqlText($row.captureCompleteness), sqlInt(row.droppedObservations),
     optInt(row.ownerUid), optInt(row.requestedAtUnixMillis),
     optInt(row.cpuGrantedMilli), optText(afterText(row.afterExecutionIds)),
-    optText(taskId)]
+    optText(taskId), optInt(row.needBytes),
+    # There exactly when the need is, or the table refuses the row.
+    (if row.needBytes.isSome: sqlInt(int64(ord(row.needCoversRun)))
+      else: sqlNull()),
+    optInt(row.leafPeakBytes), optInt(row.leafSwapPeakBytes),
+    optInt(row.statedMemoryBytes), optText(row.captureReason)]
 
 proc ambientValues(row: AmbientSampleRow): seq[SqlValue] =
   @[sqlText(row.hostId), sqlInt(row.sampledAtUnixMillis),
@@ -1179,7 +1185,10 @@ proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
     selectInt("io_write_bytes"), selectText("capture_completeness"),
     selectInt("dropped_observations"), selectInt("owner_uid"),
     selectInt("requested_at_unix_millis"), selectInt("cpu_granted_milli"),
-    selectText("after_execution_ids"), selectText("task_id")
+    selectText("after_execution_ids"), selectText("task_id"),
+    selectInt("need_bytes"), selectInt("need_covers_run"),
+    selectInt("leaf_peak_bytes"), selectInt("leaf_swap_peak_bytes"),
+    selectInt("stated_memory_bytes"), selectText("capture_reason")
   ].join(" || '|' || ") & " from executions order by host_id, execution_id;"
   for row in store.query(sql):
     result.add(ExecutionRow(
@@ -1209,7 +1218,13 @@ proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
       requestedAtUnixMillis: decodeOptInt(row[23]),
       cpuGrantedMilli: decodeOptInt(row[24]),
       afterExecutionIds: parseAfterText(decodeOptText(row[25])),
-      taskId: decodeOptText(row[26])))
+      taskId: decodeOptText(row[26]),
+      needBytes: decodeOptInt(row[27]),
+      needCoversRun: decodeOptInt(row[28]) == some(1'i64),
+      leafPeakBytes: decodeOptInt(row[29]),
+      leafSwapPeakBytes: decodeOptInt(row[30]),
+      statedMemoryBytes: decodeOptInt(row[31]),
+      captureReason: decodeOptText(row[32])))
 
 proc readCpuProfiles*(store: ObservationStore): seq[CpuProfileRow] =
   ## Every stored CPU profile, decoded. For tests and inspection; admission

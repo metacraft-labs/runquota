@@ -40,6 +40,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import runquota_protocol
+import announced_minor_client
 import daemon_binary
 import pinned_cpu_pressure
 import daemon_endpoint
@@ -403,6 +404,190 @@ suite "observation_socket_write_path":
     check verdicts.getOrDefault("whole", ccSampled) == ccComplete
     check verdicts.getOrDefault("capped", ccSampled) == ccDegraded
     check verdicts.getOrDefault("older-daemon", ccSampled) == ccComplete
+
+  # -------------------------------------------------------------------------
+  # The memory figures of a finish: recorded and answered, never guessed
+  # -------------------------------------------------------------------------
+
+  test "the memory figures of a finish are recorded, and shown as measured":
+    # Mutations: the bit sent to an older daemon as well (the last key then
+    # has a figure, and a real older daemon would have refused the finish);
+    # a lower bound counted in the answer; the answer's figures sent to an
+    # older client, which refuses an answer with bytes it does not know.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("figures")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let db = state / "observations" / "observations.sqlite3"
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id"])
+    var rows: seq[ExecutionRow] = @[]
+    var answered: StatsResponseMessage
+    var unknown: StatsResponseMessage
+    var forOlder: StatsResponseMessage
+    try:
+      var client = connectDefault()
+      proc finished(key: string; figures: FinishMemoryFigures) =
+        var session = client.registerSession("m41-figures", "0.2.0")
+        var lease = leaseForKey(client, session, "figures", key)
+        lease.finish(peakMemoryBytes = 5'u64 shl 20, processCount = 1,
+          memoryFigures = figures)
+        lease.release()
+        session.closeSession()
+      finished("both", FinishMemoryFigures(needKnown: true,
+        needBytes: 3'u64 shl 20, needCoversRun: true, leafPeakKnown: true,
+        leafPeakBytes: 9'u64 shl 20, leafSwapPeakKnown: true,
+        leafSwapPeakBytes: 2'u64 shl 20))
+      finished("both", FinishMemoryFigures(needKnown: true,
+        needBytes: 8'u64 shl 20))
+      finished("peak-only", FinishMemoryFigures(leafPeakKnown: true,
+        leafPeakBytes: 7'u64 shl 20, leafSwapPeakKnown: true))
+      finished("neither", FinishMemoryFigures())
+      let minor = client.capabilities.protocolMinor
+      client.capabilities.protocolMinor = MemoryFiguresMinor - 1
+      finished("older-daemon", FinishMemoryFigures(needKnown: true,
+        needBytes: 3'u64 shl 20, needCoversRun: true))
+      client.capabilities.protocolMinor = minor
+      rows = waitForExecutions(db, 5)
+      answered = client.queryStats(statsSubjectDistribution, "both")
+      unknown = client.queryStats(statsSubjectDistribution, "peak-only")
+      when defined(posix):
+        var older = connectAnnouncing(socketPath, MemoryFiguresMinor - 1)
+        forOlder = older.queryStats(statsSubjectDistribution, "both")
+        older.close()
+      client.close()
+    finally:
+      daemon.stop()
+      closePooledConnections()
+    check rows.len == 5
+    var needs = 0
+    for row in rows:
+      checkpoint row.commandStatsId
+      check row.peakRssBytes == 5 shl 20
+      check row.captureReason.isNone
+      case row.commandStatsId
+      of "both":
+        check row.needBytes.isSome
+        if row.needCoversRun:
+          inc needs
+          check row.needBytes == some(3'i64 shl 20)
+          check row.leafPeakBytes == some(9'i64 shl 20)
+          check row.leafSwapPeakBytes == some(2'i64 shl 20)
+        else:
+          check row.needBytes == some(8'i64 shl 20)
+          check row.leafPeakBytes.isNone
+          check row.leafSwapPeakBytes.isNone
+      of "peak-only":
+        check row.needBytes.isNone
+        check row.leafPeakBytes == some(7'i64 shl 20)
+        check row.leafSwapPeakBytes == some(0'i64)
+      else:
+        check row.needBytes.isNone
+        check row.leafPeakBytes.isNone
+        check row.leafSwapPeakBytes.isNone
+    check needs == 1
+    check answered.distributions.len == 1
+    check answered.distributions[0].sampleCount == 2
+    check answered.distributions[0].needRuns == 1
+    check answered.distributions[0].needBytesMax == 3'u64 shl 20
+    check unknown.distributions.len == 1
+    check unknown.distributions[0].sampleCount == 1
+    check unknown.distributions[0].needRuns == 0
+    when defined(posix):
+      # The same runs, and nothing after what the older client knows.
+      check forOlder.distributions.len == 1
+      check forOlder.distributions[0].sampleCount == 2
+      check forOlder.distributions[0].needRuns == 0
+
+  test "the size a caller stated for its run is recorded, and no other":
+    # Mutations: the granted memory recorded instead of the stated size; the
+    # smaller of the two statements; a marked default, an estimate or a
+    # sub-lease's memory taken for a statement; an older client's memory
+    # taken for one, although it cannot mark its default; one of the two
+    # request paths left out.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("stated")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let db = state / "observations" / "observations.sqlite3"
+    const MiB = 1'u64 shl 20
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id"])
+    var rows: seq[ExecutionRow] = @[]
+    var wanted = initTable[string, Option[int64]]()
+    try:
+      var client = connectDefault()
+      proc complete(lease: var RunQuotaLease) =
+        doAssert lease.active
+        lease.markStarting()
+        lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+        lease.finish(peakMemoryBytes = 5 * MiB, processCount = 1)
+        lease.release()
+      proc run(client: var RunQuotaClient; key: string;
+               asked: ResourceRequest; stated: uint64) =
+        # Both request paths: one message each.
+        for offered in [false, true]:
+          var request = asked
+          request.commandStatsId = key & (if offered: "-offered" else: "")
+          wanted[request.commandStatsId] =
+            if stated > 0: some(int64(stated)) else: none(int64)
+          var session = client.registerSession("stated", "0.2.0")
+          var lease =
+            if offered: session.requestLeaseWaiting(request)
+            else: session.requestLease(request)
+          lease.complete()
+          session.closeSession()
+      let plain = resourceRequest("stated", milliCpu(1000),
+        bytes(200 * MiB))
+      client.run("memory", plain, 200 * MiB)
+      client.run("larger-peak", plain.withExpectedMemory(300 * MiB),
+        300 * MiB)
+      client.run("smaller-peak", plain.withExpectedMemory(100 * MiB),
+        200 * MiB)
+      client.run("default", plain.withDefaultMemory(), 0)
+      client.run("default-and-peak", plain.withDefaultMemory()
+        .withExpectedMemory(100 * MiB), 100 * MiB)
+      client.run("estimate", plain.withEstimate(150 * MiB), 0)
+      block:
+        var session = client.registerSession("stated", "0.2.0")
+        var parent = leaseForKey(client, session, "stated", "parent")
+        wanted["parent"] = some(int64(256 * MiB))
+        wanted["inside"] = none(int64)
+        var inside = session.requestSubLeaseWaiting(
+          parent.parentLeaseReference(), "inside", "inside",
+          cpuMin = milliCpu(500), cpuPreferred = milliCpu(500),
+          memory = bytes(50 * MiB))
+        inside.complete()
+        parent.finish(peakMemoryBytes = 5 * MiB, processCount = 1)
+        parent.release()
+        session.closeSession()
+      when defined(posix):
+        var older = connectAnnouncing(socketPath, SizedSubLeaseMinor - 1)
+        older.run("older", plain, 0)
+        older.run("older-and-peak", plain.withExpectedMemory(100 * MiB),
+          100 * MiB)
+        older.close()
+      rows = waitForExecutions(db, wanted.len)
+      client.close()
+    finally:
+      daemon.stop()
+      closePooledConnections()
+    check rows.len == wanted.len
+    for row in rows:
+      checkpoint row.commandStatsId
+      check row.commandStatsId in wanted
+      check row.statedMemoryBytes ==
+        wanted.getOrDefault(row.commandStatsId, some(-1'i64))
 
   # -------------------------------------------------------------------------
   # A ROW MUST NOT CARRY A TERMINATION ITS OTHER COLUMNS CONTRADICT

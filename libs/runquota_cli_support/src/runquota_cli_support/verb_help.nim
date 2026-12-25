@@ -486,7 +486,8 @@ const
       details:
     "  flags:\n" &
     "    KEY              only this stats key\n" &
-    "    --limit N        the newest N rows (default 250, refused above 600)\n" &
+    "    --limit N        the newest N rows (default 250, refused above 600);\n" &
+    "                     exit 4 when they are too large for one answer\n" &
     StatsScopeFlags & StatsExitStatuses &
     "  output: one object per execution, newest first, with every\n" &
     "    recorded column (command_stats_id, started_at_unix_millis,\n" &
@@ -504,12 +505,16 @@ const
       details:
     "  flags:\n" &
     "    KEY              the stats key to summarise (required)\n" &
-    "    --limit N        over the newest N rows (default and most 600)\n" &
+    "    --limit N        over the newest N rows (default and most 600; fewer\n" &
+    "                     when they are too large for one answer)\n" &
     StatsScopeFlags & StatsExitStatuses &
     "  output: per profile 'PROFILE: n RUNS (C complete, T timed) | p50 .. p90 ..\n" &
     "    max .. | peak rss .. | ENDINGS | last pass .. | last fail ..';\n" &
     "    --json: profiles[] with runs, complete_runs, timed_runs, duration_millis\n" &
-    "    {p50,p90,max}, peak_rss_bytes, ended, last_pass, last_fail\n"),
+    "    {p50,p90,max}, peak_rss_bytes, leaf_peak_bytes, need_bytes,\n" &
+    "    need_runs, ended, last_pass, last_fail. leaf_peak_bytes is the peak\n" &
+    "    with page cache; need_bytes is what could not be given back, over\n" &
+    "    the need_runs runs read to their end; null is not measured\n"),
     VerbHelp(verb: "run",
       synopsis:
     "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--verbose] -- COMMAND [ARG...]\n" &

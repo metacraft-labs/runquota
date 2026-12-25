@@ -5826,6 +5826,10 @@ proc answerStats(snap: StatsSnapshot; context: ConnectionContext;
         durationMillisP90: nonNegative(entry.durationMillisP90),
         durationMillisMax: nonNegative(entry.durationMillisMax),
         peakRssBytesMax: nonNegative(entry.peakRssBytesMax)))
+      # AN OLDER CLIENT REFUSES THE EXTRA BYTES, and the whole answer.
+      if context.clientMinor >= MemoryFiguresMinor:
+        result.distributions[^1].needRuns = nonNegative(entry.needRuns)
+        result.distributions[^1].needBytesMax = nonNegative(entry.needBytesMax)
   of statsSubjectExecutions, statsSubjectRanking, statsSubjectExtensionRows,
       statsSubjectExport:
     let owner = statsOwnerUid(context)
@@ -6465,6 +6469,20 @@ proc memoryIsRealFigure(context: ConnectionContext; isDefault: bool;
   if not sentHint and effective.memory.value > requested.memory.value:
     return true
   context.clientMinor >= SizedSubLeaseMinor and (sentHint or not isDefault)
+
+proc statedMemory(context: ConnectionContext; isDefault: bool;
+                  requested: ResourceVector; estimate: ClientEstimate;
+                  expected: ExpectedMemory): uint64 =
+  ## The size a host request stated for its run: the larger of its memory and
+  ## its expected peak. 0 when it stated none: its memory is the client's own
+  ## default, or it sent an estimate, which is its cache's word and not its
+  ## caller's. A client below `SizedSubLeaseMinor` cannot say that its memory
+  ## is a default, so only its expected peak counts. Not what is granted: a
+  ## learned figure is no part of it.
+  if estimate.supplied: return 0'u64
+  if expected.present: result = expected.bytes
+  if context.clientMinor >= SizedSubLeaseMinor and not isDefault:
+    result = max(result, requested.memory.value)
 
 proc recordExpectedMemory(daemon: var RunQuotaDaemon; id: uint64;
                           expected: ExpectedMemory; applied: bool) =
@@ -7406,6 +7424,25 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
       else: none(int64),
     ioWriteBytes:
       if finish.sizing.io.known: some(clientInt64(finish.sizing.io.writeBytes))
+      else: none(int64),
+    # RECORDED, AND USED FOR NOTHING ELSE: no reservation, cap or learned
+    # figure is taken from these.
+    needBytes:
+      if finish.memoryFigures.needKnown:
+        some(clientInt64(finish.memoryFigures.needBytes))
+      else: none(int64),
+    needCoversRun: finish.memoryFigures.needCoversRun,
+    leafPeakBytes:
+      if finish.memoryFigures.leafPeakKnown:
+        some(clientInt64(finish.memoryFigures.leafPeakBytes))
+      else: none(int64),
+    leafSwapPeakBytes:
+      if finish.memoryFigures.leafSwapPeakKnown:
+        some(clientInt64(finish.memoryFigures.leafSwapPeakBytes))
+      else: none(int64),
+    statedMemoryBytes:
+      if lease.statedMemoryBytes > 0'u64:
+        some(clientInt64(lease.statedMemoryBytes))
       else: none(int64),
     # THE TASK, AS DECLARED ON THE FINISHING CONNECTION. The store computes
     # its id and queues the task's and its repository's insert-or-ignore in
@@ -11034,6 +11071,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemon.leases[queued.id.value].memoryIsFigure = context.memoryIsRealFigure(
       msg.memoryIsDefault, perSlotRequested(msg.resources, width), effective,
       msg.estimate, msg.expectedMemory)
+    daemon.leases[queued.id.value].statedMemoryBytes =
+      context.statedMemory(msg.memoryIsDefault,
+        perSlotRequested(msg.resources, width), msg.estimate,
+        msg.expectedMemory)
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
     # never runs out and it never takes the gate's timer (`gateTimerDue`).
@@ -11436,6 +11477,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         daemon.leases[lease.id.value].memoryIsFigure =
           context.memoryIsRealFigure(candidate.memoryIsDefault,
             perSlotRequested(candidate.resources, width), effective,
+            candidate.estimate, candidate.expectedMemory)
+        daemon.leases[lease.id.value].statedMemoryBytes =
+          context.statedMemory(candidate.memoryIsDefault,
+            perSlotRequested(candidate.resources, width),
             candidate.estimate, candidate.expectedMemory)
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)

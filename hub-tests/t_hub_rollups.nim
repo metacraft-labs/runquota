@@ -12,6 +12,10 @@
 ##   collapse, is found as drift, per key. Mutations: the drift check
 ##   comparing nothing; the base read without FINAL.
 ##
+## * The largest need of a key counts only rows read to the run's end.
+## * A day recomputed in a store that an older hub created has each figure
+##   in its own column.
+##
 ## NO MOCKS: a real ClickHouse server; executions from the observation
 ## store's export through the hub's ingest. The ambient samples are
 ## inserted directly: the test artifacts carry none.
@@ -126,3 +130,53 @@ suite "the fleet store's rollups":
     check rollupDrift(db, DriftAt) == 3
     # Outside the checked days, nothing is compared.
     check rollupDrift(db, DriftAt + 30'i64 * 86_400_000) == 0
+
+  test "the largest need is over the rows read to their end":
+    # Mutation: the lower bound counted.
+    proc addNeeds(id: string; need, covers: string) =
+      discard db.execute("INSERT INTO executions SELECT * REPLACE ('" & id &
+        "' AS execution_id, " & need & " AS need_bytes, " & covers &
+        " AS need_covers_run) FROM executions FINAL WHERE host_id = " &
+        "'host-one' LIMIT 1")
+    discard ingestAll()
+    const Figures = "SELECT sum(need_count), max(need_bytes_max) FROM key_daily"
+    check q(Figures) == "0\t0"
+    addNeeds("need-a", "700", "1")
+    addNeeds("need-b", "900", "0")
+    check q(Figures) == "1\t700"
+    check rollupDrift(db, DriftAt) == 0
+
+  test "a day recomputed in an upgraded store keeps each figure in its column":
+    # A column added to a table that exists stands LAST, so an insert by
+    # position writes figures into their neighbours, or is refused.
+    # Mutation: `keyDailyInsert` without its column names.
+    discard ingestAll()
+    # Every figure its own value, so a swap cannot go unseen.
+    discard db.execute("INSERT INTO executions SELECT * REPLACE (" &
+      "'upgraded' AS execution_id, 'upgraded-key' AS command_stats_id, " &
+      "31 AS duration_millis, 32 AS peak_rss_bytes, 33 AS cpu_user_millis, " &
+      "34 AS cpu_sys_millis, 35 AS io_read_bytes, 36 AS io_write_bytes, " &
+      "37 AS need_bytes, 1 AS need_covers_run) FROM executions FINAL " &
+      "WHERE host_id = 'host-one' LIMIT 1")
+    # The table as the hub before left it, then this hub's start.
+    discard db.execute("DROP VIEW key_daily_mv")
+    for column in ["need_count", "need_bytes_max"]:
+      discard db.execute("ALTER TABLE key_daily DROP COLUMN " & column)
+    let spine = q("SELECT max(spine_version) FROM hub_schema")
+    discard db.execute("TRUNCATE TABLE hub_schema")
+    discard db.execute("INSERT INTO hub_schema (spine_version, " &
+      "hub_revision) VALUES (" & spine & ", 6)")
+    check createFleetSchema(ch.client, "fleet") == ""
+    check q("SELECT name FROM system.columns WHERE database = 'fleet' AND " &
+      "table = 'key_daily' ORDER BY position DESC LIMIT 1") ==
+      "need_bytes_max"
+    discard db.execute("DELETE FROM key_daily WHERE 1")
+    discard db.execute(keyDailyInsert("key_daily", "executions FINAL",
+      "command_stats_id = 'upgraded-key'"))
+    check q("SELECT sum(sample_count), sum(duration_ms_sum), " &
+      "min(duration_ms_min), max(duration_ms_max), " &
+      "max(peak_rss_bytes_max), sum(cpu_ms_count), sum(cpu_ms_sum), " &
+      "sum(io_bytes_count), sum(io_bytes_sum), sum(need_count), " &
+      "max(need_bytes_max), round(quantilesTDigestMerge(0.5, 0.9, 0.99)(" &
+      "duration_tdigest)[1]) FROM key_daily") ==
+      "1\t31\t31\t31\t32\t1\t67\t1\t71\t1\t37\t31"

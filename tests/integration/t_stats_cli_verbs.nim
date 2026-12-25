@@ -188,6 +188,9 @@ type SyntheticRow = object
     ## not of insertion order.
   peakRss: int64
     ## 0: the fixture default, ``1_000 + index``.
+  needBytes: Option[int64]
+  needCoversRun: bool
+  leafPeakBytes: Option[int64]
 
 proc insertSynthetic(store: ObservationStore; hostId, runId: string;
                      rows: openArray[SyntheticRow]) =
@@ -218,6 +221,9 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       ioWriteBytes: none(int64),
       captureCompleteness: row.completeness,
       droppedObservations: 0,
+      needBytes: row.needBytes,
+      needCoversRun: row.needCoversRun,
+      leafPeakBytes: row.leafPeakBytes,
       ownerUid: row.ownerUid)), store.lastError
 
 proc retiredHardware(): HardwareProfile =
@@ -553,6 +559,10 @@ suite "stats_cli_verbs":
       check row["cpu_sys_millis"].kind == JNull
       check row["io_read_bytes"].kind == JNull
       check row["io_write_bytes"].kind == JNull
+      for column in ["need_bytes", "need_covers_run", "leaf_peak_bytes",
+          "leaf_swap_peak_bytes", "stated_memory_bytes", "capture_reason"]:
+        checkpoint column
+        check row[column].kind == JNull
 
       # WHO THE OWNER IS travels with the row, from `users`: the caller's
       # name is whatever the daemon resolved for the principal the peer
@@ -669,6 +679,56 @@ suite "stats_cli_verbs":
   # `summary`: the baseline, the flakiness and the last pass in one step.
   # -------------------------------------------------------------------------
 
+  test "a summary of rows too wide for one answer covers fewer of them":
+    # Mutation: `summaryRows` asking once.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("wide")
+    defer: removeScratchRoot(root)
+    var policy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(policy)
+    let socketPath = rendezvousDir(root, policy) / "d.sock"
+    let state = hostStateDir(root)
+    let dbPath = state / "observations" / "observations.sqlite3"
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id",
+       "--ambient-sample-interval-millis", "0"])
+    try:
+      var client = connectDefault()
+      client.completeOneExecution(SeedKey, 20)
+      let realRows = waitForExecutions(dbPath, 1)
+      check realRows.len >= 1
+      client.close()
+      let me = some(callerOwnerUid())
+      let store = openObservationStore(dbPath)
+      check store.insertRun(RunRow(runId: "run-wide",
+        hostId: realRows[0].hostId, tool: "fixture", toolVersion: "1",
+        invocationKind: "test", startedAtUnixMillis: 1_000,
+        gitBranch: some(repeat('b', 600)),
+        captureCompleteness: ccComplete, ownerUid: me))
+      var rows: seq[SyntheticRow] = @[]
+      for index in 0 ..< 600:
+        rows.add(SyntheticRow(suffix: "wide", statsKey: "wide-key",
+          profileId: realRows[0].hardwareId.get, ownerUid: me,
+          durationMillis: 100, termination: tExited,
+          completeness: ccComplete, startedAt: 40_000 + index))
+      store.insertSynthetic(realRows[0].hostId, "run-wide", rows)
+
+      # The control: 600 of these rows do not fit.
+      check runCli("stats", "export", "wide-key", "--limit", "600").code == 4
+      let answer = runCli("stats", "summary", "wide-key", "--json")
+      check answer.code == 0
+      let parsed = parseJson(answer.outText)
+      let read = parsed["rows_read"].getInt
+      check read > 0 and read < 600
+      check parsed["limit"].getInt == read
+      check ("newest " & $read & " rows") in answer.outText
+      check parsed["profiles"][0]["runs"].getInt == read
+    finally:
+      daemon.stop()
+      closePooledConnections(dbPath)
+
   test "summary answers baseline, outcomes and last pass per hardware profile":
     # THE FIXTURE IS WORKED OUT BY HAND, so every figure asserted below is
     # one a reader can recompute. On the live profile, two runs:
@@ -725,11 +785,16 @@ suite "stats_cli_verbs":
       proc row(suffix: string; profile: string; started, millis: int64;
                termination = tExited; exitStatus = 0'i64;
                completeness = ccComplete; peak = 0'i64;
-               lease = none(int64)): SyntheticRow =
+               lease = none(int64); need = -1'i64;
+               covers = false; leafPeak = -1'i64): SyntheticRow =
         SyntheticRow(suffix: suffix, statsKey: SummaryKey, profileId: profile,
           ownerUid: me, durationMillis: millis, termination: termination,
           exitStatus: exitStatus, completeness: completeness, leaseId: lease,
-          startedAt: started, peakRss: peak)
+          startedAt: started, peakRss: peak,
+          needBytes: (if need >= 0: some(need) else: none(int64)),
+          needCoversRun: covers,
+          leafPeakBytes: (if leafPeak >= 0: some(leafPeak)
+          else: none(int64)))
       store.insertSynthetic(hostId, "run-summary-a", [
         row("a1", liveProfileId, 41_000, 100),
         row("a2", liveProfileId, 41_001, 200),
@@ -741,10 +806,12 @@ suite "stats_cli_verbs":
         row("b4", liveProfileId, 41_900, 5_000, completeness = ccDegraded,
           lease = some(4'i64)),
         row("b5", liveProfileId, 41_901, 700, completeness = ccDegraded),
-        row("b1", liveProfileId, 42_000, 500),
+        row("b1", liveProfileId, 42_000, 500, need = 3 * 1024, covers = true,
+          leafPeak = 9 * 1024),
         row("b2", liveProfileId, 42_001, 900, termination = tOomKilled,
-          completeness = ccDegraded, peak = 9_000_000),
-        row("b3", liveProfileId, 42_002, 600)])
+          completeness = ccDegraded, peak = 9_000_000, need = 8 * 1024),
+        row("b3", liveProfileId, 42_002, 600, need = 2 * 1024, covers = true,
+          leafPeak = 4 * 1024)])
       check store.insertRun(RunRow(runId: "run-summary-c", hostId: hostId,
         tool: "fixture", toolVersion: "1", invocationKind: "test",
         startedAtUnixMillis: 1_000, gitCommit: some("cccc"),
@@ -768,6 +835,11 @@ suite "stats_cli_verbs":
       check live["duration_millis"]["p90"].getInt == 800
       check live["duration_millis"]["max"].getInt == 800
       check live["peak_rss_bytes"].getInt == 9_000_000
+      # THE NEED over the two runs that were read to their end: the third
+      # is only a lower bound, however large.
+      check live["need_bytes"].getInt == 3 * 1024
+      check live["need_runs"].getInt == 2
+      check live["leaf_peak_bytes"].getInt == 9 * 1024
       check live["ended"]["ok"].getInt == 8
       check live["ended"]["failed"].getInt == 1
       check live["ended"]["oom_killed"].getInt == 1
@@ -803,6 +875,10 @@ suite "stats_cli_verbs":
           check group["duration_millis"]["p50"].getInt == 50
           check group["duration_millis"]["max"].getInt == 70
           check group["last_fail"].kind == JNull
+          # NOT MEASURED IS NOT ZERO.
+          check group["need_bytes"].kind == JNull
+          check group["need_runs"].getInt == 0
+          check group["leaf_peak_bytes"].kind == JNull
 
       # ONE LINE PER PROFILE in text, after the status header, carrying the
       # same figures as the JSON.
@@ -821,6 +897,11 @@ suite "stats_cli_verbs":
       check "p90 800ms" in liveLine
       check "ok 8" in liveLine
       check "oom_killed 1" in liveLine
+      check "with page cache 9 KiB" in liveLine
+      check "need 3 KiB (n 2)" in liveLine
+      for line in profileLines:
+        if liveProfileId notin line:
+          check "need" notin line and "page cache" notin line
       check "last pass" in liveLine and "bbbb" in liveLine
 
       # THE WINDOW IS STATED, and says when it binds.

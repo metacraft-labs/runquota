@@ -1021,9 +1021,11 @@ trip, taken only when the first answer was empty.
 
 Two limits worth knowing:
 
-- **A full export row is ~1.4 KB**, and a response must fit the 1 MiB
-  RQSP frame. `--limit` defaults to 250 (~356 KB) and is refused above
-  600 (~855 KB, the measured ceiling) rather than clamped — a caller who
+- **A full export row is ~1.6 KB**, and a response must fit the 1 MiB
+  RQSP frame. `--limit` defaults to 250 (~390 KB) and is refused above
+  600 (about the most that fits; with a commit, a branch, a workspace id and the
+  memory figures in each row about 570 fit, by calculation, and an answer that
+  is too large is refused) rather than clamped — a caller who
   asked for more and silently got less would draw conclusions from a
   window they did not choose. There is no time cursor on the wire, so
   `export` reaches the newest N rows; a deeper history needs a larger
@@ -1033,6 +1035,38 @@ Two limits worth knowing:
   paths write NULL, because nothing in the lease-finish path measures
   them. They are exported as `null` rather than omitted, so their absence
   is a visible fact rather than a mystery.
+
+### The memory figures
+
+Schema version 19 adds six nullable columns to `executions`: `need_bytes`,
+`need_covers_run`, `leaf_peak_bytes`, `leaf_swap_peak_bytes`,
+`stated_memory_bytes` and `capture_reason`. Rows from before hold NULL in
+all of them, which means "not recorded"; `need_covers_run` is there
+exactly when `need_bytes` is. They are recorded and shown, and nothing is
+sized, capped or admitted by them. **No RunQuota launcher sends the need or
+the two peaks yet**, so these stay NULL until one does or another client
+reports them. `leaf_swap_peak_bytes` is the swap the run's cgroup used at its
+peak, which `leaf_peak_bytes` does not count; 0 is a measured zero. `need_bytes` is
+the largest of several readings; with `need_covers_run` 0 the readings stopped
+before the run ended. The largest need of a key is computed from
+its rows, so it falls when retention removes the row that held it.
+
+`stated_memory_bytes` is the size the caller stated for this one run: the
+larger of the lease's memory (`--mem`) and its expected peak
+(`--expect-mem`). For memory stated per slot it is that of the smallest width
+asked for. It is NULL when nothing was stated: a launcher's marked default, a
+client's own estimate (`runquota acquire` sends one for a key with a history,
+even beside `--mem`), a sub-lease, and the memory of a client below protocol
+minor 38, which cannot mark its default. It is not the size granted. It is
+also not `declared_cap_bytes`, which `runquota expect-growth` sets for a
+command's next runs and which raises their memory cap;
+`stated_memory_bytes` is a record of one run and changes nothing.
+
+**Before upgrading to version 19**, upgrade the fleet hub if there is one: it
+refuses a store newer than itself. Then stop the daemon and copy the store. A
+daemon of an older release refuses the migrated store, leaves it as it is and
+records nothing, so that copy is the way back. The oldest release to go back
+to is the one that wrote the copy: an even older one refuses it too.
 
 ## Retention, backup and merge
 

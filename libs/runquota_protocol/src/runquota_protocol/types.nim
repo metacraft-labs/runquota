@@ -680,6 +680,26 @@ type
     of lfCancelled, lfLaunchFailed:
       discard
 
+  FinishMemoryFigures* = object
+    ## Three memory figures of a tree, for the record: no reservation, cap or
+    ## request size is computed from them. Each has a flag of its own,
+    ## because one that was not measured is unknown and not 0.
+    needKnown*: bool
+    needBytes*: uint64
+      ## The largest reading of the memory the tree could not have given back:
+      ## without the clean page cache that the kernel drops when it needs the
+      ## room. What was used only between two readings is not in it.
+    needCoversRun*: bool
+      ## The readings behind `needBytes` went on to the end of the run;
+      ## without it they stopped earlier, and a later need is missing.
+    leafPeakKnown*: bool
+    leafPeakBytes*: uint64
+      ## The `memory.peak` of the tree's own cgroup, page cache included.
+    leafSwapPeakKnown*: bool
+    leafSwapPeakBytes*: uint64
+      ## The `memory.swap.peak` of the same cgroup, which its `memory.peak`
+      ## does not count. A known 0 says the tree never swapped.
+
   LeaseFinishedMessage* = object
     sessionId*: SessionId
     leaseId*: LeaseId
@@ -720,6 +740,9 @@ type
       ## of the totals block, `PartialTreeMinor`). It is then a lower bound,
       ## and the execution is recorded `degraded`. `memoryCap` may still
       ## carry the whole tree's peak.
+    memoryFigures*: FinishMemoryFigures
+      ## What the tree could not give back, and its cgroup's own peaks
+      ## (presence bit 10 of the totals block, `MemoryFiguresMinor`).
 
   LeaseFinishedAckMessage* = object
     sessionId*: SessionId
@@ -1278,6 +1301,11 @@ type
     durationMillisP90*: uint64
     durationMillisMax*: uint64
     peakRssBytesMax*: uint64
+    needRuns*: uint64
+      ## From `MemoryFiguresMinor`: the runs behind `needBytesMax`, those
+      ## whose need was read to their end. 0: unknown, or an older daemon;
+      ## never "needs nothing".
+    needBytesMax*: uint64
 
   ExecutionSummaryWire* = object
     executionId*: string

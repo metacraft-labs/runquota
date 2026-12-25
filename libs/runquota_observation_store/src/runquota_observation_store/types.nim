@@ -264,6 +264,26 @@ type
       ## interval, 0 when it has none.
     memoryProfileSamples*: seq[uint16]
       ## MiB per interval, at most 256.
+    needBytes*: Option[int64]
+      ## The largest reading of what the tree could not give back (schema 19),
+      ## from its launcher. ``none``: not measured, never "needs nothing".
+      ## Recorded and shown; nothing sizes, caps or admits by it.
+    needCoversRun*: bool
+      ## The readings behind ``needBytes`` went on to the end of the run;
+      ## false: they stopped earlier. Means nothing without ``needBytes``, and is NULL then.
+    leafPeakBytes*: Option[int64]
+      ## The peak of the tree's own cgroup, page cache included (schema 19).
+      ## ``none``: it had none, or it was not read.
+    leafSwapPeakBytes*: Option[int64]
+      ## The swap peak of the same cgroup, which its peak does not count
+      ## (schema 19). ``some(0)``: it never swapped; ``none``: not read.
+    statedMemoryBytes*: Option[int64]
+      ## The size its caller stated for this run (schema 19): the larger of
+      ## the lease's memory and its expected peak. ``none``: none was stated.
+      ## Not the size granted, and not a command's declared growth.
+    captureReason*: Option[string]
+      ## Why ``captureCompleteness`` is not complete (schema 19). ``none``:
+      ## no reason is stated.
     task*: Option[TaskIdentity]
       ## The task this execution ran, as declared on its connection
       ## (schema 12). On write it sets ``executions.task_id`` and carries

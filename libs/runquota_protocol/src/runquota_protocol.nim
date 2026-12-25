@@ -24,7 +24,12 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 40'u16 else: 40'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 41'u16 else: 41'u16)
+  ## MINOR 41 (`MemoryFiguresMinor`) ON BOTH ARMS: a finish may carry the
+  ## memory its tree could not give back and the memory and swap peaks of the
+  ## tree's own cgroup. No launcher here measures them yet; a daemon records what a
+  ## client sends.
+  ##
   ## MINOR 40 (`LeaseWitnessMinor`) ON BOTH ARMS: `LeaseRunning` may name the
   ## cgroup of the lease's tree. Only a Linux client has one to name; a
   ## daemon elsewhere reads the field and uses none.
@@ -607,6 +612,12 @@ const LeaseWitnessMinor* = 40'u16
   ## Client to daemon only, and gated: an older daemon refuses a
   ## `LeaseRunning` with bytes it does not know, so a client sends it none
   ## and such a daemon judges a lost lease by its child alone, as before.
+const MemoryFiguresMinor* = 41'u16
+  ## The first minor whose `LeaseFinished` may carry the tree's MEMORY
+  ## FIGURES (presence bit 10 of the totals block, `FinishMemoryFigures`).
+  ## They are recorded and shown, and nothing is sized, capped or admitted by
+  ## them. A client sets the bit only towards a daemon at this minor or
+  ## above, since an older one refuses an unknown presence bit.
 const MaxWitnessPathLen* = 4096
   ## Longer than any path a Linux system call takes (`PATH_MAX`).
 const ClientMinorToken* = "rqsp-minor="
@@ -2110,10 +2121,20 @@ const
   finishBlockPartialTree = 512'u32
     ## No fields: the finish's figures cover only part of the tree
     ## (`PartialTreeMinor`).
+  finishBlockMemoryFigures = 1024'u32
+    ## The tree's memory figures (`MemoryFiguresMinor`).
   finishBlockKnownBits = finishBlockTotals or finishBlockProfile or
     finishBlockWantExpected or finishBlockMemoryProfile or finishBlockIo or
     finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile or
-    finishBlockTask or finishBlockPartialTree
+    finishBlockTask or finishBlockPartialTree or finishBlockMemoryFigures
+  finishNeedKnownBit = 1'u8
+  finishNeedCoversRunBit = 2'u8
+  finishLeafPeakKnownBit = 4'u8
+  finishLeafSwapPeakKnownBit = 8'u8
+  finishMemoryFiguresKnownFlags = finishNeedKnownBit or
+    finishNeedCoversRunBit or finishLeafPeakKnownBit or
+    finishLeafSwapPeakKnownBit
+    ## The memory figures' flags byte; unknown bits are refused.
   finishIoWaitKnownBit = 1'u8
     ## The I/O section's flags byte: the wait was measured.
   finishCapReachedBit = 1'u8
@@ -2156,10 +2177,51 @@ proc readFinishMemoryCap(r: var BinaryReader; cap: var FinishMemoryCap): bool =
   cap = decoded
   true
 
+proc writeFinishMemoryFigures(w: var BinaryWriter;
+                              figures: FinishMemoryFigures) =
+  var flags = 0'u8
+  if figures.needKnown:
+    flags = flags or finishNeedKnownBit
+    if figures.needCoversRun: flags = flags or finishNeedCoversRunBit
+  if figures.leafPeakKnown: flags = flags or finishLeafPeakKnownBit
+  if figures.leafSwapPeakKnown: flags = flags or finishLeafSwapPeakKnownBit
+  w.writeU8(flags)
+  w.writeU64(if figures.needKnown: figures.needBytes else: 0'u64)
+  w.writeU64(if figures.leafPeakKnown: figures.leafPeakBytes else: 0'u64)
+  w.writeU64(if figures.leafSwapPeakKnown: figures.leafSwapPeakBytes
+             else: 0'u64)
+
+proc readFinishMemoryFigures(r: var BinaryReader;
+                             figures: var FinishMemoryFigures): bool =
+  ## A figure that was not measured is a cleared flag and a 0, never a
+  ## number; and a block with no figure at all is one nobody sends.
+  var flags: uint8
+  var need, leafPeak, leafSwapPeak: uint64
+  if not r.readU8(flags): return false
+  if (flags and not finishMemoryFiguresKnownFlags) != 0'u8: return false
+  if not r.readU64(need) or not r.readU64(leafPeak) or
+      not r.readU64(leafSwapPeak): return false
+  let needKnown = (flags and finishNeedKnownBit) != 0'u8
+  let coversRun = (flags and finishNeedCoversRunBit) != 0'u8
+  let leafPeakKnown = (flags and finishLeafPeakKnownBit) != 0'u8
+  let leafSwapPeakKnown = (flags and finishLeafSwapPeakKnownBit) != 0'u8
+  if not needKnown and not leafPeakKnown and not leafSwapPeakKnown:
+    return false
+  if coversRun and not needKnown: return false
+  if not needKnown and need != 0'u64: return false
+  if not leafPeakKnown and leafPeak != 0'u64: return false
+  if not leafSwapPeakKnown and leafSwapPeak != 0'u64: return false
+  figures = FinishMemoryFigures(needKnown: needKnown, needBytes: need,
+    needCoversRun: coversRun, leafPeakKnown: leafPeakKnown,
+    leafPeakBytes: leafPeak, leafSwapPeakKnown: leafSwapPeakKnown,
+    leafSwapPeakBytes: leafSwapPeak)
+  true
+
 proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
                             profile: CpuProfile; wantExpected: bool;
                             sizing: FinishSizing; memoryCap: FinishMemoryCap;
-                            taskId: string; partialTree: bool) =
+                            taskId: string; partialTree: bool;
+                            figures: FinishMemoryFigures) =
   ## The optional trailing block of `LeaseFinished` (`FinishTotalsMinor`):
   ## a u32 of presence bits, then the totals (bit 0) and the profile
   ## (bit 1). Written only when there is something in it, so a finish with
@@ -2183,6 +2245,9 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
   let sendsTask = taskId.len > 0 and taskId.len <= MaxIdentityIdBytes
   if sendsTask: bits = bits or finishBlockTask
   if partialTree: bits = bits or finishBlockPartialTree
+  let sendsFigures = figures.needKnown or figures.leafPeakKnown or
+    figures.leafSwapPeakKnown
+  if sendsFigures: bits = bits or finishBlockMemoryFigures
   if bits == 0'u32:
     return
   w.writeU32(bits)
@@ -2232,6 +2297,8 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
                else: 0'u64)
   if sendsTask:
     w.writeString(taskId)
+  if sendsFigures:
+    w.writeFinishMemoryFigures(figures)
 
 proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
                            profile: var CpuProfile;
@@ -2239,7 +2306,8 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
                            sizing: var FinishSizing;
                            memoryCap: var FinishMemoryCap;
                            taskId: var string;
-                           partialTree: var bool): bool =
+                           partialTree: var bool;
+                           figures: var FinishMemoryFigures): bool =
   ## Reads the block `writeFinishTotalsBlock` wrote. Refuses unknown
   ## presence bits, a profile with a zero interval, and a profile longer
   ## than `MaxCpuProfileSamples`: a bound the sender is required to keep is
@@ -2328,6 +2396,8 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
     # Bounded and non-empty: a present bit with no id names nothing.
     if not r.readString(taskId): return false
     if taskId.len == 0 or taskId.len > MaxIdentityIdBytes: return false
+  if (bits and finishBlockMemoryFigures) != 0'u32:
+    if not r.readFinishMemoryFigures(figures): return false
   true
 
 type LeaseFinishedDecode* = enum
@@ -2362,7 +2432,7 @@ proc encodeLeaseFinished*(msg: LeaseFinishedMessage): string =
   w.writeDiagnostic(msg.diagnostic)
   w.writeFinishTotalsBlock(msg.totals, msg.cpuProfile,
     msg.wantExpectedDuration, msg.sizing, msg.memoryCap, msg.taskId,
-    msg.partialTree)
+    msg.partialTree, msg.memoryFigures)
   w.data
 
 proc decodeLeaseFinished*(payload: string;
@@ -2397,9 +2467,10 @@ proc decodeLeaseFinished*(payload: string;
   var memoryCap = FinishMemoryCap(present: false)
   var taskId = ""
   var partialTree = false
+  var figures = FinishMemoryFigures()
   if r.remaining != 0:
     if not r.readFinishTotalsBlock(totals, profile, wantExpected, sizing,
-        memoryCap, taskId, partialTree):
+        memoryCap, taskId, partialTree, figures):
       return lfdMalformedPayload
   if r.remaining != 0: return lfdMalformedPayload
   var finish: LeaseFinish
@@ -2431,7 +2502,8 @@ proc decodeLeaseFinished*(payload: string;
     wantExpectedDuration: wantExpected,
     memoryCap: memoryCap,
     taskId: taskId,
-    partialTree: partialTree
+    partialTree: partialTree,
+    memoryFigures: figures
   )
   lfdOk
 
@@ -3098,6 +3170,18 @@ proc encodeStatsResponse*(msg: StatsResponseMessage): string =
     for value in entry.values:
       w.writeString(value)
   w.writeDiagnostic(msg.diagnostic)
+  # THE NEEDS LAST, from `MemoryFiguresMinor`: a number of runs and the
+  # largest need for each distribution, in their order. Left out when no
+  # distribution has one, so such an answer has the bytes it always had. An
+  # older client refuses the extra bytes: the daemon clears the figures for
+  # one before it encodes.
+  var withNeeds = false
+  for entry in msg.distributions:
+    if entry.needRuns > 0: withNeeds = true
+  if withNeeds:
+    for entry in msg.distributions:
+      w.writeU64(entry.needRuns)
+      w.writeU64(if entry.needRuns > 0: entry.needBytesMax else: 0'u64)
   w.data
 
 proc decodeStatsResponse*(payload: string;
@@ -3194,6 +3278,15 @@ proc decodeStatsResponse*(payload: string;
 
   var diag: Diagnostic
   if not r.readDiagnostic(diag): return false
+  if r.remaining > 0:
+    var anyNeed = false
+    for entry in distributions.mitems:
+      if not r.readU64(entry.needRuns): return false
+      if not r.readU64(entry.needBytesMax): return false
+      # A need that no run stands behind is no figure.
+      if entry.needRuns == 0 and entry.needBytesMax != 0: return false
+      if entry.needRuns > 0: anyNeed = true
+    if not anyNeed: return false
   if r.remaining != 0: return false
   msg = StatsResponseMessage(
     subject: StatsSubject(int(subjectRaw)),

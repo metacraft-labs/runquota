@@ -14,6 +14,9 @@
 ##   a local one must mean what the local one means.
 ## * `cpu_ms_*` and `io_bytes_*` count and sum only the rows where both of
 ##   their columns are known, so a mean is `sum / count` of known rows.
+## * `need_count` counts the rows whose need was read to the run's end, and
+##   `need_bytes_max` is the largest of theirs: 0 rows is "unknown", never
+##   "needs nothing".
 ## * `duration_tdigest` is a `quantilesTDigest` state at 0.5, 0.9 and 0.99;
 ##   a percentile read from it is approximate and is named `…_approx` by
 ##   whoever reads it, never like the local exact figure.
@@ -69,6 +72,8 @@ proc rollupTables*(): seq[HubTable] =
     col("cpu_ms_sum", "SimpleAggregateFunction(sum, Int64)"),
     col("io_bytes_count", "SimpleAggregateFunction(sum, UInt64)"),
     col("io_bytes_sum", "SimpleAggregateFunction(sum, Int64)"),
+    col("need_count", "SimpleAggregateFunction(sum, UInt64)"),
+    col("need_bytes_max", "SimpleAggregateFunction(max, Int64)"),
     col("duration_tdigest", "AggregateFunction(quantilesTDigest(" &
       durationQuantiles & "), Int64)")],
     key: @keyDailyKey,
@@ -92,6 +97,8 @@ const
   cpuMillis = "assumeNotNull(cpu_user_millis) + assumeNotNull(cpu_sys_millis)"
   ioKnown = "isNotNull(io_read_bytes) AND isNotNull(io_write_bytes)"
   ioBytes = "assumeNotNull(io_read_bytes) + assumeNotNull(io_write_bytes)"
+  # A need that is only a lower bound is left out.
+  needKnown = "isNotNull(need_bytes) AND coalesce(need_covers_run, 0) = 1"
   # The ids are `FixedString(71)` in `executions` and `String` here (a
   # missing one is keyed as ''), so each is read as text first: '' would
   # otherwise become 71 zero bytes. `termination` is `LowCardinality`.
@@ -110,7 +117,9 @@ proc keyDailyFigures(): string =
     "duration_ms_max, max(peak_rss_bytes) AS peak_rss_bytes_max, " &
     "countIf(" & cpuKnown & ") AS cpu_ms_count, sumIf(" & cpuMillis & ", " &
     cpuKnown & ") AS cpu_ms_sum, countIf(" & ioKnown & ") AS " &
-    "io_bytes_count, sumIf(" & ioBytes & ", " & ioKnown & ") AS io_bytes_sum"
+    "io_bytes_count, sumIf(" & ioBytes & ", " & ioKnown & ") AS " &
+    "io_bytes_sum, countIf(" & needKnown & ") AS need_count, " &
+    "maxIf(assumeNotNull(need_bytes), " & needKnown & ") AS need_bytes_max"
 
 proc keyDailySelect*(source, where: string): string =
   ## `key_daily`'s rows computed from `source` (an `executions` table,
@@ -122,6 +131,18 @@ proc keyDailySelect*(source, where: string): string =
     "AS duration_tdigest FROM " & source &
     (if where.len > 0: " WHERE " & where else: "") & " GROUP BY " &
     keyDailyKey.join(", ")
+
+proc keyDailyInsert*(target, source, where: string): string =
+  ## Rows of `key_daily` computed again into `target`, WITH THE COLUMNS
+  ## NAMED: a column added to a store that exists stands at its end, not
+  ## where a new store has it, and an insert by position would then write
+  ## each figure into its neighbour.
+  var columns = @keyDailyKey
+  for figure in keyDailyFigures().split(", "):
+    let parts = figure.split(" AS ")
+    if parts.len > 1: columns.add(parts[^1])
+  "INSERT INTO " & target & " (" & (columns & "duration_tdigest").join(", ") &
+    ") " & keyDailySelect(source, where)
 
 proc rollupViewStatements*(database: string): seq[string] =
   ## The materialized views that feed the rollups, for `database`, a plain
@@ -155,7 +176,8 @@ proc rollupDrift*(ch: ClickHouse; nowUnixMillis: int64): int64 =
   var compared: seq[string] = @[]
   for figure in ["sample_count", "duration_ms_sum", "duration_ms_min",
                  "duration_ms_max", "peak_rss_bytes_max", "cpu_ms_count",
-                 "cpu_ms_sum", "io_bytes_count", "io_bytes_sum"]:
+                 "cpu_ms_sum", "io_bytes_count", "io_bytes_sum",
+                 "need_count", "need_bytes_max"]:
     compared.add("r." & figure & " != b." & figure)
   let executions = ch.execute("SELECT count() FROM (SELECT " & keyColumns &
     ", sum(sample_count) AS sample_count, sum(duration_ms_sum) AS " &
@@ -163,7 +185,8 @@ proc rollupDrift*(ch: ClickHouse; nowUnixMillis: int64): int64 =
     "max(duration_ms_max) AS duration_ms_max, max(peak_rss_bytes_max) AS " &
     "peak_rss_bytes_max, sum(cpu_ms_count) AS cpu_ms_count, " &
     "sum(cpu_ms_sum) AS cpu_ms_sum, sum(io_bytes_count) AS io_bytes_count, " &
-    "sum(io_bytes_sum) AS io_bytes_sum FROM key_daily WHERE day >= " &
+    "sum(io_bytes_sum) AS io_bytes_sum, sum(need_count) AS need_count, " &
+    "max(need_bytes_max) AS need_bytes_max FROM key_daily WHERE day >= " &
     "toDate(fromUnixTimestamp64Milli(toInt64(" & since & ")), 'UTC') " &
     "GROUP BY " & keyColumns & ") AS r FULL OUTER JOIN (SELECT " &
     executionKey & ", " & keyDailyFigures() & " FROM executions FINAL " &

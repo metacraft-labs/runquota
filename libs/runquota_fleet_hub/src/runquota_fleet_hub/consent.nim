@@ -236,7 +236,7 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
     erasedExecutions & ")"
   discard erase("key_daily", "(host_id, owner_uid, day) IN (" &
     affectedDays & ")")
-  discard ch.execute("INSERT INTO key_daily " & keyDailySelect(
+  discard ch.execute(keyDailyInsert("key_daily",
     "executions FINAL", "(host_id, coalesce(owner_uid, -1), " & dayOf &
     ") IN (" & affectedDays & ") AND (host_id, execution_id) NOT IN (" &
     erasedExecutions & ")"), id)
@@ -280,7 +280,7 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
     result.add(("key_daily", rollup))
   # Always, as above: a crash after the delete must not leave the day
   # empty on the rerun, which deletes nothing.
-  discard ch.execute("INSERT INTO key_daily " & keyDailySelect(
+  discard ch.execute(keyDailyInsert("key_daily",
     "executions FINAL", "(host_id, coalesce(owner_uid, -1)) IN (SELECT " &
     "host_id, owner_uid FROM owner_erasure WHERE erasure_id = " &
     "{e:String}) AND toDate(fromUnixTimestamp64Milli(" &

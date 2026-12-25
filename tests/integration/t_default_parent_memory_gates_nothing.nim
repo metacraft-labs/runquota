@@ -33,6 +33,7 @@ when defined(posix):
   import runquota_core
   import runquota_ipc
   import runquota_protocol
+  import announced_minor_client
   import daemon_binary
   import daemon_restart_fixture
   import sized_sub_lease_fixture
@@ -56,28 +57,6 @@ when defined(posix):
       check session.awaitGrant(second)
       second.lease.release()
       together
-
-  proc connectAnnouncing(socket: string; minor: uint16): RunQuotaClient =
-    ## A client whose `Hello` announces `minor` and that sends what a client
-    ## of that minor sends.
-    var connection = connectEndpoint(endpointForPath(socket))
-    connection.sendFrame(encodeFrame(rqHello, FrameFlagRequest, 1'u64,
-      encodeHello(HelloMessage(clientName: "older", clientVersion: "0",
-        minProtocolMajor: RqspProtocolMajor,
-        maxProtocolMajor: RqspProtocolMajor,
-        processId: uint64(getCurrentProcessId()),
-        userId: uint64(currentProcessOwnerId().get),
-        desiredCapabilities: "m1-lease " & clientMinorAnnouncement(minor)))))
-    var frame: RqspFrame
-    var why = okDiagnostic()
-    prerequisite connection.receiveFrame(frame, why, 5000), why.message
-    var ok: HelloOkMessage
-    prerequisite decodeHelloOk(frame.payload, ok), "no HelloOk"
-    result = RunQuotaClient(connection: connection, nextRequestId: 1'u64,
-      state: csConnected, daemonId: ok.daemonId, flow: ok.flow,
-      capabilities: ok.capabilities, daemonRunId: ok.daemonRunId)
-    result.capabilities.protocolMinor =
-      min(result.capabilities.protocolMinor, minor)
 
   suite "a parent whose memory nobody chose":
     test "the shipped clients say which figure is a default":

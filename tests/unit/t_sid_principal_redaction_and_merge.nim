@@ -221,9 +221,16 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
     # Rewind: the version-6 trigger back, what later versions added removed
     # (version 16's two columns on fleet_shipping, version 17's
     # fleet_erasure and its journal triggers on fleet_consent, version 18's
-    # benchmark tables), and the version number to 14, so the reopen runs
+    # benchmark tables, version 19's six columns on executions), and the
+    # version number to 14, so the reopen runs
     # every migration from 15 on as a real version-14 store would.
-    check runSqlite(path, "drop table benchmark_results;\n" &
+    check runSqlite(path, "alter table executions drop column " &
+      "capture_reason;\nalter table executions drop column " &
+      "stated_memory_bytes;\nalter table executions drop column " &
+      "leaf_swap_peak_bytes;\nalter table executions drop column " &
+      "leaf_peak_bytes;\nalter table executions drop column " &
+      "need_covers_run;\nalter table executions drop column " &
+      "need_bytes;\ndrop table benchmark_results;\n" &
       "drop table benchmark_records;\n" &
       "drop table fleet_erasure;\n" &
       "drop trigger fleet_consent__fleet_journal;\n" &

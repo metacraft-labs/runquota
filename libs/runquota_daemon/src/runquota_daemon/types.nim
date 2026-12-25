@@ -600,6 +600,9 @@ type
       ## `runquota explain`):
       ## admission already folded it into `resources.memory`, and it is
       ## never written into the learned table.
+    statedMemoryBytes*: uint64
+      ## The size the request stated for this run (`statedMemory`), 0 when
+      ## it stated none. For the run's row (`stated_memory_bytes`) only.
     stateDependentPeak*: bool
       ## The request said the command's peak depends on state the command
       ## does not name (`StateDependentPeakBit`): its grant's memory cap is

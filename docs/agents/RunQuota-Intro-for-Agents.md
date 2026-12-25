@@ -62,7 +62,8 @@ on), and **`termination`** (`exited` / `signalled` / `timeout` /
 - Add `--json` to get one self-describing document instead: the rows, the
   status, the scope applied and any caveats.
 - `--limit N` defaults to 250 and is **refused above 600**, not clamped.
-  There is no older page. To reach further back, export one `KEY` at a time.
+  An answer over 1 MiB is refused too, with **exit 4** and no rows, so
+  `jq -s` then sees empty input; 500 rows normally fit. There is no older page. To reach further back, export one `KEY` at a time.
 - Scope defaults to **your own uid on this host's hardware profile**.
   `--all-users` widens it to every user, and `--all-profiles` to every
   hardware profile. Every answer prints the scope it applied.
@@ -82,6 +83,10 @@ One row per executed process. The columns you will use most:
 | `exit_status`, `termination` | How it ended. **The daemon records an OOM kill or a timeout as such**, so never infer one from an exit status. |
 | `attempt`, `retry_of` | Whether this run retried an earlier one. Retries are linked, not merged. |
 | `peak_rss_bytes`, `max_processes`, `major_page_faults` | How much memory it needed, how many processes it fanned out to, and whether it was thrashing. |
+| `leaf_peak_bytes`, `need_bytes`, `need_covers_run` | The peak with page cache, and the memory the run could not give back (its largest reading; with `need_covers_run` 0 the readings stopped before the end). `null` when not measured, never zero; `runquota run` does not measure them yet. |
+| `leaf_swap_peak_bytes` | The swap the run's cgroup used at its peak. `null` when not measured, as above. |
+| `stated_memory_bytes` | The size the caller stated for this run: the larger of `--mem` and `--expect-mem`. `null` when none was stated. |
+| `capture_reason` | Why `capture_completeness` is not `complete`, when a reason is stated. |
 | `cpu_user_millis`, `cpu_sys_millis` | CPU time, when the client that launched it reported totals. Otherwise `null`. |
 | `capture_completeness` | `complete` / `sampled` / `degraded`: whether the memory and CPU figures cover the whole tree. It does not grade the duration. |
 | `run_tool`, `run_git_commit`, `run_git_branch`, `run_workspace_id` | Which invocation, and which commit of which checkout, the row came from. |
@@ -123,14 +128,14 @@ runquota stats export KEY --limit 20 \
 
 # The same baseline by hand: runs whose command ended by itself, without the
 # leased `degraded` ones, whose leftovers were still running
-runquota stats export KEY --limit 600 | jq -s '
+runquota stats export KEY --limit 500 | jq -s '
   map(select(.termination == "exited" and
       (.capture_completeness != "degraded" or .lease_id == null))
       | .duration_millis) | sort
   | {n: length, p50: .[length/2|floor], p90: .[length*0.9|floor], max: .[-1]}'
 
 # Flakiness: outcomes per commit. Mixed outcomes on one commit point to a flake.
-runquota stats export KEY --limit 600 | jq -s '
+runquota stats export KEY --limit 500 | jq -s '
   group_by(.run_git_commit)
   | map({commit: .[0].run_git_commit,
          ok: map(select(.termination == "exited" and .exit_status == 0)) | length,

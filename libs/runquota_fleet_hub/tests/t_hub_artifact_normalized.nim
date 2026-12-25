@@ -119,12 +119,19 @@ suite "the hub's own copy of an artifact":
     # this case proves nothing.
     check minimumArtifactVersion < spineSchemaVersion
     # An older artifact as a host before schema 17 writes it: without the
-    # consent tables a version-17 artifact carries and the benchmark tables
-    # of version 18, and under `default`,
+    # consent tables a version-17 artifact carries, the benchmark tables of
+    # version 18 and the six columns of version 19, and under `default`,
     # the only policy before `ci` (the hub's floors hold it to that).
+    # `need_covers_run` goes before the column its check names.
     let old = variant("old", "drop table benchmark_results; drop table " &
       "benchmark_records; drop table fleet_consent; drop table " &
-      "fleet_erasure; update export_manifest set value = 'default' where " &
+      "fleet_erasure; alter table executions drop column capture_reason; " &
+      "alter table executions drop column stated_memory_bytes; " &
+      "alter table executions drop column leaf_swap_peak_bytes; " &
+      "alter table executions drop column leaf_peak_bytes; " &
+      "alter table executions drop column need_covers_run; " &
+      "alter table executions drop column need_bytes; " &
+      "update export_manifest set value = 'default' where " &
       "key = 'policy'; pragma user_version = " & $minimumArtifactVersion &
       ";")
     let n = normalized(old)

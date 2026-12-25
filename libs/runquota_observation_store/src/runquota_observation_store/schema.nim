@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 18'i64
+  spineSchemaVersion* = 19'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -1210,11 +1210,34 @@ begin
 end;
 """
 
+  # WHAT A RUN'S TREE COULD NOT GIVE BACK, ITS CGROUP'S PEAKS (memory with
+  # page cache, and swap), AND THE SIZE ITS CALLER STATED. All are NULL on
+  # every row from before, which reads as "not recorded": nothing is computed
+  # for those. `need_covers_run` is 0 when `need_bytes` is only a lower
+  # bound, and there exactly when it is. `stated_memory_bytes` is NULL when
+  # nothing was stated, so a 0 would be a contradiction.
+  # `capture_reason` has no CHECK list: SQLite cannot widen one without
+  # rebuilding the table.
+  migrationV19 = """
+alter table executions add column need_bytes integer
+  check (need_bytes >= 0);
+alter table executions add column need_covers_run integer
+  check (need_covers_run in (0, 1)
+    and (need_covers_run is null) = (need_bytes is null));
+alter table executions add column leaf_peak_bytes integer
+  check (leaf_peak_bytes >= 0);
+alter table executions add column leaf_swap_peak_bytes integer
+  check (leaf_swap_peak_bytes >= 0);
+alter table executions add column stated_memory_bytes integer
+  check (stated_memory_bytes > 0);
+alter table executions add column capture_reason text;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
                  migrationV13, migrationV14, migrationV15, migrationV16,
-                 migrationV17, migrationV18]
+                 migrationV17, migrationV18, migrationV19]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

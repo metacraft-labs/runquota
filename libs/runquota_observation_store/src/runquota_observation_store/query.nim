@@ -86,6 +86,11 @@ type
     durationMillisP90*: int64
     durationMillisMax*: int64
     peakRssBytesMax*: int64
+    needRuns*: int64
+      ## The runs behind ``needBytesMax``: those whose need was read to their
+      ## end. 0: unknown, never "needs nothing".
+    needBytesMax*: int64
+      ## Shown, never sized or admitted by.
 
   StatsAnswer* = object
     ## What the admission consumer receives. ``distributions`` is empty
@@ -273,8 +278,11 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
   var params: seq[SqlValue] = @[]
   let sql = "select " & [
       selectText("host_id"), selectText("hardware_id"),
-      selectInt("duration_millis"), selectInt("peak_rss_bytes")
-    ].join(" || '|' || ") &
+      selectInt("duration_millis"), selectInt("peak_rss_bytes"),
+      # The need of a run read to its end; a lower bound counts for nothing.
+    "case when need_covers_run = 1 then cast(need_bytes as text) " &
+      "else '' end"
+  ].join(" || '|' || ") &
     " from executions where hardware_id is not null" &
     statsKeyPredicate(statsKey, params) &
     profilePredicate(span, hostId, hardwareId, params) &
@@ -282,6 +290,7 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
 
   var durations = initTable[string, seq[int64]]()
   var peaks = initTable[string, int64]()
+  var needs = initTable[string, tuple[runs, bytes: int64]]()
   var owners = initTable[string, (string, string)]()
   var order: seq[string] = @[]
   for row in store.runQuery(sql, params):
@@ -297,6 +306,9 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
     let peak = parseBiggestInt(row[3])
     if peak > peaks[id]:
       peaks[id] = peak
+    if row[4].len > 0:
+      let known = needs.getOrDefault(id)
+      needs[id] = (known.runs + 1, max(known.bytes, parseBiggestInt(row[4])))
 
   # ONE DISTRIBUTION PER PROFILE. There is no branch below that merges two
   # `order` entries, and that is the whole of the "does not silently blend"
@@ -314,7 +326,9 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
       durationMillisP50: percentile(samples, 50),
       durationMillisP90: percentile(samples, 90),
       durationMillisMax: samples[^1],
-      peakRssBytesMax: peaks[id]))
+      peakRssBytesMax: peaks[id],
+      needRuns: needs.getOrDefault(id).runs,
+      needBytesMax: needs.getOrDefault(id).bytes))
 
   if result.distributions.len > 0:
     result.knowledge = statsKnown
@@ -573,7 +587,14 @@ proc exportColumns*(): seq[ExportColumn] =
     intColumn("io_read_bytes", "e.io_read_bytes"),
     intColumn("io_write_bytes", "e.io_write_bytes"),
     textColumn("capture_completeness", "e.capture_completeness"),
+    textColumn("capture_reason", "e.capture_reason"),
     intColumn("dropped_observations", "e.dropped_observations"),
+    # Recorded for reading only: nothing is sized or admitted by them.
+    intColumn("need_bytes", "e.need_bytes"),
+    intColumn("need_covers_run", "e.need_covers_run"),
+    intColumn("leaf_peak_bytes", "e.leaf_peak_bytes"),
+    intColumn("leaf_swap_peak_bytes", "e.leaf_swap_peak_bytes"),
+    intColumn("stated_memory_bytes", "e.stated_memory_bytes"),
     intColumn("owner_uid", "e.owner_uid"),
     textColumn("task_id", "e.task_id"),
     # --- who that owner is -----------------------------------------------

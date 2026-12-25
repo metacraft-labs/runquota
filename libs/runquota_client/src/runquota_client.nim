@@ -3046,6 +3046,11 @@ proc supportsPartialTree*(client: RunQuotaClient): bool =
   ## of the tree (`PartialTreeMinor`).
   client.capabilities.protocolMinor >= PartialTreeMinor
 
+proc supportsMemoryFigures*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a finish with the tree's memory figures
+  ## (`MemoryFiguresMinor`).
+  client.capabilities.protocolMinor >= MemoryFiguresMinor
+
 proc finishForDaemon*(outcome: LeaseFinish; memoryCapSupported: bool):
     LeaseFinish =
   ## The finish as a daemon of that minor can read it. A daemon below
@@ -3068,7 +3073,8 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
              askExpectedDuration = false;
              sizing = noFinishSizing();
              memoryCap = FinishMemoryCap(present: false);
-             taskId = ""; partialTree = false) =
+             taskId = ""; partialTree = false;
+             memoryFigures = FinishMemoryFigures()) =
   ## Report how this execution ended, and free what it held.
   ##
   ## ONE PARAMETER SAYS WHY IT ENDED, and it is a ``LeaseFinish``. It used
@@ -3111,6 +3117,9 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
   ## (``runquota_process.figuresCoverPartOfTree``): the daemon then records
   ## the execution ``degraded`` and learns its peak only as a lower bound.
   ## Sent only to a daemon at ``PartialTreeMinor``.
+  ##
+  ## ``memoryFigures`` are recorded with the execution and used for nothing.
+  ## Dropped, not sent, to a daemon older than ``MemoryFiguresMinor``.
   if not lease.active:
     return
   let capSupported = lease.session[].client[].supportsMemoryCap()
@@ -3139,7 +3148,9 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     else: FinishMemoryCap(present: false)),
     taskId: (if lease.session[].client[].supportsIdentity(): taskId else: ""),
     partialTree: partialTree and
-      lease.session[].client[].supportsPartialTree()
+      lease.session[].client[].supportsPartialTree(),
+    memoryFigures: (if lease.session[].client[].supportsMemoryFigures():
+      memoryFigures else: FinishMemoryFigures())
   )
   let requestId = lease.session[].client[].requestFrame(rqLeaseFinished,
       encodeLeaseFinished(msg))

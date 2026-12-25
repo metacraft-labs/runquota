@@ -50,7 +50,8 @@ proc request*(key: string; memoryBytes: uint64; cpuMilli = 1000'u32):
 
 proc finishWith*(lease: var RunQuotaLease; outcome: LeaseFinish;
                  peakBytes = 0'u64; capBlock = FinishMemoryCap(present: false);
-                 maxRssBytes = 0'u64) =
+                 maxRssBytes = 0'u64;
+                 memoryFigures = FinishMemoryFigures()) =
   ## Run a lease's lifecycle to its finish with the given figures, and
   ## release it.
   lease.markStarting()
@@ -61,7 +62,7 @@ proc finishWith*(lease: var RunQuotaLease; outcome: LeaseFinish;
     FinishTotals(known: true, maxRssBytes: maxRssBytes,
       durationMillis: 10'u64)
   else: FinishTotals(known: false)),
-    memoryCap = capBlock)
+    memoryCap = capBlock, memoryFigures = memoryFigures)
   lease.release()
 
 proc measured*(capBytes, peakBytes: uint64; basis: MemoryCapBasis;

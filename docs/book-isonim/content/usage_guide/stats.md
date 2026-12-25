@@ -121,8 +121,10 @@ Pass `--json` if you would rather have one self-describing document, rows and
 metadata together, on stdout.
 
 `--limit` defaults to **250** and is capped at **600** — a full row is about
-1.4 KB on the current schema, so 600 rows is roughly 855 KB against a 1 MiB
-frame limit. A larger value (or `0`, which on the wire means "no limit") is
+1.6 KB on the current schema, and an answer has to fit into 1 MiB. 600 rows
+fit only when they are short; with a git commit, a branch, a workspace id and
+the memory figures in each row about 570 fit (calculated). An export that does not fit is refused with exit 4, and a smaller
+`--limit` works. A larger value (or `0`, which on the wire means "no limit") is
 refused with exit 2 and a message naming the 1–600 range, rather than silently
 truncated. To reach further back than the newest 600 rows, export one `KEY` at
 a time.
@@ -152,18 +154,28 @@ profile 3f9c… — AMD EPYC 7543 — 64 logical cores — host 1a2b…: n 42 (4
 | `n` | Rows read for this profile, how many of them are `complete` captures, and how many are `timed`: the runs the durations are over. |
 | `p50`, `p90`, `max` | Nearest-rank percentiles of `duration_millis` over the **timed** rows: the command ended by itself, with any exit status, and nothing it started was seen to keep running. See [below](#which-runs-count-for-the-durations). A profile with no such row reports no durations, and says so. |
 | `peak rss` | The largest `peak_rss_bytes` over every row. |
+| `with page cache` | The largest `leaf_peak_bytes`: the peak of the run's own cgroup, which counts the files it read and wrote. Said only where a row has it. |
+| `need` | The largest `need_bytes`, and `n`, the number of rows behind it: memory the run's processes could not give back. It is the largest of several readings. Only rows read to the end of the run count (`need_covers_run` 1); in the others the readings stopped earlier. Said only where it was measured. |
 | ended | `ok` (exited 0), `failed` (exited non-zero), then each other `termination` by name: `signalled`, `timeout`, `oom_killed`, `cap_exceeded`, `refused`. |
 | `last pass`, `last fail` | The newest row that exited 0, and the newest that did not, with its start time, how it ended and its run's `run_git_commit`. A `refused` row never ran, so it is never the last failure. |
 
 `KEY` is required: a summary over every key would pool unrelated work. The
 figures are over the newest `--limit` rows of the key (default and maximum
 600, the `export` ceiling, which it reads through), and the answer says so when
-that window binds. Profiles are never pooled, exactly as in `top`. Statuses and
+that window binds. If that many rows are too large for one answer, it reads
+fewer and says how many. Profiles are never pooled, exactly as in `top`. Statuses and
 exit codes are those of the other verbs. `--json` carries the same figures:
 `runs`, `complete_runs`, `timed_runs`, `duration_millis` (`p50`, `p90`, `max`, or `null`),
-`peak_rss_bytes`, `ended`, and `last_pass` / `last_fail` (each `null` or
-`started_at_unix_millis`, `git_commit`, `termination`, `exit_status`), per
-profile, plus `limit` and `rows_read`.
+`peak_rss_bytes`, `leaf_peak_bytes`, `need_bytes`, `need_runs`, `ended`, and
+`last_pass` / `last_fail` (each `null` or `started_at_unix_millis`,
+`git_commit`, `termination`, `exit_status`), per profile, plus `limit` and
+`rows_read`.
+
+The two memory figures `leaf_peak_bytes` and `need_bytes` are for reading
+only: no reservation and no memory cap is taken from them. `null` means not
+measured, never zero. Both fall again when retention removes the rows that
+held them. RunQuota's own launchers do not send these two figures yet, so they
+are missing for a run started with `runquota run`.
 
 ### Which runs count for the durations
 
