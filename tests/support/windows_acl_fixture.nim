@@ -15,8 +15,52 @@
 ## a directory that was meant to be world-writable and is not would turn
 ## a refusal test into an acceptance.
 
+import std/strutils
+
+const operatorPathExt* = ".COM;.EXE;.BAT;.CMD"
+  ## ``cmd.exe``'s own default ``PATHEXT``: the extensions it tries for a
+  ## bare command name such as ``icacls``.
+
+proc operatorCmdEnvironment*(parent: openArray[(string, string)];
+    systemRoot: string): seq[(string, string)] =
+  ## The environment ``runCmdLine`` gives ``cmd.exe``: the parent's
+  ## variables, except ``PATH`` and ``PATHEXT``: ``PATH`` is the Windows
+  ## system directories (``<systemRoot>\System32``, ``<systemRoot>`` and
+  ## ``<systemRoot>\System32\Wbem``), where the tools a printed command
+  ## names live (``icacls``; ``mkdir`` and ``mklink`` are built into
+  ## ``cmd.exe``), and ``PATHEXT`` is `operatorPathExt`. A refusal that
+  ## starts printing a tool from elsewhere must add its directory here.
+  ## Pure, so its text is tested on every platform.
+  ##
+  ## WHY NOT THE PARENT'S PATH. The operator command a refusal prints names
+  ## ``icacls`` bare, and ``cmd.exe`` finds it through ``PATH``. What the
+  ## parent's ``PATH`` holds depends on how the test was started: under
+  ## ``pwsh`` and ``repro test`` it was searchable, but started from MSYS
+  ## bash inside ``repro exec`` the same lookup failed (``'icacls' is not
+  ## recognized ...``) although the system directory had been put first.
+  ## The lookup the test exercises is the operator's, not whatever the
+  ## launching shell left, so the search list is built here, never
+  ## inherited or appended to. The other variables are kept: the printed
+  ## command may expand ``%USERDOMAIN%\%USERNAME%``.
+  ##
+  ## Windows reads variable names case-insensitively, so every spelling of
+  ## ``PATH`` / ``PATHEXT`` in ``parent`` (``Path``, ``PATH``, ...) is
+  ## dropped, and each is written once.
+  doAssert systemRoot.len > 0 and '"' notin systemRoot and ';' notin systemRoot,
+    "not a Windows system root: " & systemRoot
+  # Join without doubling a separator, and never strip one: a drive root
+  # (`D:\`) must stay `D:\`, because a bare `D:` names D's current directory.
+  let sub = (if systemRoot[^1] in {'\\', '/'}: systemRoot
+             else: systemRoot & "\\")
+  for (key, value) in parent:
+    if cmpIgnoreCase(key, "PATH") != 0 and cmpIgnoreCase(key, "PATHEXT") != 0:
+      result.add((key, value))
+  result.add(("PATH", sub & "System32;" & systemRoot & ";" & sub &
+    "System32\\Wbem"))
+  result.add(("PATHEXT", operatorPathExt))
+
 when defined(windows):
-  import std/[os, osproc, strtabs, strutils]
+  import std/[os, osproc, strtabs]
 
   proc systemTool(name: string): string =
     ## A Windows system tool by ABSOLUTE path, never by PATH lookup. A dev
@@ -51,14 +95,17 @@ when defined(windows):
     ## the quotes inside the line reach ``cmd`` untouched -- which is what
     ## lets a test run the very string a refusal printed.
     let cmd = systemTool("cmd.exe")
-    # The printed operator command names Windows' icacls. Supply its OS
-    # directory in this child's environment even when the enclosing build
-    # exposes only declared archive tools. Preserve the command verbatim
-    # and leave the parent environment unchanged.
-    let childEnv = newStringTable(modeCaseInsensitive)
+    # The printed operator command names Windows' icacls bare: search for
+    # it the way the operator's cmd does (`operatorCmdEnvironment`), never
+    # with the launching shell's PATH. The command is passed verbatim and
+    # the parent's own environment is left unchanged.
+    var parent: seq[(string, string)]
     for key, value in envPairs():
+      parent.add((key, value))
+    let childEnv = newStringTable(modeCaseInsensitive)
+    for (key, value) in operatorCmdEnvironment(parent,
+        cmd.parentDir.parentDir):
       childEnv[key] = value
-    childEnv["PATH"] = cmd.parentDir & $PathSep & getEnv("PATH")
     let (output, code) = execCmdEx("\"" & cmd &
       "\" /d /s /c \"" & commandLine & "\"", options = {poStdErrToStdOut},
       env = childEnv)
