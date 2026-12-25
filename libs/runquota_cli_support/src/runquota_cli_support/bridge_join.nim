@@ -91,6 +91,8 @@ import runquota_client
 import runquota_core
 import runquota_exec
 import runquota_process
+when defined(posix):
+  import runquota_process/stop_forwarding
 import runquota_protocol
 import runquota_cli_support/jobserver_env
 
@@ -159,11 +161,10 @@ proc bridgeWidthWanted*(preferredWidth, bridgeJobs: int): int =
     result = min(result, bridgeJobs)
 
 when defined(posix):
-  var pendingSignal: cint = 0
-    ## A termination signal received before the command was started.
-  var signalTarget: cint = 0
-    ## The pid of the command this process started, or 0. Plain integers:
-    ## a signal handler may touch nothing else.
+  # THE TARGET AND THE PENDING SIGNAL live in `stop_forwarding`, shared
+  # with `run` and `acquire`: the command is started with `launchForwarding`,
+  # so forwarding ends before its root is reaped and no forward reaches a
+  # process that reused its number.
 
   let
     forwardedSignals = [SIGTERM, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU,
@@ -174,16 +175,6 @@ when defined(posix):
     keyboardSignals = [SIGINT, SIGQUIT]
       ## The same, but sent by a terminal to the whole foreground process
       ## group, the command included: not sent to it a second time.
-
-  proc onReturnSignal(signal: cint) {.noconv.} =
-    if signalTarget > 0:
-      discard kill(Pid(signalTarget), signal)
-    elif pendingSignal == 0:
-      pendingSignal = signal
-
-  proc onKeyboardSignal(signal: cint) {.noconv.} =
-    if signalTarget == 0 and pendingSignal == 0:
-      pendingSignal = signal
 
   proc sigactionQuery(sig: cint; act, old: ptr Sigaction): cint {.
     importc: "sigaction", header: "<signal.h>".}
@@ -211,10 +202,10 @@ when defined(posix):
     # would end the client with its tokens unreturned.
     for sig in forwardedSignals:
       if ignoredAtStart(sig): signal(sig, SIG_IGN)
-      else: signal(sig, onReturnSignal)
+      else: signal(sig, forwardStop)
     for sig in keyboardSignals:
       if ignoredAtStart(sig): signal(sig, SIG_IGN)
-      else: signal(sig, onKeyboardSignal)
+      else: signal(sig, keepStop)
 
   proc tokenWaitMillis(who: string; grow = false): int =
     ## The initial or post-request wait, overridden only in a test build.
@@ -272,7 +263,7 @@ when defined(posix):
     var buffer: array[256, char]
     let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
     while tokens.held.len < wanted:
-      if pendingSignal != 0:
+      if pendingStop() != 0:
         return false
       let room = min(wanted - tokens.held.len, buffer.len)
       let got = posix.read(tokens.fd, addr buffer[0], room)
@@ -288,7 +279,7 @@ when defined(posix):
         break
       var pfd = TPollfd(fd: tokens.fd, events: POLLIN)
       discard posix.poll(addr pfd, 1, cint(left))
-    pendingSignal == 0
+    pendingStop() == 0
 
   proc askBridgeToGrow*(bridgeFifo: string): bool =
     ## Asks the bridge whose token FIFO is `bridgeFifo` to grow: one byte
@@ -405,7 +396,7 @@ when defined(posix):
         collected = tokens.takeTokens(wanted - 1, tokenWaitMillis(who, grow = true))
       if not collected:
         tokens.giveTokensBack()
-        result.code = 128 + int(pendingSignal)
+        result.code = 128 + int(pendingStop())
         return
     result.width = 1 + tokens.held.len
     if verbose and why.len == 0 and not jobserver.nearer:
@@ -441,9 +432,9 @@ when defined(posix):
         "): " & error.msg)
       reported = false
 
-    if pendingSignal != 0:
+    if pendingStop() != 0:
       # Arrived after the wait for tokens: nothing has started yet.
-      result.code = 128 + int(pendingSignal)
+      result.code = 128 + int(pendingStop())
       if reported:
         try:
           lease.release()
@@ -465,7 +456,7 @@ when defined(posix):
         lost("starting", error)
     var child: LaunchedProcess
     try:
-      child = launchProcess(spec)
+      child = launchForwarding(spec)
     except CatchableError as error:
       if reported:
         try:
@@ -478,18 +469,14 @@ when defined(posix):
         error.msg)
       result.code = 127
       return
-    signalTarget = cint(child.info.processId)
-    if pendingSignal != 0:
-      # Arrived between the last check and the launch: the command is told
-      # at once, as it would have been had it already been running.
-      discard kill(Pid(signalTarget), pendingSignal)
+    # A signal kept between the last check and the launch was sent to the
+    # command by `launchForwarding`, as if it had already been running.
     if reported:
       try:
         lease.markRunning(childProcessId = child.info.processId)
       except RunQuotaClientError as error:
         lost("running", error)
     let completion = child.waitForCompletion()
-    signalTarget = 0
     child.close()
     result.completion = completion
     result.ran = true

@@ -66,6 +66,17 @@ when defined(posix):
     ## pending when there is none.
     forwardTo(addr groupTarget, true, sig)
 
+  proc keepStop*(sig: cint) {.noconv.} =
+    ## A signal handler that never sends: keeps `sig` as pending while there
+    ## is no pid target and nothing is pending yet. For a keyboard signal
+    ## (SIGINT, SIGQUIT) a terminal has already sent to the command's group:
+    ## a launcher must not send it a second time, but must still not start a
+    ## command it was told to stop.
+    if atomicLoadN(addr pidTarget, ATOMIC_SEQ_CST) == 0 and
+        atomicLoadN(addr pending, ATOMIC_SEQ_CST) == 0:
+      atomicStoreN(addr pendingForGroup, 0, ATOMIC_SEQ_CST)
+      atomicStoreN(addr pending, sig, ATOMIC_SEQ_CST)
+
   proc forwardStopTo*(pid: int; group = 0) =
     ## Makes `pid` and `group` the targets. GROUP 0 MEANS THE PID ONLY:
     ## `forwardStopToGroup` then keeps its signal as pending. REFUSED, and

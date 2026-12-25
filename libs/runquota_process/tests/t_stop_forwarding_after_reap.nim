@@ -17,6 +17,9 @@
 ##   Mutation: the kept signal always sent to the pid.
 ## * The launcher's own pid and group are refused as targets. Mutation: no
 ##   refusal.
+## * A launcher with stop handlers of its own launches through
+##   `launchForwarding`. Red before the jobserver bridge's client moved to
+##   it; mutation: a launcher calling `launchProcess` beside its handlers.
 ## * No launcher sets the targets or the hook itself: only
 ##   `launchForwarding` does, so no launch path can forget the hook.
 ##   Mutation: a launcher calling `launchProcess` and `forwardStopTo`.
@@ -143,6 +146,40 @@ when defined(posix):
                 "childStarted(" in code:
               if (path.extractFilename, code) notin allowed:
                 offenders.add(path & ":" & $n & ": " & code)
+      check scanned > 20
+      check offenders.len == 0
+      if offenders.len > 0: echo offenders.join("\n")
+
+    test "a launcher with its own stop handlers launches through launchForwarding":
+      # A module that installs signal handlers of its own (`signal(SIG..,
+      # handler)`) and starts its command with `launchProcess` keeps a
+      # target the reap does not end. Outside this module and the launcher
+      # library itself, none may.
+      let root = currentSourcePath().parentDir / ".." / ".." / ".."
+      var offenders: seq[string]
+      var scanned = 0
+      for dir in ["apps", "libs"]:
+        for path in walkDirRec(root / dir):
+          if not path.endsWith(".nim") or "/tests/" in path or
+              path.endsWith("stop_forwarding.nim") or
+              path.endsWith("/runquota_process.nim"):
+            continue
+          inc scanned
+          var handlers, launches = false
+          for line in readFile(path).splitLines():
+            let code = line.strip
+            if code.startsWith("#") or code.startsWith("##"): continue
+            if "launchProcess(" in code: launches = true
+            let at = code.find("signal(")
+            if at >= 0:
+              let args = code[at + "signal(".len .. ^1]
+              let comma = args.find(',')
+              if comma > 0:
+                let handler = args[comma + 1 .. ^1].strip
+                if handler.len > 0 and handler[0] in {'a' .. 'z'}:
+                  handlers = true
+          if handlers and launches:
+            offenders.add(path)
       check scanned > 20
       check offenders.len == 0
       if offenders.len > 0: echo offenders.join("\n")
