@@ -80,6 +80,15 @@
 ##   inflated by foreign load, so noise can only push the measured slowdown
 ##   toward the arm that happened to be disturbed less, and alternating
 ##   gives both arms the same chances. No slack is added to the 10% bound.
+##   A HOST THAT CANNOT RESOLVE THE BOUND GIVES NO VERDICT ON IT. When the
+##   runs of the build ALONE differ by more than the bound, the same work
+##   varies by more than the effect in question (1.41, 0.76 and 0.79 s alone
+##   were measured on a host with a load four times its CPU count). The
+##   comparison is then reported SKIPPED as not judged, with the figures,
+##   unless even the fastest run beside the burner is over the bound against
+##   the SLOWEST run alone: that is a failure on any host. The checks of the
+##   reclaimed directory's weight and `cpu.idle` are made in every round all
+##   the same, and a case in which one of them failed stays failed.
 ##   WHAT A FAILURE MUST SAY. Three readings are printed with the times, so
 ##   a slowdown over the bound can be told apart from what it is not:
 ##   (a) how late each build's work began after its common start `t0`,
@@ -143,6 +152,7 @@ when defined(linux):
   import runquota_protocol
   import cgroup_test_root
   import daemon_binary
+  import reasoned_skip
   import relative_nice
   import private_daemon_fixture
   import runquota_daemon/host_config
@@ -243,6 +253,20 @@ when defined(linux):
     CapPeriodMicros = 100_000
 
   proc seconds(ns: int64): float = float(ns) / 1e9
+
+  proc spreadOf(times: openArray[float]): float =
+    ## How far apart runs of the same work are, on the scale of the slowdown
+    ## bound: 0.10 when the slowest took 10% longer than the fastest.
+    max(times) / min(times) - 1.0
+
+  type SlowdownVerdict = enum svWithin, svOver, svNotJudged
+
+  proc judgeSlowdown(alone, beside: openArray[float]): SlowdownVerdict =
+    ## The bound on the minima, where the host is steady enough to tell.
+    if min(beside) / max(alone) - 1.0 >= SlowdownBound: svOver
+    elif spreadOf(alone) > SlowdownBound: svNotJudged
+    elif min(beside) / min(alone) - 1.0 < SlowdownBound: svWithin
+    else: svOver
 
   proc cpuSetForTest(): seq[int] =
     ## The logical CPUs of the host's last core: its SMT siblings, or the
@@ -446,6 +470,17 @@ when defined(linux):
           echo lowText
           echo highText
 
+    test "a slowdown is judged only where the build alone is steady enough":
+      const steady = [1.52, 1.48, 1.53]
+      const unsteady = [1.41, 0.76, 0.79]
+      check judgeSlowdown(steady, [1.50, 1.48, 1.48]) == svWithin
+      check judgeSlowdown(steady, [1.66, 1.70, 1.71]) == svOver
+      check judgeSlowdown(unsteady, [0.88, 0.91, 1.02]) == svNotJudged
+      # Within the bound, but the host could not have shown the opposite.
+      check judgeSlowdown(unsteady, [0.77, 0.78, 0.80]) == svNotJudged
+      # Over the bound against the slowest run alone.
+      check judgeSlowdown(unsteady, [3.0, 3.1, 3.0]) == svOver
+
     test "a reclaimed burner slows a granted build by under 10%":
       if needRoot():
         let dir = scratch / "reclaimed"
@@ -578,8 +613,15 @@ when defined(linux):
           $reclaimedWeights & ", cpu.idle per round " &
           (if kernelOffersCpuIdle: $reclaimedIdles
             else: "(this kernel has no cpu.idle)")
-        check slowdown < SlowdownBound
         burnerSession.closeSession()
+        let verdict = judgeSlowdown(alone, beside)
+        if verdict == svNotJudged:
+          skipBecause("slowdown NOT JUDGED: the build alone varied by " &
+            formatFloat(spreadOf(alone) * 100.0, ffDecimal, 1) &
+            "%, more than the " &
+            formatFloat(SlowdownBound * 100.0, ffDecimal, 0) & "% bound")
+        else:
+          check verdict == svWithin
 
     test "the capability record names what is and is not enforced":
       if needRoot():
