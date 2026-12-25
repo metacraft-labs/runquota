@@ -392,10 +392,12 @@ func figuresCoverPartOfTree*(completion: ProcessCompletion): bool =
   ##
   ## The wait for the root counts a descendant only once its parent reaped
   ## it, and a root that dies of a signal has usually reaped none, so a
-  ## multi-GB tree then reads as the few MB of its root. The figures still
-  ## cover the tree when something counted every process of it, reaped or
-  ## not: its own cgroup leaf (`memory.peak`) or its Job Object. The macOS
-  ## footprint walk does not qualify, because it sees only the instants it
-  ## looks at.
-  completion.signaled and
-    completion.memoryPeakSource notin {mpsCgroup, mpsJob}
+  ## multi-GB tree then reads as the few MB of its root. The tree's own
+  ## cgroup leaf counted every process, but its `memory.peak` includes page
+  ## cache and stays in `memoryPeakBytes`: the peak that is recorded is
+  ## still only the root's part. A Job Object's accounting covers the tree.
+  ## The macOS footprint walk sees only the instants it looks at.
+  ##
+  ## NOT SEEN HERE: a root that exits by itself without having reaped its
+  ## descendants (`timeout` after it killed its child).
+  completion.signaled and completion.memoryPeakSource != mpsJob

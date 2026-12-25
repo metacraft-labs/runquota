@@ -337,6 +337,14 @@ proc jobLeftItsCgroup*(finish: LeaseFinishedMessage): bool =
     finish.totals.known and
     finish.totals.maxRssBytes > finish.memoryCap.treePeakBytes
 
+proc blockCoversTree(finish: LeaseFinishedMessage): bool =
+  ## Whether the finish's memory-cap block carries a peak that counted every
+  ## process of the tree, reaped or not: its own cgroup leaf's or its job's,
+  ## when the command stayed in it. The macOS walk can miss a process.
+  finish.memoryCap.present and finish.memoryCap.treePeakBytes > 0'u64 and
+    finish.memoryCap.peakSource in {mpsCgroup, mpsJob} and
+    not jobLeftItsCgroup(finish)
+
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
                       nowMillis: uint64; sessionName = ""): bool =
@@ -390,10 +398,14 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    Such a finish is no success for these rules, whatever it reports: as
   ##    one it would push an old memory kill out of the recent finishes, and
   ##    recompute an old row's figure from a window it did not fill.
+  ##    THE CAP BLOCK MAY STILL HOLD THE WHOLE TREE'S PEAK, counted by the
+  ##    tree's own leaf or job. These rules learn from that one, so the
+  ##    finish is then judged as one that covers its tree.
   let capBlock = finish.memoryCap
+  let partial = finish.partialTree and not blockCoversTree(finish)
   let breach = finishBreachesCap(finish)
   let succeededRun = finish.finish.kind == lfSucceeded and
-    not finish.partialTree
+    not partial
   let measuredSuccess = succeededRun and capBlock.present and not breach
   # AN OOM KILL ALWAYS TEACHES: it counts toward the two-kill rule, and
   # its figure is max(peak, the lease's memory), which a launcher that
@@ -418,7 +430,7 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
         capBlock.treePeakBytes
       else: observedPeakBytes
     row.lastBreachUnixMillis = nowMillis
-  elif observedPeakBytes > 0'u64 and not finish.partialTree:
+  elif observedPeakBytes > 0'u64 and not partial:
     row.recentPeakMemoryBytes = observedPeakBytes
   let figureBefore = row.conservativeMemoryBytes
   let kind = memoryFinishKind(finish)
@@ -430,7 +442,7 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     # of the tree founds no figure, so it also needs a P to be above.
     let corroborated = corroboratedPeakBytes(row)
     let entersWindow =
-      if finish.partialTree:
+      if partial:
         corroborated > 0'u64 and treePeak > corroborated
       else:
         treePeak > 0'u64 and (succeededRun or treePeak > corroborated)

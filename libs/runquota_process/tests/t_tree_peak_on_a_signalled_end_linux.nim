@@ -32,19 +32,19 @@
 ##
 ## NO LEAF: the same signalled tree launched without placement. Nothing
 ## counted the tree, so the completion must say its figures cover only part
-## of it (`figuresCoverPartOfTree`); with a leaf, and for a leafless root
-## that exits by itself, it must not.
+## of it (`figuresCoverPartOfTree`). With a leaf it must say so too: the
+## leaf's peak is reported beside the completion's own, not in it. A root
+## that exits by itself makes no such claim.
 ##
 ## Falsifying mutations (to be applied to the fix and observed to fail
 ## here): placing an uncapped tree in the group's `shared/` leaf (the peak is
 ## then not the tree's own, and the leaf check fails); reading the leaf only
 ## when a memory cap is wanted (the signalled case then reports no leaf
-## peak); not raising the completion's peak from the leaf (the signalled
-## case's `peakResidentMemoryBytes` is then the few MB `wait4` saw, and the
-## timeout-root case likewise); not raising the totals from the leaf's
-## `cpu.stat` (the CPU case then reads the killed root's few milliseconds);
-## `figuresCoverPartOfTree` always false (the no-leaf case), or true for any
-## signalled root (the leaf case).
+## peak); folding the leaf's peak into `peakResidentMemoryBytes` (the
+## signalled case then reports the hook's memory there); not raising the
+## totals from the leaf's `cpu.stat` (the CPU case then reads the killed root's few milliseconds);
+## `figuresCoverPartOfTree` always false (the no-leaf case), or false for a
+## tree with a leaf (the signalled case).
 ##
 ## NO MOCKS: real git, a real hook, real processes and real cgroups of a
 ## test-owned root below the user's delegated subtree
@@ -157,16 +157,17 @@ when defined(linux):
           done.totals.maxRssBytes
         child.close()
         check done.signaled
-        check not done.figuresCoverPartOfTree()
+        # The recorded peak is only the root's part, and the finish says so.
+        check done.figuresCoverPartOfTree()
         # The tree had a leaf of its own, not the group's shared one.
         check info.cgroupPath.len > 0
         check not info.cgroupPath.endsWith("/shared")
         # The leaf measured the whole tree, the unreaped hook included.
         check done.memoryCapMeasured
         check done.memoryPeakBytes >= HookMiB.uint64 * MiB
-        # ...and the completion's own peak, which the finish sends and the
-        # row records for any tree, capped or not, carries it.
-        check done.peakResidentMemoryBytes >= HookMiB.uint64 * MiB
+        # ...in a field of its own: it counts page cache, so it is not
+        # folded into the peak a later run of the command is sized by.
+        check done.peakResidentMemoryBytes < HookMiB.uint64 * MiB
         removeDir(repo)
         removeFile(marker)
 
@@ -202,7 +203,6 @@ when defined(linux):
         check done.exited and done.exitCode == 124
         check done.memoryCapMeasured
         check done.memoryPeakBytes >= HookMiB.uint64 * MiB
-        check done.peakResidentMemoryBytes >= HookMiB.uint64 * MiB
         # ...which the root's rusage alone does not see (the defect).
         check done.totals.maxRssBytes < HookMiB.uint64 * MiB
         removeDir(repo)

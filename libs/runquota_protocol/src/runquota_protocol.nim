@@ -551,10 +551,10 @@ const InspectionPartsMinor* = 36'u16
 const PartialTreeMinor* = 37'u16
   ## The first minor whose `LeaseFinished` may say that its figures cover
   ## only PART OF THE TREE (presence bit 9 of the totals block, no fields):
-  ## the root died of a signal and nothing had counted the whole tree, so
-  ## the peak and the CPU totals hold only what the root had waited for. The
-  ## daemon records the execution's `capture_completeness` as `degraded` and
-  ## learns its peak only as a lower bound. A client sets the bit only
+  ## the root died of a signal, so the peak holds only what the root had
+  ## waited for (and so do the CPU totals of a tree without a leaf of its
+  ## own). The daemon records the execution's `capture_completeness` as
+  ## `degraded` and learns that peak only as a lower bound. A client sets the bit only
   ## towards a daemon at this minor or above, since an older one refuses an
   ## unknown presence bit; towards an older daemon the finish is sent
   ## without it. Numbered when it landed, as the next free minor.

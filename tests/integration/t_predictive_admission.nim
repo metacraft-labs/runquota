@@ -61,9 +61,9 @@
 ##    A command whose child holds 512 MiB is trained by three runs whose
 ##    root is killed by SIGTERM while the child holds it. In a tail with CPU
 ##    free but only 472 MiB left, that command is not admitted; when a
-##    holder releases its memory, it is, reclaimed. Mutation: not raising
-##    the completion's peak from the leaf -- the command is then charged its
-##    128 MiB reservation and starts in the tail.
+##    holder releases its memory, it is, reclaimed. Mutation: not
+##    learning from the tree peak in the finish's cap block -- the command is
+##    then charged its 128 MiB reservation and starts in the tail.
 ## 8. Pressure that rises AFTER a reclaimed grant stops the next one. One
 ##    1-CPU job is reclaimed in the first job's tail; pressure then goes
 ##    above `admission.pressure-high`, and an equal job, for which CPU is
@@ -793,12 +793,17 @@ when defined(linux) or defined(macosx):
           let env = clientEnv(socket)
           env[CgroupRootEnvVar] = cgroupRoot
           train(socket, root, env, 4.0, 8.0)
+          # The heavy command runs with the memory cap at its default (on): the
+          # tree's own peak reaches the learned figure in the cap's block.
+          let heavyEnv = clientEnv(socket)
+          heavyEnv[CgroupRootEnvVar] = cgroupRoot
+          heavyEnv.del(MemoryCapEnvVar)
           # THREE RUNS OF THE HEAVY COMMAND, each with its root killed while
           # the child holds the memory, so the root reaped nothing.
           for i in 1 .. 3:
             let marker = root / ("held" & $i)
             let pidFile = root / ("root" & $i)
-            let run = startJob(env, "echo $$ > " & quoteShell(pidFile) &
+            let run = startJob(heavyEnv, "echo $$ > " & quoteShell(pidFile) &
               "; " & quoteShell(self) & " --hold-memory " & $HeavyMiB &
               " 5000 " & quoteShell(marker) & " & wait", HeavyKey)
             var held = false
@@ -837,7 +842,8 @@ when defined(linux) or defined(macosx):
             if timesOf(root / "a").started: break
             sleep(10)
           prerequisite timesOf(root / "a").started, "the first job never started"
-          let heavy = startJob(env, jobScript(root / "b", 1.0, 1.0), HeavyKey)
+          let heavy = startJob(heavyEnv, jobScript(root / "b", 1.0, 1.0),
+            HeavyKey)
           # Three seconds into the tail: the CPU is predicted free there
           # (5 CPUs + the slack - the holder's 1 - the tail's 1 = 3).
           let firstStart = timesOf(root / "a").startNs

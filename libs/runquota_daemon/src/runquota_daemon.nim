@@ -6118,21 +6118,17 @@ proc clientInt64(value: uint64): int64 =
   if value > uint64(high(int64)): high(int64) else: int64(value)
 
 proc finishPeakMemoryBytes(finish: LeaseFinishedMessage): uint64 =
-  ## The finish's peak memory: the largest of the launcher's sampled tree
-  ## peak (a sum over processes alive at once, `tree-sampling`), the
-  ## largest single resident set from its wait (`ru_maxrss`), and the
-  ## memory-cap block's tree peak when the finish has one (the tree's own
-  ## leaf `memory.peak` on Linux, a job's peak commit on Windows, the
-  ## footprint walk's largest sum on macOS).
+  ## The finish's peak memory: the larger of the launcher's sampled tree
+  ## peak (a sum over processes alive at once, `tree-sampling`) and the
+  ## largest single resident set from its wait (`ru_maxrss`). Each is a
+  ## lower bound on the true peak and neither contains the other: samples
+  ## can miss a short spike, and `ru_maxrss` never sums processes.
   ##
-  ## THE BLOCK'S PEAK IS THE ONE THAT COVERS THE WHOLE TREE ON EVERY END.
-  ## `ru_maxrss` holds only descendants reaped before the root, so a root
-  ## killed by a signal while its tree held the memory reported a few MB
-  ## for a multi-GB tree. The other two are lower bounds: samples can miss
-  ## a short spike, and `ru_maxrss` never sums processes.
-  result = max(finish.peakMemoryBytes, finish.totals.maxRssBytes)
-  if finish.memoryCap.present:
-    result = max(result, finish.memoryCap.treePeakBytes)
+  ## THE MEMORY-CAP BLOCK'S TREE PEAK IS LEFT OUT. This is the figure the
+  ## execution's row records, and clients size later requests of the command
+  ## from the largest one recorded (`statsSubjectDistribution`, the published
+  ## table). On Linux the block's peak includes page cache.
+  max(finish.peakMemoryBytes, finish.totals.maxRssBytes)
 
 proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
                               finish: LeaseFinishedMessage;
@@ -6143,9 +6139,8 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   ## grant (`finishFreeAboveGrant`): the learned width takes a run as having
   ## left room unused only then.
   ##
-  ## THE OBSERVED PEAK (`finishPeakMemoryBytes`) includes the tree peak of
-  ## the finish's memory-cap block when it has one: that figure is the cap
-  ## mechanism's own
+  ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
+  ## block when it has one: that figure is the cap mechanism's own
   ## measurement of the whole tree (a cgroup's `memory.peak`, a job's peak
   ## commit, the footprint walk's largest sum). It is smaller than what
   ## `ru_maxrss` saw when the command left that cgroup (`jobLeftItsCgroup`).
@@ -6154,6 +6149,8 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   if not daemon.sessions.hasKey(lease.sessionId.value):
     return
   var observed = finishPeakMemoryBytes(finish)
+  if finish.memoryCap.present:
+    observed = max(observed, finish.memoryCap.treePeakBytes)
   # Every figure the row keeps SATURATES at int64.high, which is what the
   # store can hold (`clientInt64`): a client-sent peak of 2^63 or more must
   # neither wrap into a negative stored figure nor make the row unreadable

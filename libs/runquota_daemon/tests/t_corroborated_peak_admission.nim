@@ -189,6 +189,24 @@ suite "a peak of part of the tree is a lower bound":
     row.learn(success(2'u64 * GiB), 15'u64)
     check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
 
+  test "the peak of the tree's own leaf counts whole beside the mark":
+    # The recorded peak covers part of the tree, the cap block's all of it.
+    # Mutation: judging the finish by the mark alone (no figure is founded).
+    var row: LearnedEstimateRow
+    var killed = partial(17'u64 * MiB)
+    killed.memoryCap = FinishMemoryCap(present: true, basis: mcbBudget,
+      capBytes: 16'u64 * GiB, treePeakBytes: 2'u64 * GiB,
+      peakSource: mpsCgroup)
+    for i in 1 .. 3:
+      row.learn(killed, uint64(i))
+    check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
+    # Not a walk's, which can miss a process. Mutation: any block's peak.
+    var walked: LearnedEstimateRow
+    killed.memoryCap.peakSource = mpsPoll
+    for i in 1 .. 3:
+      walked.learn(killed, uint64(i))
+    check walked.conservativeMemoryBytes == 0'u64
+
   test "it is no success, even when it reports one":
     # Mutation: taking the reported success at its word.
     var claimed = partial(17'u64 * MiB)

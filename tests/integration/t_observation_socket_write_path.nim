@@ -368,31 +368,40 @@ suite "observation_socket_write_path":
     var rows: seq[ExecutionRow] = @[]
     try:
       var client = connectDefault()
-      proc signalled(key: string; partialTree: bool) =
+      proc signalled(key: string; partialTree: bool;
+          memoryCap = FinishMemoryCap(present: false)) =
         var session = client.registerSession("m13-partial", "0.2.0")
         var lease = leaseForKey(client, session, "partial", key)
         lease.finish(outcome = crashed(15'u32),
-          peakMemoryBytes = 17_137_664'u64, partialTree = partialTree)
+          peakMemoryBytes = 17_137_664'u64, partialTree = partialTree,
+          memoryCap = memoryCap)
         lease.release()
         session.closeSession()
       signalled("partial", true)
       signalled("whole", false)
+      # The cap block's tree peak includes page cache on Linux, and clients
+      # size later requests from the largest peak recorded, so it is not
+      # what the row records. Mutation: recording the larger of the two.
+      signalled("capped", true, FinishMemoryCap(present: true,
+        capBytes: 8'u64 shl 30, basis: mcbBudget,
+        treePeakBytes: 3'u64 shl 30, peakSource: mpsCgroup))
       # Towards a daemon that does not know the bit, one minor below (36),
       # it is not sent.
       client.capabilities.protocolMinor = PartialTreeMinor - 1
       signalled("older-daemon", true)
-      rows = waitForExecutions(db, 3)
+      rows = waitForExecutions(db, 4)
       client.close()
     finally:
       daemon.stop()
       closePooledConnections()
-    check rows.len == 3
+    check rows.len == 4
     var verdicts = initTable[string, CaptureCompleteness]()
     for row in rows:
       verdicts[row.commandStatsId] = row.captureCompleteness
       check row.peakRssBytes == 17_137_664
     check verdicts.getOrDefault("partial", ccSampled) == ccDegraded
     check verdicts.getOrDefault("whole", ccSampled) == ccComplete
+    check verdicts.getOrDefault("capped", ccSampled) == ccDegraded
     check verdicts.getOrDefault("older-daemon", ccSampled) == ccComplete
 
   # -------------------------------------------------------------------------

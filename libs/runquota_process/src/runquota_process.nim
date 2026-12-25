@@ -2817,14 +2817,9 @@ when defined(linux):
     completion.memoryCapMeasured = true
     completion.memoryPeakBytes = peak
     completion.memoryPeakSource = if peakKnown: mpsCgroup else: mpsNone
-    # THE FINISH'S PEAK IS THE TREE'S. The leaf counted every process of the
-    # tree, reaped or not, so its peak bounds the completion's own figure
-    # from below. It rides in
-    # the ordinary peak field because the memory-cap block is sent only for
-    # a launch whose cap has a basis, and an uncapped tree's row must carry
-    # it too.
-    if peakKnown and peak > completion.peakResidentMemoryBytes:
-      completion.peakResidentMemoryBytes = peak
+    # `memoryPeakBytes` IS NOT FOLDED INTO `peakResidentMemoryBytes`. The
+    # leaf's `memory.peak` counts the page cache its processes filled, so a
+    # step that only reads a large file would be sized by that file.
     # THE FINISH'S CPU IS THE TREE'S TOO: the leaf's `cpu.stat` counts every process that ran in it, reaped or not, so it
     # bounds the totals from below. A root that ended before its tree was
     # reaped (a `timeout` root that killed its child, a SIGTERMed `git`)
