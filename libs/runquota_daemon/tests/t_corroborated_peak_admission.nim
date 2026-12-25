@@ -170,6 +170,25 @@ suite "a peak of part of the tree is a lower bound":
     row.learn(partial(8'u64 * GiB), 5'u64)
     check row.conservativeMemoryBytes == 10'u64 * GiB
 
+  test "a run that did not enter the window is not the figure's origin":
+    # The origin is the newest run with exactly P. A partial run can reach
+    # P too, and is then newer than the run P came from.
+    # Mutation: recording every finish as an origin.
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      row.learn(success(4'u64 * GiB), uint64(i))
+    for peak in [4'u64 * GiB, 1'u64 * GiB]:
+      row.learn(partial(peak), 9'u64)
+      let origin = corroboratedPeakOrigin(row)
+      check origin.ending == reSucceeded
+      check origin.unixMillis == 3'u64
+      check origin.windowPeaks == 3'u32
+    # Control: above P it enters, twice sets P, and is the origin then.
+    for at in [10'u64, 11'u64]:
+      row.learn(partial(8'u64 * GiB), at)
+    check corroboratedPeakOrigin(row).ending == reCrashed
+    check corroboratedPeakOrigin(row).unixMillis == 11'u64
+
   test "a whole tree that failed keeps its own rule beside it":
     # Counted whole, a failure founds a figure and never lowers one.
     # Mutation: one condition for both kinds of finish.
