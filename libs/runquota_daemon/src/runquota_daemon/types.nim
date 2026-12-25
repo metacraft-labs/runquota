@@ -1135,7 +1135,8 @@ type
       ## daemon started (`self_waits_total`); each request counts once.
     selfWaitsLogged*: HashSet[(uint64, uint64)]
       ## (lease, requesting session) pairs already written to the log, so
-      ## each is logged once.
+      ## each is logged once. A lease's pairs go when it leaves the table
+      ## (`forgetSelfWaitsInside`), so this holds pairs of live leases only.
     observationsRejected*: uint64
       ## Reports refused, for any reason. Every lost
       ## observation must be COUNTED, and a refusal is a loss: the client believes

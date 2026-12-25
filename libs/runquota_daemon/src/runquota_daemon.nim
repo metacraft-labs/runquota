@@ -2021,6 +2021,17 @@ proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
     daemon.applyLeaseResourceUsage(lease, false)
     daemon.freeFileSlot(lease)
 
+proc forgetSelfWaitsInside(daemon: var RunQuotaDaemon; id: uint64) =
+  ## Drops the logged (lease, session) pairs of a lease that leaves the
+  ## table, so `selfWaitsLogged` holds pairs of live leases only. A session
+  ## asking again from inside the same live lease is still logged once.
+  var gone: seq[(uint64, uint64)] = @[]
+  for pair in daemon.selfWaitsLogged:
+    if pair[0] == id:
+      gone.add(pair)
+  for pair in gone:
+    daemon.selfWaitsLogged.excl(pair)
+
 proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if not daemon.leases.hasKey(id):
     return
@@ -2036,6 +2047,7 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   daemon.freeFileSlot(lease)
   daemon.leases.del(id)
   daemon.observationLostLeases.excl(id)
+  daemon.forgetSelfWaitsInside(id)
   # A REGISTERED VM GOES WITH ITS LEASE, however the lease ended (released,
   # finished, reaped after its holder was lost and the VM process exited, or
   # its session lost before the grant). Its link, if any, is closed by the
