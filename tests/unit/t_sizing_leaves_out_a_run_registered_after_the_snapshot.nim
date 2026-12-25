@@ -62,4 +62,7 @@ suite "sizing_reads_only_runs_before_its_snapshot":
   test "control: no snapshot time reads every run":
     check idsUntil(0) == toHashSet(["before", "after"])
 
+  # The pool keeps the store file open between calls, and Windows, unlike
+  # POSIX, refuses to delete an open file.
+  closePooledConnections()
   removeDir(dir)
