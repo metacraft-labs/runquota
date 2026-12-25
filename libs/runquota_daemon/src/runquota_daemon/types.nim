@@ -832,6 +832,13 @@ type
       ## ``declaredRepositories`` at most
       ## ``MaxDeclaredIdentitiesPerConnection`` entries.
     insideAnswer*: InsideAnswer
+    insideStored*: seq[uint64]
+      ## The leases this frame stored an `inside_lease` answer on, counted
+      ## and logged once the frame's admission pass has run, under the same
+      ## hold of the lock (`noteSelfWaits`).
+    peerStartStamp*: uint64
+      ## The peer's start stamp, read at `Hello`, so the walk starts only
+      ## from the process that said it; 0 when it could not be read.
       ## The `inside_lease` answer for the host-lease request frame being
       ## handled, walked on this connection's worker BEFORE the frame took
       ## the daemon-wide lock. Set and consumed by the same frame.
@@ -1131,12 +1138,13 @@ type
       ## this connection did not register). Counted rather than answered:
       ## the message is one-way.
     selfWaitsTotal*: uint64
-      ## Host-lease requests answered `inside` a running lease since this
-      ## daemon started (`self_waits_total`); each request counts once.
-    selfWaitsLogged*: HashSet[(uint64, uint64)]
-      ## (lease, requesting session) pairs already written to the log, so
-      ## each is logged once. A lease's pairs go when it leaves the table
-      ## (`forgetSelfWaitsInside`), so this holds pairs of live leases only.
+      ## Host-lease requests answered `inside` a running lease that waited,
+      ## since this daemon started (`self_waits_total`); each counts once.
+    selfWaitsLogged*: Table[uint64, HashSet[uint64]]
+      ## Per lease, the requesting sessions already written to the log, so
+      ## each pair is logged once. Only a lease in the table gets an entry,
+      ## and it goes when the lease leaves the table, so this holds live
+      ## leases only.
     observationsRejected*: uint64
       ## Reports refused, for any reason. Every lost
       ## observation must be COUNTED, and a refusal is a loss: the client believes

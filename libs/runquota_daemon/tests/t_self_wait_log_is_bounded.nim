@@ -11,6 +11,10 @@
 ##   does not drop it, and the same session asking again adds nothing.
 ## * The lease leaving drops every pair of it, and no other lease's.
 ##   Mutation: the pairs never dropped -- the set keeps them.
+## * An answer naming a lease that has left, or that now has another child,
+##   is stored as `unknown` / `gone`, and is neither counted nor logged: the
+##   walk ran outside the lock. Mutation: accepted unchecked.
+## * A request granted at once is neither counted nor logged.
 ##
 ## NO MOCKS: a real `RunQuotaDaemon`, its real lease table and the real
 ## removal path (`removeLeaseFromTable`).
@@ -58,33 +62,83 @@ proc queue(daemon: var RunQuotaDaemon; session: SessionId;
     milliCpu(1000), bytes(64'u64 * 1024 * 1024)), priorityNormal,
     leasePurposeWork).id.value
 
+proc running(daemon: var RunQuotaDaemon; session: SessionId; label: string;
+             pid, stamp: uint64): uint64 =
+  result = daemon.queue(session, label)
+  daemon.leases[result].state = leaseStateRunning
+  daemon.leases[result].childProcessId = pid
+  daemon.leases[result].childStartStamp = stamp
+
+proc insideOf(daemon: RunQuotaDaemon; named: uint64): InsideAnswer =
+  ## The answer a walk gives when it matched `named`'s child.
+  InsideAnswer(kind: iaInside, leaseId: named,
+    childProcessId: daemon.leases[named].childProcessId,
+    childStartStamp: daemon.leases[named].childStartStamp)
+
+proc ask(daemon: var RunQuotaDaemon; session: SessionId; label: string;
+         answer: InsideAnswer): uint64 =
+  ## One request of `session`, stored and noted as the frame loop does.
+  result = daemon.queue(session, label)
+  daemon.storeInsideLease(result, answer)
+  daemon.noteSelfWaits([result])
+
 suite "the self-wait log is bounded by the live leases":
-  test "a lease's pairs stay while it lives and go when it leaves":
+  test "a lease's sessions stay while it lives and go when it leaves":
     var daemon = testDaemon()
     let outerSession = daemon.session(1)
     let innerSession = daemon.session(2)
-    let outer = daemon.queue(outerSession, "outer")
-    let other = daemon.queue(outerSession, "other")
-    let first = daemon.queue(innerSession, "inner-1")
-    daemon.storeInsideLease(first, InsideAnswer(kind: iaInside,
-      leaseId: outer, label: "outer"))
-    let elsewhere = daemon.queue(innerSession, "inner-elsewhere")
-    daemon.storeInsideLease(elsewhere, InsideAnswer(kind: iaInside,
-      leaseId: other, label: "other"))
-    check (outer, 2'u64) in daemon.selfWaitsLogged
-    check (other, 2'u64) in daemon.selfWaitsLogged
-    # The asking request leaves; the same session asks again: still one pair.
+    let outer = daemon.running(outerSession, "outer", 4001, 70)
+    let other = daemon.running(outerSession, "other", 4002, 71)
+    let first = daemon.ask(innerSession, "inner-1", daemon.insideOf(outer))
+    discard daemon.ask(innerSession, "inner-elsewhere", daemon.insideOf(other))
+    check daemon.leases[first].insideLease.label == "outer"
+    check 2'u64 in daemon.selfWaitsLogged.getOrDefault(outer)
+    check 2'u64 in daemon.selfWaitsLogged.getOrDefault(other)
+    # The asking request leaves; the same session asks again: still logged
+    # once, counted again.
     daemon.removeLeaseFromTable(first)
-    let second = daemon.queue(innerSession, "inner-2")
-    daemon.storeInsideLease(second, InsideAnswer(kind: iaInside,
-      leaseId: outer, label: "outer"))
-    check daemon.selfWaitsLogged.len == 2
+    discard daemon.ask(innerSession, "inner-2", daemon.insideOf(outer))
+    check daemon.selfWaitsLogged.getOrDefault(outer).len == 1
     check daemon.selfWaitsTotal == 3'u64
-    # The outer lease leaves: its pair goes, the other lease's stays.
+    # The outer lease leaves: its entry goes, the other lease's stays.
     daemon.removeLeaseFromTable(outer)
-    check (outer, 2'u64) notin daemon.selfWaitsLogged
-    check (other, 2'u64) in daemon.selfWaitsLogged
+    check outer notin daemon.selfWaitsLogged
+    check other in daemon.selfWaitsLogged
     daemon.removeLeaseFromTable(other)
+    check daemon.selfWaitsLogged.len == 0
+
+  test "an answer naming a lease that left, or another child, is gone":
+    # The walk ran outside the lock; the lease it matched may have ended.
+    # Mutation: the answer is accepted without that check.
+    var daemon = testDaemon()
+    let outerSession = daemon.session(1)
+    let innerSession = daemon.session(2)
+    let outer = daemon.running(outerSession, "outer", 4001, 70)
+    let matched = daemon.insideOf(outer)
+    daemon.removeLeaseFromTable(outer)
+    let late = daemon.ask(innerSession, "late", matched)
+    check daemon.leases[late].insideLease.kind == iaUnknown
+    check daemon.leases[late].insideLease.reason == iuGone
+    let restarted = daemon.running(outerSession, "restarted", 4003, 72)
+    var stale = daemon.insideOf(restarted)
+    stale.childStartStamp = 60
+    let staleAsk = daemon.ask(innerSession, "stale", stale)
+    check daemon.leases[staleAsk].insideLease.reason == iuGone
+    check daemon.selfWaitsTotal == 0'u64
+    check daemon.selfWaitsLogged.len == 0
+
+  test "a request granted at once is neither counted nor logged":
+    # It waited for nothing. Mutation: counted when stored.
+    var daemon = testDaemon()
+    let outerSession = daemon.session(1)
+    let innerSession = daemon.session(2)
+    let outer = daemon.running(outerSession, "outer", 4001, 70)
+    let request = daemon.queue(innerSession, "at-once")
+    daemon.storeInsideLease(request, daemon.insideOf(outer))
+    daemon.leases[request].state = leaseStateGranted
+    daemon.noteSelfWaits([request])
+    check daemon.leases[request].insideLease.kind == iaInside
+    check daemon.selfWaitsTotal == 0'u64
     check daemon.selfWaitsLogged.len == 0
 
 removeDir(root)

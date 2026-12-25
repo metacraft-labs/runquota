@@ -53,18 +53,21 @@ type
     kind*: InsideAnswerKind
     leaseId*: uint64
       ## for `iaInside`
+    childProcessId*, childStartStamp*: uint64
+      ## for `iaInside`: the child the walk matched, so the answer is
+      ## accepted under the lock only while that lease still has it
     label*: string
-      ## that lease's label, for the waiting message
+      ## that lease's label, for the waiting message; filled when the
+      ## answer is accepted, under the lock
     reason*: InsideUnknownReason
       ## for `iaUnknown` (and `iaPending`)
 
   LeaseChild* = object
     ## A running lease's child as recorded at `LeaseRunning`, copied under the
-    ## daemon lock for the walk.
+    ## daemon lock for the walk: three numbers, nothing else.
     leaseId*: uint64
     processId*: uint64
     startStamp*: uint64
-    label*: string
 
   ProcessHop* = object
     ## What the walk reads of one process.
@@ -91,12 +94,14 @@ proc isUnknown*(answer: InsideAnswer): bool =
 proc shownReason*(answer: InsideAnswer): InsideUnknownReason =
   if answer.kind == iaPending: iuPending else: answer.reason
 
-proc walkAncestors*(requester: uint64; requesterUid: uint64;
+proc walkAncestors*(requester, requesterStamp: uint64; requesterUid: uint64;
                     children: openArray[LeaseChild];
                     read: HopReader): InsideAnswer =
   ## The walk itself, over any reader: the real one reads `/proc`.
-  if requester == 0'u64:
-    # No peer credentials: nothing to walk from.
+  ## `requesterStamp` is the peer's start stamp as recorded at `Hello`: a
+  ## requester whose stamp now differs is another process with its pid.
+  if requester == 0'u64 or requesterStamp == 0'u64:
+    # No peer credentials, or no stamp to tell the peer by.
     return unknownAnswer(iuStampUnreadable)
   var pid = requester
   # The stamp of the hop below; 0 at the requester.
@@ -111,6 +116,9 @@ proc walkAncestors*(requester: uint64; requesterUid: uint64;
       return unknownAnswer(iuGone)
     if seen.startStamp == 0'u64:
       return unknownAnswer(iuStampUnreadable)
+    if hop == 0 and seen.startStamp != requesterStamp:
+      # The pid that said `Hello` now names another process.
+      return unknownAnswer(iuReusedPid)
     if hop > 0 and seen.startStamp > childStamp:
       # A parent cannot start after its child: this pid was reused.
       return unknownAnswer(iuReusedPid)
@@ -125,7 +133,8 @@ proc walkAncestors*(requester: uint64; requesterUid: uint64;
           # Never attributed across owners.
           return unknownAnswer(iuOtherOwner)
         return InsideAnswer(kind: iaInside, leaseId: child.leaseId,
-          label: child.label)
+          childProcessId: child.processId,
+          childStartStamp: child.startStamp)
     if pid == 1'u64 or seen.parentId == 0'u64:
       return InsideAnswer(kind: iaNotInside)
     childStamp = seen.startStamp
@@ -195,20 +204,26 @@ when defined(linux):
     ProcessHop(found: true, parentId: first.parentId,
       startStamp: first.startStamp, userId: uid.userId, userKnown: uid.ok)
 
-proc insideLeaseAnswer*(requester, requesterUid: uint64;
+proc insideLeaseAnswer*(requester, requesterStamp, requesterUid: uint64;
                         foreignPidNamespace: bool;
-                        children: openArray[LeaseChild]): InsideAnswer =
+                        children: openArray[LeaseChild];
+                        read: HopReader = nil): InsideAnswer =
   ## The answer for one request. A peer in another pid namespace is not
-  ## walked: its pids mean nothing here.
+  ## walked: its pids mean nothing here. `read` is the real `/proc` reader
+  ## unless a test gives its own.
   if foreignPidNamespace:
     return unknownAnswer(iuForeignPidNamespace)
   when defined(linux):
-    walkAncestors(requester, requesterUid, children, readHop)
+    walkAncestors(requester, requesterStamp, requesterUid, children,
+      if read.isNil: HopReader(readHop) else: read)
   else:
     # The walk is built for Linux only; elsewhere no hop can be read.
     discard requester
+    discard requesterStamp
     discard requesterUid
     discard children
+    # A proc value cannot be discarded itself.
+    discard read.isNil
     unknownAnswer(iuStampUnreadable)
 
 proc insideLeaseJson*(answer: InsideAnswer): string =

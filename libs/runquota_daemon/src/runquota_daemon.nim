@@ -2022,15 +2022,10 @@ proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
     daemon.freeFileSlot(lease)
 
 proc forgetSelfWaitsInside(daemon: var RunQuotaDaemon; id: uint64) =
-  ## Drops the logged (lease, session) pairs of a lease that leaves the
-  ## table, so `selfWaitsLogged` holds pairs of live leases only. A session
-  ## asking again from inside the same live lease is still logged once.
-  var gone: seq[(uint64, uint64)] = @[]
-  for pair in daemon.selfWaitsLogged:
-    if pair[0] == id:
-      gone.add(pair)
-  for pair in gone:
-    daemon.selfWaitsLogged.excl(pair)
+  ## Drops the logged sessions of a lease that leaves the table, so
+  ## `selfWaitsLogged` holds live leases only. A session asking again from
+  ## inside the same live lease is still logged once.
+  daemon.selfWaitsLogged.del(id)
 
 proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if not daemon.leases.hasKey(id):
@@ -3636,33 +3631,63 @@ proc runningLeaseChildren(daemon: RunQuotaDaemon;
   ## The children of the running host leases of the requester's owner, as
   ## recorded at `LeaseRunning`, copied for the walk (`inside_lease`). A
   ## lease whose client runs in another pid namespace is left out: its pid
-  ## names nothing here.
+  ## names nothing here. So is a lease HELD IN-PROCESS, whose client
+  ## reported itself as the child: it has no tree of its own, one process
+  ## can hold several such leases at once, and a request that process makes
+  ## next is not made from inside any of them.
   let owner = ownerKeyOf(requester)
   for id, lease in daemon.leases.pairs:
     if lease.state == leaseStateRunning and lease.childProcessId != 0'u64 and
+        lease.childProcessId != lease.peer.processId and
         not lease.foreignPidNamespace and ownerKeyOf(lease.peer) == owner:
       result.add(LeaseChild(leaseId: id, processId: lease.childProcessId,
-        startStamp: lease.childStartStamp, label: lease.label))
+        startStamp: lease.childStartStamp))
 
 proc storeInsideLease(daemon: var RunQuotaDaemon; id: uint64;
                       answer: InsideAnswer) =
-  ## Stores a host-lease request's `inside_lease` answer, counts it, and logs
-  ## each (lease, requesting session) the first time. The line names no
-  ## command, environment or path. Never read by admission.
-  daemon.leases[id].insideLease = answer
-  if answer.kind != iaInside:
-    return
-  inc daemon.selfWaitsTotal
-  let session = daemon.leases[id].sessionId.value
-  if (answer.leaseId, session) notin daemon.selfWaitsLogged:
-    daemon.selfWaitsLogged.incl((answer.leaseId, session))
-    var statsKey = ""
-    if daemon.leases.hasKey(answer.leaseId):
-      statsKey = daemon.leases[answer.leaseId].commandStatsId
-    stderr.writeLine("runquotad: session " & $session & " asks the host " &
-      "from inside lease " & $answer.leaseId & " (label " &
-      jsonEscape(answer.label) & ", stats key " & jsonEscape(statsKey) &
-      ") and names no parent: it waits for capacity its own ancestor holds")
+  ## Stores a host-lease request's `inside_lease` answer. The walk ran
+  ## outside the lock, so an `inside` answer is accepted only while the
+  ## lease it names is still in the table and running with the child it
+  ## matched; otherwise it is `unknown` / `gone`, never `not-inside`. Never
+  ## read by admission; counted and logged by `noteSelfWaits`.
+  var stored = answer
+  if answer.kind == iaInside:
+    let named = answer.leaseId
+    if daemon.leases.hasKey(named) and
+        daemon.leases[named].state == leaseStateRunning and
+        daemon.leases[named].childProcessId == answer.childProcessId and
+        daemon.leases[named].childStartStamp == answer.childStartStamp:
+      stored.label = daemon.leases[named].label
+    else:
+      stored = unknownAnswer(iuGone)
+  daemon.leases[id].insideLease = stored
+
+proc noteSelfWaits(daemon: var RunQuotaDaemon; ids: openArray[uint64]) =
+  ## Counts each request of `ids` answered `inside` that WAITS: still queued
+  ## after the admission pass of the frame that made it, in the same hold of
+  ## the lock. A request granted at once waited for nothing. Logs each
+  ## (lease, requesting session) the first time; the line names no command,
+  ## environment or path.
+  for id in ids:
+    if not daemon.leases.hasKey(id):
+      continue
+    let request = daemon.leases[id]
+    let named = request.insideLease.leaseId
+    if request.state != leaseStateQueued or
+        request.insideLease.kind != iaInside or
+        not daemon.leases.hasKey(named):
+      continue
+    inc daemon.selfWaitsTotal
+    let session = request.sessionId.value
+    let logged = addr daemon.selfWaitsLogged.mgetOrPut(named,
+      initHashSet[uint64]())
+    if session notin logged[]:
+      logged[].incl(session)
+      stderr.writeLine("runquotad: session " & $session & " asks the host " &
+        "from inside lease " & $named & " (label " &
+        jsonEscape(request.insideLease.label) & ", stats key " &
+        jsonEscape(daemon.leases[named].commandStatsId) &
+        ") and names no parent: it waits for capacity its own ancestor holds")
 
 proc selfWaitCounts(daemon: RunQuotaDaemon): tuple[inside, unknown: int] =
   ## Queued host-lease requests answered `inside`, and those `unknown`.
@@ -4411,6 +4436,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## one before any nested object.
   var base = inspectionStatusJson(daemon.status())
   base.setLen(base.len - 1)
+  let selfWaits = daemon.selfWaitCounts
   var order: seq[string] = @[]
   for key in daemon.config.admissionOrder:
     order.add(jsonEscape($key))
@@ -4427,9 +4453,9 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     # HOST-LEASE REQUESTS FROM INSIDE THEIR OWN ANCESTOR'S LEASE: queued now,
       # since start, and queued now with no answer, so a host where the walk
       # cannot answer is not read as one with none (`inside_lease`).
-    ",\"self_waits\":" & $daemon.selfWaitCounts.inside &
+    ",\"self_waits\":" & $selfWaits.inside &
     ",\"self_waits_total\":" & $daemon.selfWaitsTotal &
-    ",\"self_wait_unknown\":" & $daemon.selfWaitCounts.unknown &
+    ",\"self_wait_unknown\":" & $selfWaits.unknown &
     "," & daemon.admission.waitJson() &
     "," & daemon.budgetAndReservedJson() &
     ",\"admission_max_wait_millis\":" &
@@ -6247,6 +6273,11 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     else: hello.userId
   context.peer = peer
   context.foreignPidNamespace = difference.pid
+  # The start stamp of the process that said `Hello`, so the walk never
+  # starts from a later process that reused its pid.
+  context.peerStartStamp =
+    if difference.pid or peer.kind == peerIdentityUnavailable: 0'u64
+    else: processStartStamp(peer.processId)
   # WHAT THIS CLIENT DECODES, from its own announcement: a client that
   # announces nothing is older than the announcement and is sent the bytes
   # such a client expects.
@@ -11140,6 +11171,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       memoryPerSlotOf(msg.resources, width, msg.estimate), sentPreferred)
     daemon.leases[queued.id.value].recordRequester = msg.recordRequester
     daemon.storeInsideLease(queued.id.value, context.insideAnswer)
+    context.insideStored.add(queued.id.value)
     daemon.leases[queued.id.value].stateDependentPeak = msg.stateDependentPeak
     daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
       expectedApplied)
@@ -11546,6 +11578,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         daemon.leases[lease.id.value].recordRequester =
           candidate.recordRequester
         daemon.storeInsideLease(lease.id.value, context.insideAnswer)
+        context.insideStored.add(lease.id.value)
         daemon.leases[lease.id.value].stateDependentPeak =
           candidate.stateDependentPeak
         daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
@@ -13790,6 +13823,21 @@ proc handleStatsQuery(connection: var LocalConnection;
   finally:
     giveBack()
 
+proc answerInsideOffLock(peer: PeerIdentity; peerStamp: uint64;
+                         foreignPidNamespace: bool;
+                         read: HopReader = nil): InsideAnswer =
+  ## Whether a host-lease request comes from inside a running lease's own
+  ## tree. Only the running leases' children are copied under the daemon
+  ## lock; the walk reads /proc OUTSIDE it.
+  var children: seq[LeaseChild] = @[]
+  acquire(sharedDaemon.lock)
+  try:
+    children = sharedDaemon.daemon.runningLeaseChildren(peer)
+  finally:
+    release(sharedDaemon.lock)
+  insideLeaseAnswer(peer.processId, peerStamp, peer.userId,
+    foreignPidNamespace, children, read)
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -13894,14 +13942,8 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           # ancestor. Only the running leases' children are copied under the
           # lock; the answer is stored on the request under it, by
           # `handleRequest`. Shown only: admission never reads it.
-          var children: seq[LeaseChild] = @[]
-          acquire(sharedDaemon.lock)
-          try:
-            children = sharedDaemon.daemon.runningLeaseChildren(context.peer)
-          finally:
-            release(sharedDaemon.lock)
-          context.insideAnswer = insideLeaseAnswer(context.peer.processId,
-            context.peer.userId, context.foreignPidNamespace, children)
+          context.insideAnswer = answerInsideOffLock(context.peer,
+            context.peerStartStamp, context.foreignPidNamespace)
         if frame.header.messageKind in {rqExportSince, rqAckExport,
                                         rqBackfillJournal}:
           # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
@@ -13935,6 +13977,8 @@ proc handleSharedConnection(accepted: AcceptedConnection;
         acquire(sharedDaemon.lock)
         try:
           sharedDaemon.daemon.handleRequest(localConnection, context, frame)
+          sharedDaemon.daemon.noteSelfWaits(context.insideStored)
+          context.insideStored.setLen(0)
           context.insideAnswer = InsideAnswer()
           # A reload may add or remove `[fleet]`, and a declaration may have
           # created a table that needs its journal trigger.

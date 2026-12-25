@@ -4,7 +4,8 @@
 ## The walk goes up from the requester by (pid, start stamp) and matches a
 ## running lease's CHILD. Each case is one way the answer must come out:
 ##
-## * INSIDE at the second hop, with the lease id and label. Mutation: the walk
+## * INSIDE at the second hop, with the lease id and the child it matched.
+##   Mutation: the walk
 ##   always answers `not-inside` (`t_inside_lease_is_shown` too).
 ## * A PID ALONE IS NOT A MATCH: a hop whose pid is a lease child's but whose
 ##   start stamp is not answers `not-inside`. Mutation: matching by pid alone.
@@ -35,7 +36,7 @@
 ## is the only thing replaced; the real one reads `/proc`
 ## (`t_inside_lease_is_shown`).
 
-import std/[strutils, tables, unittest]
+import std/[importutils, locks, strutils, tables, unittest]
 
 import runquota_core
 import runquota_ipc
@@ -62,32 +63,45 @@ let chain = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
   (20'u64, hop(1, 200)), (1'u64, hop(0, 1))])
 
 suite "the inside_lease walk":
+  test "a requester that is not the process that said Hello: reused-pid":
+    # Its pid now names a later process. Mutation: the requester's stamp is
+    # not compared.
+    let answer = walkAncestors(40, 399, Me, [LeaseChild(leaseId: 7,
+      processId: 20, startStamp: 200)], chain)
+    check answer.kind == iaUnknown
+    check answer.reason == iuReusedPid
+
   test "a requester whose grandparent is a running lease's child is inside it":
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
-      startStamp: 200, label: "outer")], chain)
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
+      startStamp: 200)], chain)
     check answer.kind == iaInside
     check answer.leaseId == 7'u64
-    check answer.label == "outer"
+    # The child it matched, so the daemon can check it under the lock.
+    check answer.childProcessId == 20'u64
+    check answer.childStartStamp == 200'u64
     check answer.insideLeaseJson == "{\"answer\":\"inside\",\"lease\":7}"
 
   test "a pid that is a lease child's with another start stamp is no match":
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
-      startStamp: 199, label: "outer")], chain)
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
+      startStamp: 199)], chain)
     check answer.kind == iaNotInside
 
   test "the walk ends not-inside at pid 1 and at a process with no parent":
-    check walkAncestors(40, Me, [], chain).kind == iaNotInside
+    check walkAncestors(40, 400, Me, [], chain).kind == iaNotInside
     let orphan = table([(9'u64, hop(0, 50))])
-    check walkAncestors(9, Me, [], orphan).kind == iaNotInside
-    check walkAncestors(9, Me, [], orphan).insideLeaseJson ==
+    check walkAncestors(9, 50, Me, [], orphan).kind == iaNotInside
+    check walkAncestors(9, 50, Me, [], orphan).insideLeaseJson ==
       "{\"answer\":\"not-inside\"}"
 
   test "a parent that started after its child ends the walk: reused-pid":
     # 30's parent pid 20 now names a process started after 30.
     let reused = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
       (20'u64, hop(1, 350)), (1'u64, hop(0, 1))])
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
-      startStamp: 350, label: "outer")], reused)
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
+      startStamp: 350)], reused)
     check answer.kind == iaUnknown
     check answer.reason == iuReusedPid
     check answer.insideLeaseJson ==
@@ -97,22 +111,25 @@ suite "the inside_lease walk":
     # Every real chain reaches a process of another owner: pid 1.
     let rooted = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
       (20'u64, hop(1, 200, 0)), (1'u64, hop(0, 1, 0))])
-    check walkAncestors(40, Me, [], rooted).kind == iaNotInside
+    check walkAncestors(40, 400, Me, [], rooted).kind == iaNotInside
 
   test "a lease above a hop of another uid is not attributed: other-owner":
     let crossed = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300, 0)),
       (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
       startStamp: 200)], crossed)
     check answer.kind == iaUnknown
     check answer.reason == iuOtherOwner
 
   test "an other-owner answer names no lease, label or owner":
-    # The requester learns only that a lease of another owner is above it.
+    # The requester learns only that a lease of its own owner lies above a
+    # process of another uid: not which lease, nor whose process.
     let crossed = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300, 0)),
       (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
-      startStamp: 200, label: "their build")], crossed)
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
+      startStamp: 200)], crossed)
     check answer.reason == iuOtherOwner
     check answer.leaseId == 0'u64
     check answer.label == ""
@@ -125,22 +142,22 @@ suite "the inside_lease walk":
     blind.userKnown = false
     let chain = table([(40'u64, hop(30, 400)), (30'u64, blind),
       (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
-    let answer = walkAncestors(40, Me, [], chain)
+    let answer = walkAncestors(40, 400, Me, [], chain)
     check answer.kind == iaUnknown
     check answer.reason == iuStampUnreadable
 
   test "a requester that is gone, or a stamp that reads 0: unknown":
-    check walkAncestors(41, Me, [], chain).reason == iuGone
-    check walkAncestors(41, Me, [], chain).kind == iaUnknown
+    check walkAncestors(41, 410, Me, [], chain).reason == iuGone
+    check walkAncestors(41, 410, Me, [], chain).kind == iaUnknown
     let blind = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 0))])
-    check walkAncestors(40, Me, [], blind).reason == iuStampUnreadable
-    check walkAncestors(0, Me, [], chain).reason == iuStampUnreadable
+    check walkAncestors(40, 400, Me, [], blind).reason == iuStampUnreadable
+    check walkAncestors(0, 400, Me, [], chain).reason == iuStampUnreadable
 
   test "64 hops without an answer: hop-limit":
     var rows: seq[(uint64, ProcessHop)] = @[]
     for i in 0'u64 ..< 70'u64:
       rows.add((100'u64 + i, hop(101'u64 + i, 1000'u64 - i)))
-    let answer = walkAncestors(100, Me, [], table(rows))
+    let answer = walkAncestors(100, 1000, Me, [], table(rows))
     check answer.kind == iaUnknown
     check answer.reason == iuHopLimit
 
@@ -148,13 +165,14 @@ suite "the inside_lease walk":
     # The uid is decided before the match, on the same hop.
     let theirs = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
       (20'u64, hop(1, 200, 0)), (1'u64, hop(0, 1, 0))])
-    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+    let answer = walkAncestors(40, 400, Me, [LeaseChild(leaseId: 7,
+      processId: 20,
       startStamp: 200)], theirs)
     check answer.kind == iaUnknown
     check answer.reason == iuOtherOwner
 
   test "a peer in another pid namespace is not walked":
-    let answer = insideLeaseAnswer(40, Me, true, [LeaseChild(leaseId: 7,
+    let answer = insideLeaseAnswer(40, 400, Me, true, [LeaseChild(leaseId: 7,
       processId: 40, startStamp: 400)])
     check answer.kind == iaUnknown
     check answer.reason == iuForeignPidNamespace
@@ -163,6 +181,67 @@ suite "the inside_lease walk":
     check InsideAnswer().isUnknown
     check InsideAnswer().insideLeaseJson ==
       "{\"answer\":\"unknown\",\"reason\":\"pending\"}"
+
+suite "the leases a walk can match":
+  test "a lease held in-process is no ancestor of its own client":
+    # Its client reported itself as the child: that process holds the lease
+    # and asks again; it is not inside it. A launched child's lease stays.
+    var daemon: RunQuotaDaemon
+    let me = PeerIdentity(processId: 40, userId: Me)
+    daemon.leases[1] = LeaseRow(id: leaseId(1), state: leaseStateRunning,
+      peer: me, childProcessId: 40, childStartStamp: 400)
+    daemon.leases[2] = LeaseRow(id: leaseId(2), state: leaseStateRunning,
+      peer: me, childProcessId: 41, childStartStamp: 410)
+    let children = daemon.runningLeaseChildren(me)
+    check children.len == 1 and children[0].leaseId == 2'u64
+    check walkAncestors(40, 400, Me, children, chain).kind == iaNotInside
+
+  test "a child its client launched under a second lease is still inside it":
+    # The client 40 holds lease 1 in-process and launched 41 under lease 2;
+    # a request from 50, below 41, is inside lease 2.
+    var daemon: RunQuotaDaemon
+    let client = PeerIdentity(processId: 40, userId: Me)
+    daemon.leases[1] = LeaseRow(id: leaseId(1), state: leaseStateRunning,
+      peer: client, childProcessId: 40, childStartStamp: 400)
+    daemon.leases[2] = LeaseRow(id: leaseId(2), state: leaseStateRunning,
+      peer: client, childProcessId: 41, childStartStamp: 410)
+    let tree = table([(50'u64, hop(41, 500)), (41'u64, hop(40, 410)),
+      (40'u64, hop(30, 400)), (30'u64, hop(20, 300)), (20'u64, hop(1, 200)),
+      (1'u64, hop(0, 1))])
+    let answer = walkAncestors(50, 500, Me,
+      daemon.runningLeaseChildren(PeerIdentity(processId: 50, userId: Me)),
+      tree)
+    check answer.kind == iaInside
+    check answer.leaseId == 2'u64
+
+suite "the walk runs outside the daemon lock":
+  test "every hop is read while the lock is free":
+    # Only the running leases' children are copied under the lock. A reader
+    # that tries the lock at each hop finds it free, and it is called.
+    # Mutations: the walk under the lock (a hop finds it held); no walk at
+    # all (no hop is read).
+    privateAccess(SharedDaemon)
+    initLock(sharedDaemon.lock)
+    sharedDaemon.daemon.leases[7] = LeaseRow(id: leaseId(7),
+      state: leaseStateRunning, peer: PeerIdentity(processId: 5, userId: Me),
+      childProcessId: 20, childStartStamp: 200)
+    var hops = 0
+    var held = 0
+    let reader: HopReader = proc (processId: uint64): ProcessHop {.closure,
+        gcsafe.} =
+      {.cast(gcsafe).}:
+        inc hops
+        if tryAcquire(sharedDaemon.lock):
+          release(sharedDaemon.lock)
+        else:
+          inc held
+        chain(processId)
+    let answer = answerInsideOffLock(PeerIdentity(processId: 40, userId: Me),
+      400, false, reader)
+    check hops == 3
+    check held == 0
+    check answer.kind == iaInside and answer.leaseId == 7'u64
+    sharedDaemon.daemon.leases.del(7)
 
 suite "reading one hop":
   # A stat line: pid, (comm), state, ppid, then fields 5..21, then

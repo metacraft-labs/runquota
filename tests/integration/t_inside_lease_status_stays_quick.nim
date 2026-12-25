@@ -6,7 +6,13 @@
 ## come from the end of a 50-deep chain of shells, so each walk reads about
 ## 60 hops, while one client asks `status` in a loop. Every answer must come
 ## within 100 ms. Mutation: the copy held for 200 ms -- `status` waits behind
-## it and the bound fails.
+## it and the bound fails. Every queued request has been walked: none still
+## reads `pending`. Mutation: no walk at all.
+##
+## Whether the walk itself holds the lock is not told by timing (one walk
+## takes well under a millisecond); `t_inside_lease_walk` checks it at each
+## hop. The bound is the CLI's and the busy host's: on a loaded test host
+## the longest answer was 45 to 57 ms, and the same with no walk.
 ##
 ## Measured from the outside only: the shipped CLI, the client library and a
 ## real private `runquotad`, with no member added for the test.
@@ -76,6 +82,7 @@ when defined(linux):
         " queued=", queued
       check queued == Requests
       check longest < BoundMicros
+      check "\"reason\":\"pending\"" notin reader.inspectionJson("leases")
       reader.close()
       for i in 1 .. Requests:
         let file = root / ("deep-" & $i & ".pid")
