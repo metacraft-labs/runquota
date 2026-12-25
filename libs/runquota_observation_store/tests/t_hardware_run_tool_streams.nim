@@ -29,7 +29,13 @@
 ## report its own failure, so the work runs in a re-executed child that the
 ## parent waits on with a bounded deadline, turning a hang into a red result.
 ##
-## No mocks. ``runTool`` spawns the real ``/bin/sh``; the concurrency test
+## ON WINDOWS the flood case runs against this test binary re-executed as the
+## tool (``FloodToolFlag``), which does what ``floodScript`` does: there is no
+## ``/bin/sh`` to rely on, and a native child exercises the Windows pipes
+## (``-d:runquotaRoleChildren`` selects it on POSIX as well).
+##
+## No mocks. On POSIX ``runTool`` spawns the real ``/bin/sh`` by default; the
+## concurrency test
 ## spawns the real ``sqlite3`` alongside it. Only the *scheduling* of the calls
 ## is test-owned.
 
@@ -43,6 +49,12 @@ import ../../../tests/support/child_watchdog
 
 const
   FloodFlag = "--run-tool-flood-child"
+  FloodToolFlag = "--run-tool-flood-tool"
+  UseRoleChildren = defined(windows) or defined(runquotaRoleChildren)
+    ## The re-executed role children are what runs on Windows. Building with
+    ## ``-d:runquotaRoleChildren`` runs them on POSIX too, so they can be
+    ## checked where there is no Windows host; no runner passes it by default,
+    ## and the shell scripts stay the POSIX default.
   RaceFlag = "--run-tool-race-child"
 
   Shell = "/bin/sh"
@@ -77,8 +89,25 @@ proc floodScript(workDir: string): string =
   # still carries the marker `awaitNoSurvivors` looks for in its argv.
   " # " & workDir
 
+proc runFloodTool(): int =
+  ## The flood tool (Windows; POSIX with `-d:runquotaRoleChildren`): what
+  ## `floodScript` does, from this test binary
+  ## re-executed (there is no `/bin/sh` to rely on there). The run's
+  ## directory rides in its argv only so `awaitNoSurvivors` can find it.
+  stdout.write(StdoutMarker & "-HEAD\n")
+  stdout.flushFile()
+  for i in 0 ..< StderrRows:
+    stderr.write(align($i, StderrPayloadBytes, '0') & "\n")
+  stderr.flushFile()
+  stdout.write(StdoutMarker & "-TAIL\n")
+  0
+
 proc runFloodChild(workDir, resultPath: string) =
-  let output = runTool(Shell, ["-c", floodScript(workDir)])
+  let output =
+    when UseRoleChildren:
+      runTool(getAppFilename(), [FloodToolFlag, workDir])
+    else:
+      runTool(Shell, ["-c", floodScript(workDir)])
   var report = ""
   report.add("head=" & $((StdoutMarker & "-HEAD") in output) & "\n")
   report.add("tail=" & $((StdoutMarker & "-TAIL") in output) & "\n")
@@ -144,6 +173,8 @@ proc reportField(report: string; key: string): string =
   ""
 
 # The child roles must be dispatched before `unittest` takes over the process.
+if paramCount() >= 2 and paramStr(1) == FloodToolFlag:
+  quit(runFloodTool())
 if paramCount() >= 3 and paramStr(1) == FloodFlag:
   runFloodChild(paramStr(2), paramStr(3))
   quit(0)
@@ -153,48 +184,45 @@ if paramCount() >= 3 and paramStr(1) == RaceFlag:
 
 suite "hardware runTool stream hygiene":
   test "a tool flooding stderr past the pipe buffer does not wedge detection":
-    when defined(windows):
-      skipBecause("the case pins POSIX pipe behaviour of osproc spawns and is not ported to Windows")
+    let work = createTempDir("runquota_run_tool_flood_", "")
+    defer: removeDir(work)
+    let resultPath = work / "result.txt"
+
+    let child = startSupervisedChild(
+      getAppFilename(), [FloodFlag, work, resultPath])
+    let code = waitBounded(child, ChildDeadlineSeconds)
+    if code == -1:
+      # The blocked tool is a grandchild; signalling only `child` strands it.
+      killProcessTree(child)
+      child.close()
+      checkpoint(
+        "runTool did not return within " & $ChildDeadlineSeconds &
+        "s. The tool filled the " & $MeasuredPipeCapacityBytes &
+        "-byte stderr pipe and blocked writing to it while runTool blocked " &
+        "reading stdout to EOF.")
+      fail()
     else:
-      let work = createTempDir("runquota_run_tool_flood_", "")
-      defer: removeDir(work)
-      let resultPath = work / "result.txt"
+      child.close()
+      check code == 0
+      check fileExists(resultPath)
+      let report = readFile(resultPath)
 
-      let child = startSupervisedChild(
-        getAppFilename(), [FloodFlag, work, resultPath])
-      let code = waitBounded(child, ChildDeadlineSeconds)
-      if code == -1:
-        # The blocked shell is a grandchild; signalling only `child` strands it.
-        killProcessTree(child)
-        child.close()
-        checkpoint(
-          "runTool did not return within " & $ChildDeadlineSeconds &
-          "s. The tool filled the " & $MeasuredPipeCapacityBytes &
-          "-byte stderr pipe and blocked in write(2) while runTool blocked " &
-          "in read(2) draining stdout to EOF.")
-        fail()
-      else:
-        child.close()
-        check code == 0
-        check fileExists(resultPath)
-        let report = readFile(resultPath)
+      # stdout is delivered whole: the line before the flood and the line
+      # after it.
+      check report.reportField("head") == "true"
+      check report.reportField("tail") == "true"
 
-        # stdout is delivered whole: the line before the flood and the line
-        # after it.
-        check report.reportField("head") == "true"
-        check report.reportField("tail") == "true"
+      # stderr must not have been merged into stdout. `runTool` feeds
+      # `profileHash`, so folding a tool's diagnostics into its answer would
+      # fork the machine's history on every warning it ever emitted.
+      check report.reportField("outputBytes").parseInt() <
+        MeasuredPipeCapacityBytes
 
-        # stderr must not have been merged into stdout. `runTool` feeds
-        # `profileHash`, so folding a tool's diagnostics into its answer would
-        # fork the machine's history on every warning it ever emitted.
-        check report.reportField("outputBytes").parseInt() <
-          MeasuredPipeCapacityBytes
-
-      let survivors = awaitNoSurvivors(work, SurvivorGraceSeconds)
-      if survivors.len > 0:
-        checkpoint("processes still alive after the test: " &
-          survivors.join("; "))
-      check survivors.len == 0
+    let survivors = awaitNoSurvivors(work, SurvivorGraceSeconds)
+    if survivors.len > 0:
+      checkpoint("processes still alive after the test: " &
+        survivors.join("; "))
+    check survivors.len == 0
 
   test "runTool racing another RunQuota spawner does not steal its pipes":
     when defined(windows):

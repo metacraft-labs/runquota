@@ -19,6 +19,14 @@
 ## or a compiler is exactly the kind of child that has a lot to say on stderr
 ## and exactly the kind this repository runs through the helper.
 ##
+## ON WINDOWS the same contract holds and the same cases run, against a child
+## that is this test binary re-executed in a role (``RoleFlag``): there is no
+## ``/bin/sh`` to rely on, and a native child exercises the Windows pipes
+## ``runCapturedProcess`` creates there (``-d:runquotaRoleChildren`` selects
+## them on POSIX as well). Each role does what its shell script
+## does on POSIX, and carries the run's temporary directory in its argv so
+## ``awaitNoSurvivors`` can find a wedged one.
+##
 ## Structure, as in every deadlock regression test here: a wedged call cannot
 ## report its own failure, so the work runs in a re-executed child that the
 ## parent waits on with a bounded deadline, turning a hang into a red result.
@@ -26,7 +34,6 @@
 ## No mocks. The subject is a real child process with real pipes; only the
 ## scheduling of the call is test-owned.
 
-import ../../../tests/support/reasoned_skip
 import std/[os, osproc, strutils, tempfiles, unittest]
 
 import runquota_core/child_process
@@ -35,6 +42,12 @@ import ../../../tests/support/child_watchdog
 
 const
   ChildFlag = "--captured-process-child"
+  RoleFlag = "--captured-process-role"
+  UseRoleChildren = defined(windows) or defined(runquotaRoleChildren)
+    ## The re-executed role children are what runs on Windows. Building with
+    ## ``-d:runquotaRoleChildren`` runs them on POSIX too, so they can be
+    ## checked where there is no Windows host; no runner passes it by default,
+    ## and the shell scripts stay the POSIX default.
 
   Shell = "/bin/sh"
   StdoutHead = "CAPTURE-STDOUT-HEAD"
@@ -71,22 +84,63 @@ proc stdinScript(workDir: string): string =
   ## the pipe -- which `execProcess` never did.
   "cat >/dev/null; echo " & StdinEcho & " # " & workDir
 
+proc runRole(role: string): int =
+  ## The role children (Windows; POSIX with ``-d:runquotaRoleChildren``):
+  ## each does what the POSIX shell script of the same name does. The run's directory is argv[3], only so it shows in the
+  ## process's command line.
+  case role
+  of "flood":
+    stdout.write(StdoutHead & "\n")
+    stdout.flushFile()
+    for i in 0 ..< StderrRows:
+      stderr.write(align($i, StderrPayloadBytes, '0') & "\n")
+    stderr.flushFile()
+    stdout.write(StdoutTail & "\n")
+    0
+  of "stdin":
+    discard stdin.readAll() # to end of input
+    stdout.write(StdinEcho & "\n")
+    0
+  of "cat":
+    stdout.write(stdin.readAll())
+    0
+  of "fail":
+    stderr.write("oops\n")
+    3
+  else:
+    2
+
+proc roleArgs(role, workDir: string): seq[string] =
+  @[RoleFlag, role, workDir]
+
 proc runCaptureChild(workDir, resultPath: string) =
-  let flood = runCapturedProcess(
-    Shell, args = ["-c", floodScript(workDir)], options = {})
+  when UseRoleChildren:
+    let me = getAppFilename()
+    let flood = runCapturedProcess(me, args = roleArgs("flood", workDir),
+      options = {})
+    let silent = runCapturedProcess(me, args = roleArgs("stdin", workDir),
+      options = {})
+    let fed = runCapturedProcess(me, args = roleArgs("cat", workDir),
+      input = StdinPayload, options = {})
+    let failed = runCapturedProcess(me, args = roleArgs("fail", workDir),
+      options = {})
+  else:
+    let flood = runCapturedProcess(
+      Shell, args = ["-c", floodScript(workDir)], options = {})
 
-  # No `input`: the point is that stdin is closed even when there was nothing
-  # to write, which is the case `execProcess` could never satisfy.
-  let silent = runCapturedProcess(
-    Shell, args = ["-c", stdinScript(workDir)], options = {})
+    # No `input`: the point is that stdin is closed even when there was
+    # nothing to write, which is the case `execProcess` could never satisfy.
+    let silent = runCapturedProcess(
+      Shell, args = ["-c", stdinScript(workDir)], options = {})
 
-  # And with input, the child must see exactly what was written and then EOF.
-  let fed = runCapturedProcess(
-    Shell, args = ["-c", "cat; echo ' # " & workDir & "' >/dev/null"],
-    input = StdinPayload, options = {})
+    # And with input, the child must see exactly what was written and then
+    # EOF.
+    let fed = runCapturedProcess(
+      Shell, args = ["-c", "cat; echo ' # " & workDir & "' >/dev/null"],
+      input = StdinPayload, options = {})
 
-  let failed = runCapturedProcess(
-    Shell, args = ["-c", "echo oops >&2; exit 3 # " & workDir], options = {})
+    let failed = runCapturedProcess(
+      Shell, args = ["-c", "echo oops >&2; exit 3 # " & workDir], options = {})
 
   let missing = runCapturedProcess(
     workDir / "no-such-tool", args = [], options = {})
@@ -115,83 +169,83 @@ proc reportField(report: string; key: string): string =
       return line[separator + 1 .. ^1]
   ""
 
-# The child role must be dispatched before `unittest` takes over the process.
+# The child roles must be dispatched before `unittest` takes over the process.
+if paramCount() >= 3 and paramStr(1) == RoleFlag:
+  quit(runRole(paramStr(2)))
 if paramCount() >= 3 and paramStr(1) == ChildFlag:
   runCaptureChild(paramStr(2), paramStr(3))
   quit(0)
 
 suite "runCapturedProcess":
   test "every stream is serviced and stdin is closed even with nothing to say":
-    when defined(windows):
-      skipBecause("the case is written against the POSIX capture's pipes and is not ported to Windows")
+    let work = createTempDir("runquota_captured_process_", "")
+    defer: removeDir(work)
+    let resultPath = work / "result.txt"
+
+    let child = startSupervisedChild(
+      getAppFilename(), [ChildFlag, work, resultPath])
+    let code = waitBounded(child, ChildDeadlineSeconds)
+    if code == -1:
+      # The blocked children are grandchildren; signalling only `child`
+      # strands them (on POSIX on pid 1), where they look like a live defect
+      # forever.
+      killProcessTree(child)
+      child.close()
+      checkpoint(
+        "runCapturedProcess did not return within " &
+        $ChildDeadlineSeconds & "s. Either a child filled the " &
+        $MeasuredPipeCapacityBytes &
+        "-byte stderr pipe while the caller drained stdout to EOF, or a " &
+        "child that reads to end of input never got one because stdin was " &
+        "left open.")
+      fail()
     else:
-      let work = createTempDir("runquota_captured_process_", "")
-      defer: removeDir(work)
-      let resultPath = work / "result.txt"
+      child.close()
+      check code == 0
+      check fileExists(resultPath)
+      let report = readFile(resultPath)
 
-      let child = startSupervisedChild(
-        getAppFilename(), [ChildFlag, work, resultPath])
-      let code = waitBounded(child, ChildDeadlineSeconds)
-      if code == -1:
-        # The blocked shells are grandchildren; signalling only `child` strands
-        # them on pid 1, where they look like a live defect forever.
-        killProcessTree(child)
-        child.close()
-        checkpoint(
-          "runCapturedProcess did not return within " &
-          $ChildDeadlineSeconds & "s. Either a child filled the " &
-          $MeasuredPipeCapacityBytes &
-          "-byte stderr pipe while the caller drained stdout to EOF, or a " &
-          "child that reads to end of input never got one because stdin was " &
-          "left open.")
-        fail()
-      else:
-        child.close()
-        check code == 0
-        check fileExists(resultPath)
-        let report = readFile(resultPath)
+      # A child that floods stderr still completes, and stdout arrives whole
+      # -- the line before the flood and the line after it.
+      check report.reportField("floodOk") == "true"
+      check report.reportField("floodHead") == "true"
+      check report.reportField("floodTail") == "true"
 
-        # A child that floods stderr still completes, and stdout arrives whole
-        # -- the line before the flood and the line after it.
-        check report.reportField("floodOk") == "true"
-        check report.reportField("floodHead") == "true"
-        check report.reportField("floodTail") == "true"
+      # The flood was real. Without this the deadlock assertion above could
+      # pass on a run where the shell wrote nothing.
+      check report.reportField("floodErrorBytes").parseInt() >
+        4 * MeasuredPipeCapacityBytes
 
-        # The flood was real. Without this the deadlock assertion above could
-        # pass on a run where the shell wrote nothing.
-        check report.reportField("floodErrorBytes").parseInt() >
-          4 * MeasuredPipeCapacityBytes
+      # And it stayed on stderr. Merging the two streams would also avoid
+      # the deadlock, and would silently corrupt every caller that parses
+      # stdout as data.
+      check report.reportField("floodOutputBytes").parseInt() <
+        MeasuredPipeCapacityBytes
 
-        # And it stayed on stderr. Merging the two streams would also avoid
-        # the deadlock, and would silently corrupt every caller that parses
-        # stdout as data.
-        check report.reportField("floodOutputBytes").parseInt() <
-          MeasuredPipeCapacityBytes
+      # Stdin is closed even when the caller had nothing to write.
+      check report.reportField("silentOk") == "true"
+      check report.reportField("silentSawEof") == "true"
 
-        # Stdin is closed even when the caller had nothing to write.
-        check report.reportField("silentOk") == "true"
-        check report.reportField("silentSawEof") == "true"
+      # And when it did, the child saw exactly that and then end of input.
+      check report.reportField("fedOutput") == StdinPayload
 
-        # And when it did, the child saw exactly that and then end of input.
-        check report.reportField("fedOutput") == StdinPayload
+      # A child that runs and exits non-zero is not a failure to run: the
+      # exit code and the diagnostic are both reported, and `failure` -- the
+      # field that means "could not run it at all" -- stays empty.
+      check report.reportField("failedOk") == "false"
+      check report.reportField("failedExit") == "3"
+      check report.reportField("failedError") == "oops"
+      check report.reportField("failedFailureLen") == "0"
 
-        # A child that runs and exits non-zero is not a failure to run: the
-        # exit code and the diagnostic are both reported, and `failure` -- the
-        # field that means "could not run it at all" -- stays empty.
-        check report.reportField("failedOk") == "false"
-        check report.reportField("failedExit") == "3"
-        check report.reportField("failedError") == "oops"
-        check report.reportField("failedFailureLen") == "0"
+      # A tool that will not start is reported, never raised: the daemon
+      # paths on the other side of this helper must degrade, not fail.
+      check report.reportField("missingOk") == "false"
+      check report.reportField("missingFailureLen").parseInt() > 0
 
-        # A tool that will not start is reported, never raised: the daemon
-        # paths on the other side of this helper must degrade, not fail.
-        check report.reportField("missingOk") == "false"
-        check report.reportField("missingFailureLen").parseInt() > 0
-
-      # Asserted on both paths: a run that wedges a shell and then walks away
-      # leaves processes that outlive the suite entirely.
-      let survivors = awaitNoSurvivors(work, SurvivorGraceSeconds)
-      if survivors.len > 0:
-        checkpoint("processes still alive after the test: " &
-          survivors.join("; "))
-      check survivors.len == 0
+    # Asserted on both paths: a run that wedges a shell and then walks away
+    # leaves processes that outlive the suite entirely.
+    let survivors = awaitNoSurvivors(work, SurvivorGraceSeconds)
+    if survivors.len > 0:
+      checkpoint("processes still alive after the test: " &
+        survivors.join("; "))
+    check survivors.len == 0
