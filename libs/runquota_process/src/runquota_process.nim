@@ -67,8 +67,8 @@ when defined(posix):
 #include <signal.h>
 static int runquotaInheritedIgnored[65];
 __attribute__((constructor)) static void runquotaRecordInheritedSignals(void) {
-  int sigs[2] = {SIGINT, SIGQUIT};
-  for (int i = 0; i < 2; i++) {
+  int sigs[4] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
+  for (int i = 0; i < 4; i++) {
     struct sigaction old;
     if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_IGN)
       runquotaInheritedIgnored[sigs[i]] = 1;
@@ -82,14 +82,111 @@ static int runquotaSignalInheritedIgnored(int sig) {
     importc: "runquotaSignalInheritedIgnored", nodecl.}
 
   proc inheritedIgnored*(sig: cint): bool =
-    ## Whether this process inherited `sig` ignored. Known for SIGINT and
-    ## SIGQUIT (recorded before the Nim runtime changes SIGINT); false for
-    ## any other signal.
+    ## Whether this process inherited `sig` ignored. Known for SIGINT,
+    ## SIGQUIT, SIGTERM and SIGHUP (recorded before the Nim runtime changes
+    ## SIGINT, and before a launcher replaces SIGTERM and SIGHUP with its
+    ## forwarding handlers); false for any other signal.
     signalInheritedIgnoredC(sig) != 0
 const DefaultOutputLimit* = 1_048_576
 
 when defined(posix):
   proc childExit(status: cint) {.importc: "_exit", header: "<unistd.h>", noreturn.}
+
+  # ---------------------------------------------------------------------------
+  # Stop signals between the fork and the exec
+  # ---------------------------------------------------------------------------
+  #
+  # A LAUNCHER'S CHILD IS STILL THE LAUNCHER UNTIL ITS EXEC: it runs the
+  # launcher's signal handlers. A launcher that forwards SIGTERM and SIGHUP
+  # (`runquota run`, `acquire`) has a handler for them, so a stop signal that
+  # reaches the child before its `execve` (the launcher's own forward, a
+  # `kill` aimed at the pid `launchProcess` returned, a terminal's SIGINT to
+  # the group) ran that handler IN THE CHILD, which has no child of its own
+  # to forward to and only kept the signal; the exec then dropped it, and the
+  # command ran to its end. The window is not only a few instructions long:
+  # the child waits there for the parent's cgroup verdict (the fork path of
+  # placement), and any later hold before the exec is in it too.
+  #
+  # THE RULE, ONE MECHANISM FOR EVERY PATH (`fork`, `clone3`, every hold in
+  # between): SIGTERM, SIGHUP and SIGINT are BLOCKED in the launching thread
+  # right before the child is created, so the child is born with them
+  # blocked. The child sets each to its default (or keeps it ignored, below)
+  # and unblocks them as its last step before the exec: one that arrived in
+  # between is delivered then, at its default action, and ends the child
+  # before the command starts. The parent restores its own mask as soon as
+  # the call that created the child returns; one that reached the parent
+  # meanwhile is delivered to its handler then, which forwards it (or keeps
+  # it for `childStarted`).
+  #
+  # IGNORED STAYS IGNORED. A signal the launcher was started with ignored
+  # (`nohup`: SIGHUP; a background job: SIGINT and SIGQUIT), or that it
+  # ignores now, is left ignored for the command: the exec keeps an ignored
+  # disposition, as it would without a launcher.
+  #
+  # NOT BLOCKED HERE: the other signals a launcher may handle. The jobserver
+  # bridge's client handles SIGQUIT, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU and
+  # SIGXFSZ; one of those that reaches the child before its exec still runs
+  # that handler in the child and is lost to the command. SIGTSTP, SIGTTIN
+  # and SIGTTOU stop the child at their default; a stopped child is
+  # continued.
+  # SIGKILL and SIGSTOP cannot be blocked or caught. The process group is
+  # the caller's choice (`createProcessGroup`) and unchanged: a signal sent
+  # to the group reaches the pre-exec child too, and is held by the same
+  # mask.
+
+  proc sigactionQuery(sig: cint; act, old: ptr Sigaction): cint {.
+    importc: "sigaction", header: "<signal.h>".}
+    ## `sigaction(2)` with a null new action: asks without changing.
+
+  proc currentlyIgnored(sig: cint): bool =
+    var current: Sigaction
+    sigactionQuery(sig, nil, addr current) == 0 and
+      current.sa_handler == SIG_IGN
+
+  proc blockStopSignals(saved: var Sigset) =
+    ## Blocks SIGTERM, SIGHUP and SIGINT in the calling thread; `saved` gets
+    ## the mask before. Right before the child is created.
+    var stops: Sigset
+    discard sigemptyset(stops)
+    discard sigaddset(stops, SIGTERM)
+    discard sigaddset(stops, SIGHUP)
+    discard sigaddset(stops, SIGINT)
+    discard pthread_sigmask(SIG_BLOCK, stops, saved)
+
+  proc restoreSignalMask(saved: var Sigset) =
+    ## The mask `blockStopSignals` saved, back: in the parent once the child
+    ## exists, in the child as its last step before the exec.
+    ## Async-signal-safe (one system call).
+    var unused: Sigset
+    discard pthread_sigmask(SIG_SETMASK, saved, unused)
+
+  const runquotaHoldBeforeExec {.booldefine.} = false
+    ## TEST BUILDS ONLY (a test's `.nims` defines it; the same seam as the
+    ## `acquire` work's): the child stops right after it is created, before
+    ## anything else, writes its pid into `held` in the directory
+    ## `RUNQUOTA_TEST_HOLD_DIR` names, and goes on once `go` is there (20 s at
+    ## most). A test then signals a child that is certainly in the window.
+    ## Production builds have none of it.
+
+  when runquotaHoldBeforeExec:
+    proc childHold(heldPath, goPath: cstring) =
+      ## In the child: allocation-free.
+      var digits: array[24, char]
+      var n = int(getpid())
+      var at = digits.len
+      while true:
+        dec at
+        digits[at] = char(ord('0') + n mod 10)
+        n = n div 10
+        if n == 0: break
+      let fd = posix.open(heldPath, O_CREAT or O_WRONLY or O_TRUNC, Mode(0o600))
+      if fd >= 0:
+        discard posix.write(fd, addr digits[at], digits.len - at)
+        discard posix.close(fd)
+      for _ in 1 .. 2000:
+        if posix.access(goPath, F_OK) == 0:
+          break
+        discard usleep(10_000)
 
   when defined(macosx):
     # The background policy of a whole process (what `taskpolicy -b` sets):
@@ -2248,6 +2345,14 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     let execFailureText = execFailurePrefix(program, spec.argv, childEnv)
     let ignoreInterrupt = inheritedIgnored(SIGINT)
     let ignoreQuit = inheritedIgnored(SIGQUIT)
+    # A stop signal ignored at the start or now stays ignored for the command
+    # (`blockStopSignals`, module notes above).
+    let ignoreTerm = inheritedIgnored(SIGTERM) or currentlyIgnored(SIGTERM)
+    let ignoreHup = inheritedIgnored(SIGHUP) or currentlyIgnored(SIGHUP)
+    var savedMask: Sigset
+    when runquotaHoldBeforeExec:
+      let heldPath = getEnv("RUNQUOTA_TEST_HOLD_DIR") / "held"
+      let goPath = getEnv("RUNQUOTA_TEST_HOLD_DIR") / "go"
     let keepAttested = attestedDescriptorToKeep(childEnv)
 
     var stdoutPipe = [cint(-1), cint(-1)]
@@ -2468,7 +2573,10 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         var cloneTries = 0
         while true:
           inc cloneTries
+          blockStopSignals(savedMask)
           pid = clone3IntoCgroup(leafFd)
+          if pid != 0:
+            restoreSignalMask(savedMask)
           if pid >= 0:
             spawnedByClone3 = true
             # In the child too: a plain assignment, no allocation (the
@@ -2506,7 +2614,13 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       if spawnedByClone3:
         inCgroup = true
     if not spawnedByClone3:
+      blockStopSignals(savedMask)
       pid = fork()
+      if pid != 0:
+        restoreSignalMask(savedMask)
+    when runquotaHoldBeforeExec:
+      if pid == 0:
+        childHold(cstring(heldPath), cstring(goPath))
     when defined(linux):
       if pid == 0 and joining:
         # The child: one write, one report, one wait. Allocation-free.
@@ -2524,6 +2638,13 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         if readPlacementByte(verdictPipe[0], verdict) and verdict == 0'u8:
           inCgroup = true
     if pid == 0:
+      # STOP SIGNALS AT THEIR DEFAULT, still blocked: the launcher's handlers
+      # must not run here (module notes above `blockStopSignals`). They are
+      # unblocked just before the exec. SIGINT is among them: the launcher's
+      # runtime has its own handler for it.
+      signal(SIGTERM, if ignoreTerm: SIG_IGN else: SIG_DFL)
+      signal(SIGHUP, if ignoreHup: SIG_IGN else: SIG_DFL)
+      signal(SIGINT, if ignoreInterrupt: SIG_IGN else: SIG_DFL)
       if spec.stdio == captureStdio:
         discard close(stdoutPipe[0])
         discard close(stderrPipe[0])
@@ -2558,12 +2679,9 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       # whose reader went away would then get EPIPE and complain ("Broken
       # pipe") instead of ending quietly, as it does without a launcher.
       signal(SIGPIPE, SIG_DFL)
-      # SIGINT AND SIGQUIT AS INHERITED. An interrupt the launcher inherited
-      # ignored stays ignored for the command, as it would without a
-      # launcher: the exec alone would reset the runtime's SIGINT handler
-      # to the default (`inheritedIgnored`).
-      if ignoreInterrupt:
-        signal(SIGINT, SIG_IGN)
+      # SIGQUIT AS INHERITED. A quit the launcher inherited ignored stays
+      # ignored for the command, as it would without a launcher (SIGINT is
+      # set above, with the stop signals).
       if ignoreQuit:
         signal(SIGQUIT, SIG_IGN)
       if spec.cwd.len > 0 and chdir(cstring(spec.cwd)) != 0:
@@ -2579,6 +2697,9 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         discard close(stdoutPipe[1])
         discard close(stderrPipe[1])
       closeInheritedChildFds(keepAttested)
+      # The last step before the exec: a stop signal that came since the fork
+      # is delivered now, at its default, and the command never starts.
+      restoreSignalMask(savedMask)
       discard execve(cstring(program), argv, envp)
       if errno == ENOEXEC:
         discard execve(cstring(ExecShellPath), shellArgvC, envp)
