@@ -86,14 +86,15 @@ suite "DeclareIdentity":
     check kind == rqDeclareLeasePlan
     # 69 and 70 are `RecordBenchmark` and `BenchmarkRecorded`
     # (`RecordBenchmarkMinor`); 71 is `RunExtensionRow` (`RunExtensionMinor`);
-    # the first kind past the last one defined is still refused.
+    # the first kind past the last one defined, whichever that is, is refused.
     check messageKindFromWire(69'u16, kind)
     check kind == rqRecordBenchmark
     check messageKindFromWire(70'u16, kind)
     check kind == rqBenchmarkRecorded
     check messageKindFromWire(71'u16, kind)
     check kind == rqRunExtensionRow
-    check not messageKindFromWire(72'u16, kind)
+    check not messageKindFromWire(uint16(ord(high(RqspMessageKind))) + 1'u16,
+      kind)
     check IdentityMinor == 23'u16
     check IdentityMinor == LearnedWidthMinor + 1'u16
     check RqspProtocolMinor >= IdentityMinor
