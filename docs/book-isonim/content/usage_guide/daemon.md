@@ -113,8 +113,9 @@ file of that format with `--cpu-pressure-file PATH`). Above `pressure-high`
 no reclaimed grant is made and no resizable lease is widened, until it falls
 below `pressure-low`; when the signal cannot be read, nothing is reclaimed
 and widening is unaffected. `runquota status --json` reports all of it under
-`admission_prediction`, and `runquota leases --json` marks each reclaimed
-lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
+`admission_prediction`, where `last_reclaim_decision` gives the figures the
+last request was judged by and, when the CPU was free but the request still
+waits, what held it; `runquota leases --json` marks each reclaimed lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
 not be above `pressure-high`. The defaults aim to keep a host about 10% over
 its processors: measured on a 32-CPU Linux host, *some* `avg10` read about
 10 to 16 with 1.1 runnable threads per logical CPU and 21 to 25 with 1.3, so

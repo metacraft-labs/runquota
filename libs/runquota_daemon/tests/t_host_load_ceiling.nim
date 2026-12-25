@@ -32,6 +32,10 @@
 ##    running lease's tail is predicted to leave free is held above the
 ##    ceiling and granted, reclaimed, below it. Mutation: applying the
 ##    ceiling to requests that fit the ledger only.
+##    `last_reclaim_decision` THEN SAYS WHAT HELD IT, the ceiling or the I/O
+##    gate, beside the predicted figures, and drops that once it is granted.
+##    Mutation: leaving the predicted figures alone, which reads as if
+##    nothing had held the request.
 ## 6. `"off"` APPLIES NOTHING, AND AN UNREADABLE LOAD HOLDS NOTHING (and is
 ##    reported unavailable, with the reason).
 ## 7. COST: a pass with nothing to grant reads no load, and the load is
@@ -348,6 +352,71 @@ suite "the host-load ceiling holds every new host lease":
     check daemon.granted(tail)
     check daemon.leases[tail].reclaimed
     check daemon.reclaimedGranted == 1
+
+  test "the last reclaim decision names what held the request":
+    proc lastDecision(daemon: RunQuotaDaemon): string =
+      parseJson(daemon.admissionPredictionJson())[
+        "last_reclaim_decision"].getStr
+    var (daemon, root) = testDaemon("decision")
+    writePressure(root, 0.0)
+    writeLoad(root, below)
+    writeAtomic(root / "busy", "0\n")
+    daemon.config.predictiveAdmission = true
+    daemon.config.admissionHorizonMillis = 1_000'i64
+    daemon.config.hostBusyFile = root / "busy"
+    daemon.config.ioPressureOn = true
+    daemon.config.ioPressureHighPct = DefaultIoPressureHighPct
+    daemon.config.ioPressureLowPct = DefaultIoPressureLowPct
+    daemon.ioPressureReader = initIoPressureReader(root / "io")
+    proc writeIo(pct: float64) =
+      writeAtomic(root / "io", "some avg10=" & formatFloat(pct, ffDecimal, 2) &
+        " avg60=0.00 avg300=0.00 total=0\n" & "full avg10=" &
+        formatFloat(pct, ffDecimal, 2) & " avg60=0.00 avg300=0.00 total=0\n")
+    writeIo(95.0)
+    let s = daemon.session(1, "a")
+    let wide = daemon.ask(s, 8000)
+    check daemon.granted(wide)
+    var row = daemon.leases[wide]
+    row.plan = @[LeasePlanPhase(cpuMilli: 1000, expectedMillis: 0)]
+    row.planDeclaredAtMillis = monoMillis()
+    daemon.leases[wide] = row
+    let tail = daemon.ask(s, 1000)
+    row = daemon.leases[tail]
+    row.acceptsReclaimed = true
+    row.effectiveIoClass = ioHeavy
+    daemon.leases[tail] = row
+    # The CPU is predicted free each time; what holds the request differs.
+    let figures = "lease " & $tail & ": minimum 1000m, predicted free 7000m"
+    # Above the ceiling, which is judged before the I/O gate.
+    writeLoad(root, above)
+    for _ in 1 .. 2:
+      daemon.reread()
+      discard daemon.tryPromoteQueued()
+      check not daemon.granted(tail)
+      checkpoint daemon.lastDecision()
+      check daemon.lastDecision().startsWith(figures)
+      check daemon.lastDecision().endsWith("; not granted: " &
+        hostLoadDiagnostic(above))
+    # Below it, the saturated disk holds the io-heavy request.
+    writeLoad(root, below)
+    daemon.reread()
+    daemon.ioPressure.read = false
+    discard daemon.tryPromoteQueued()
+    check not daemon.granted(tail)
+    checkpoint daemon.lastDecision()
+    check daemon.lastDecision().startsWith(figures)
+    check daemon.lastDecision().endsWith(
+      "; not granted: waiting on I/O pressure")
+    # With nothing left to hold it, it is granted and the text says so.
+    writeIo(0.0)
+    daemon.reread()
+    daemon.ioPressure.read = false
+    discard daemon.tryPromoteQueued()
+    check daemon.granted(tail)
+    check daemon.leases[tail].reclaimed
+    checkpoint daemon.lastDecision()
+    check daemon.lastDecision().startsWith(figures)
+    check "not granted" notin daemon.lastDecision()
 
   test "\"off\" applies no ceiling, and an unreadable load holds nothing":
     var (offDaemon, offRoot) = testDaemon("off", limit = LoadLimitOff)

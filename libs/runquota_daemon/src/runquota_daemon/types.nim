@@ -1330,7 +1330,8 @@ type
       ## Reclaimed grants made since start.
     lastReclaimDecision*: string
       ## Why the last reclaim-eligible request was or was not admitted into
-      ## predicted slack, with the figures it was judged by (inspection).
+      ## predicted slack, with the figures it was judged by, and what held
+      ## it when the CPU was there (inspection).
     virtualMachines*: Table[uint64, VirtualMachineRow]
       ## Lease id to the registered VM it holds (`RegisterVirtualMachine`).
       ## Removed with the lease, however the lease ends.

@@ -8773,6 +8773,9 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.ioGateHeldIds.clear()
   # The request `starvation` holds in this pass (0: none yet).
   var holdThisPass = 0'u64
+  # The request the last reclaim decision found room for, until it is
+  # granted (0: none). Something judged after the prediction may hold it.
+  var reclaimFits = 0'u64
   while promoted < maxDecisions and plan.next(candidate):
     if not daemon.leaseFile.hasFreeSlot:
       waiting = true
@@ -8808,6 +8811,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       if fitsLedger or not capRoom: 0'u32
       else:
         let width = daemon.reclaimWidth(reclaim, lease, now)
+        reclaimFits = if width > 0'u32: candidate.id else: 0'u64
         var atWidth = minimum
         atWidth.cpu = milliCpu(width)
         if width > 0'u32 and behindHold and
@@ -8919,6 +8923,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       daemon.noteGrantInPass(lease.resources.memory.value)
       charged += uint64(width)
       inc daemon.reclaimedGranted
+      reclaimFits = 0'u64
       daemon.noteReclaimed(reclaim, lease.resources, width)
       plan.noteGranted(candidate.owner, uint64(width),
         lease.resources.memory.value, candidate.groupKey)
@@ -8970,6 +8975,12 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   for lease in daemon.leases.mvalues:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
       lease.queueDiagnostic = daemon.waitingDiagnostic(lease)
+  if reclaimFits != 0'u64 and daemon.leases.hasKey(reclaimFits):
+    # THE CPU WAS THERE, SOMETHING ELSE HELD IT: the host-load ceiling, the
+    # I/O gate or host memory is judged after the prediction. Without its
+    # reason the decision reads as a grant that never came.
+    daemon.lastReclaimDecision.add("; not granted: " &
+      daemon.leases[reclaimFits].queueDiagnostic.message)
 
 proc runRequestedPasses(daemon: var RunQuotaDaemon;
                         maxDecisions: uint32 = high(uint32);
