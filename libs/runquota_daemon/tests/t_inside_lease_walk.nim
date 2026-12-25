@@ -19,7 +19,14 @@
 ##   answers `other-owner` (and `t_inside_lease_is_shown`'s control too).
 ##   `hop-limit` (64 hops), `foreign-pid-namespace` (not walked).
 ##   Mutation: no reused-pid check -- the chain is followed into the reused
-##   pid's ancestry and matches a lease there.
+##   pid's ancestry and matches a lease there. Mutation: every `unknown`
+##   answered as `not-inside` -- each reason's case fails.
+## * OWNERS: the uid is decided before the match, on the same hop: a
+##   matching hop of another uid is `other-owner`.
+## * ONE HOP: `ppid` and `starttime` are counted from the LAST `)`, so a
+##   crafted command name cannot shift them (mutation: the first `(`... `)`
+##   pair -- the crafted case fails), and the uid is the real one from
+##   `status` (mutation: the effective one -- fails).
 ## * THE WAITING DETAIL: an `inside` request's queued diagnostic keeps its
 ##   message and gains the sentence in its detail; any other answer adds
 ##   nothing. Mutation: the sentence left out.
@@ -115,6 +122,15 @@ suite "the inside_lease walk":
     check answer.kind == iaUnknown
     check answer.reason == iuHopLimit
 
+  test "the matching hop itself of another uid: other-owner, not inside":
+    # The uid is decided before the match, on the same hop.
+    let theirs = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
+      (20'u64, hop(1, 200, 0)), (1'u64, hop(0, 1, 0))])
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 200)], theirs)
+    check answer.kind == iaUnknown
+    check answer.reason == iuOtherOwner
+
   test "a peer in another pid namespace is not walked":
     let answer = insideLeaseAnswer(40, Me, true, [LeaseChild(leaseId: 7,
       processId: 40, startStamp: 400)])
@@ -125,6 +141,38 @@ suite "the inside_lease walk":
     check InsideAnswer().isUnknown
     check InsideAnswer().insideLeaseJson ==
       "{\"answer\":\"unknown\",\"reason\":\"pending\"}"
+
+suite "reading one hop":
+  # A stat line: pid, (comm), state, ppid, then fields 5..21, then
+  # starttime (field 22) and more.
+  proc statLine(comm: string; ppid, start: int): string =
+    var tail: seq[string] = @[]
+    for field in 5 .. 21:
+      tail.add($field)
+    "4242 (" & comm & ") S " & $ppid & " " & tail.join(" ") & " " & $start &
+      " 999 0"
+
+  test "ppid and starttime are counted from the LAST ')'":
+    let plain = parseStatHop(statLine("sh", 17, 5000))
+    check plain.ok
+    check plain.parentId == 17'u64
+    check plain.startStamp == 5000'u64
+    # A command name built to shift the fields: without the last ')' the
+    # ppid would read as 1 and the stamp as another field.
+    let crafted = parseStatHop(statLine("x) S 1 2 3 (y", 17, 5000))
+    check crafted.ok
+    check crafted.parentId == 17'u64
+    check crafted.startStamp == 5000'u64
+
+  test "a stat text cut short or with no ')' is not read":
+    check not parseStatHop("4242 sh S 17").ok
+    check not parseStatHop("4242 (sh) S 17 5 6").ok
+
+  test "the uid is the REAL one, not the effective one":
+    let uid = parseRealUid("Name:\tsh\nUid:\t1000\t0\t0\t0\nGid:\t100\n")
+    check uid.ok
+    check uid.userId == 1000'u64
+    check not parseRealUid("Name:\tsh\n").ok
 
 suite "the waiting detail of an inside request":
   let waits = diagnostic(diagDenied, "waiting for resource budget",

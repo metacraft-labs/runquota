@@ -15,14 +15,23 @@
 ## The answer is one of three, and only one. `unknown` carries its reason and
 ## is never read as `inside` or `not-inside`.
 ##
+## OWNERS. Each hop's REAL uid is read before the hop is matched. Crossing a
+## process of another uid does not end the walk: every chain reaches one
+## (pid 1 at least), so stopping there would answer every request
+## `other-owner` and none `not-inside`. It marks the rest of the walk: a match
+## at or above that hop answers `other-owner`, never `inside`, so a lease is
+## never attributed across owners. A chain that crosses one and matches
+## nothing is `not-inside`: no lease of the requester's owner was found on it.
+##
 ## Boundaries: it reads only the ancestors of a process that is talking to
-## the daemon, one `/proc/<pid>/stat` and one `stat(/proc/<pid>)` per hop. It
+## the daemon, `/proc/<pid>/stat` twice and `/proc/<pid>/status` once per
+## hop. It
 ## never enumerates, waits on, signals or watches a lease's tree. It runs off
 ## the daemon lock, over a copy of the running leases' children.
 
+import std/strutils
 when defined(linux):
-  import std/[os, posix, strutils]
-  import ./child_identity
+  import std/os
 
 type
   InsideAnswerKind* = enum
@@ -123,38 +132,68 @@ proc walkAncestors*(requester: uint64; requesterUid: uint64;
     pid = seen.parentId
   unknownAnswer(iuHopLimit)
 
+proc parseStatHop*(text: string): tuple[ok: bool; parentId,
+    startStamp: uint64] =
+  ## `ppid` (field 4) and `starttime` (field 22) of one `/proc/<pid>/stat`
+  ## text. The command name is in parentheses and may hold anything, spaces
+  ## and `)` included, so the fields are counted from the LAST `)`. The stamp
+  ## is in the unit `child_identity` records a lease child's in (clock ticks
+  ## since boot), so the two compare. A stamp of 0 is returned as read: the
+  ## walk treats it as unreadable.
+  let close = text.rfind(')')
+  if close < 0:
+    return
+  let fields = text[close + 1 .. ^1].splitWhitespace()
+  # fields[0] is the state (field 3), fields[1] the ppid (field 4) and
+  # fields[19] the start time (field 22).
+  if fields.len < 20:
+    return
+  try:
+    result = (true, uint64(parseBiggestUInt(fields[1])),
+      uint64(parseBiggestUInt(fields[19])))
+  except ValueError:
+    result = (false, 0'u64, 0'u64)
+
+proc parseRealUid*(text: string): tuple[ok: bool; userId: uint64] =
+  ## The REAL uid: the first of the four on the `Uid:` line of
+  ## `/proc/<pid>/status` (real, effective, saved, filesystem). Not the owner
+  ## of `/proc/<pid>`, which follows the effective uid and is root for a
+  ## process that is not dumpable.
+  for line in text.splitLines():
+    if line.startsWith("Uid:"):
+      let fields = line[4 .. ^1].splitWhitespace()
+      if fields.len >= 1:
+        try:
+          return (true, uint64(parseBiggestUInt(fields[0])))
+        except ValueError:
+          return (false, 0'u64)
+  (false, 0'u64)
+
 when defined(linux):
   proc readHop*(processId: uint64): ProcessHop {.gcsafe.} =
-    ## One hop on Linux: `ppid` (field 4) of `/proc/<pid>/stat`, the start
-    ## stamp as `child_identity` reads it, and the owner of `/proc/<pid>`.
+    ## One hop on Linux. `ppid` and the start stamp come from ONE read of
+    ## `/proc/<pid>/stat` (`parseStatHop`), the REAL uid from
+    ## `/proc/<pid>/status` (`parseRealUid`). The stamp is read again after
+    ## the uid: if it changed, the pid now names another process, and the hop
+    ## is gone rather than another process's uid paired with this one's
+    ## parent.
     if processId > uint64(high(int32)):
       return ProcessHop(found: false)
     let dir = "/proc/" & $processId
-    var text = ""
+    var stat, status, again: string
     try:
-      text = readFile(dir / "stat")
+      stat = readFile(dir / "stat")
+      status = readFile(dir / "status")
+      again = readFile(dir / "stat")
     except IOError, OSError:
       return ProcessHop(found: false)
-    # The command name is in parentheses and may hold anything, so the
-    # fields are counted from the LAST `)`.
-    let close = text.rfind(')')
-    if close < 0:
+    let first = parseStatHop(stat)
+    let second = parseStatHop(again)
+    if not first.ok or not second.ok or first.startStamp != second.startStamp:
       return ProcessHop(found: false)
-    let fields = text[close + 1 .. ^1].splitWhitespace()
-    # fields[0] is the state (field 3), fields[1] the ppid (field 4).
-    if fields.len < 2:
-      return ProcessHop(found: false)
-    var parent = 0'u64
-    try:
-      parent = uint64(parseBiggestUInt(fields[1]))
-    except ValueError:
-      return ProcessHop(found: false)
-    var info: Stat
-    let userKnown = stat(dir.cstring, info) == 0
-    ProcessHop(found: true, parentId: parent,
-      startStamp: processStartStamp(processId),
-      userId: (if userKnown: uint64(info.st_uid) else: 0'u64),
-      userKnown: userKnown)
+    let uid = parseRealUid(status)
+    ProcessHop(found: true, parentId: first.parentId,
+      startStamp: first.startStamp, userId: uid.userId, userKnown: uid.ok)
 
 proc insideLeaseAnswer*(requester, requesterUid: uint64;
                         foreignPidNamespace: bool;
