@@ -1,7 +1,10 @@
+from std/os import getAppFilename
+
 import runquota_core/types
 import runquota_core/memory_cap
+import runquota_core/source_commit
 
-export types, memory_cap
+export types, memory_cap, source_commit
 
 when defined(posix):
   # Descriptor hygiene is shared by the IPC and process layers, both of which
@@ -14,6 +17,12 @@ const RunQuotaVersion* = "0.1.3"
 
 proc versionString*(): string =
   RunQuotaVersion
+
+proc versionLine*(programName: string): string =
+  ## What `PROGRAM --version` prints: the version, and the commit it was
+  ## built from, when the file beside it says (`source_commit`).
+  programName & " " & versionString() & " " &
+    sourceCommitNote(sourceCommitOf(getAppFilename()))
 
 const InteractiveSessionGroup* = "interactive"
   ## The group a session joins when its client names none: one per user,

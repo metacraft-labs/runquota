@@ -586,6 +586,10 @@
             # same sources as the developer's.
             inherit (buildSourceEnv) REPROBUILD_PACKAGES_ROOT SHM_LEASE_SRC RUNQUOTA_SQLITE_LIBRARY;
 
+            # What `--version` names: the build sees a copy without git. A
+            # `path:` source has no revision, and the build then says so.
+            RUNQUOTA_SOURCE_COMMIT = self.rev or self.dirtyRev or "";
+
             nativeBuildInputs = [
               pkgs.bash
               pkgs.coreutils
@@ -606,6 +610,15 @@
               install -m755 build/bin/runquota "$out/bin/runquota"
               install -m755 build/bin/runquotad "$out/bin/runquotad"
               runHook postInstall
+            '';
+
+            # LAST, after the fixup phase stripped the programs: the record
+            # beside each one names its digest.
+            postFixup = ''
+              . scripts/lib/source_commit.sh
+              for program in "$out"/bin/*; do
+                write_source_commit "$program" "$RUNQUOTA_SOURCE_COMMIT"
+              done
             '';
 
             meta = {

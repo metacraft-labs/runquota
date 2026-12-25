@@ -37,6 +37,15 @@ usage:
   runquota endpoint attest [--fd] -- COMMAND [ARG...]
 ```
 
+`runquota --version` and `runquotad --version` print the version and the
+commit the program was built from, for example `runquota 0.1.3 (source
+56f888b9abeb)`. Compare the commit, not only the version: hosts can run builds
+from between two releases. It says `with uncommitted changes` when the
+checkout had any. The commit is read from a file beside the program
+(`runquotad.source-commit`), which also holds the program's digest. Without
+that file, or when it belongs to another build of the program, the answer is
+`source commit not recorded`.
+
 `runquota --help` (or `-h`) prints this usage on stdout and exits **0**.
 `runquota VERB --help` and `runquota VERB SUB-VERB --help` print that verb's
 own help on stdout and exit **0**: its synopsis, each flag with a one-line

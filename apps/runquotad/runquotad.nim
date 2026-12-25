@@ -169,7 +169,7 @@ when isMainModule:
       quit 2
 
   if args.len == 1 and args[0] in ["--version", "-V"]:
-    echo "runquotad " & versionString()
+    echo versionLine("runquotad")
     quit 0
 
   var config = defaultDaemonConfig(defaultEndpoint())

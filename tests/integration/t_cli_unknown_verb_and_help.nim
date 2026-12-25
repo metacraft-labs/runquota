@@ -34,6 +34,7 @@
 
 import std/[json, os, strutils, unittest]
 
+import runquota_core
 import daemon_binary
 import pinned_cpu_pressure
 import runquota_cli_support
@@ -344,10 +345,12 @@ suite "runquota refuses unknown verbs and answers --help":
         target == @["stats-table"]
     check not fileExists(root / "absent.sock")
 
-  test "--version is unchanged":
+  test "--version names the version and what it was built from":
     let answer = runCli("--version")
     check answer.code == 0
-    check answer.outText.startsWith("runquota ")
+    # Release checks and scripts read the first two words.
+    check answer.outText.startsWith("runquota " & versionString() & " (source ")
+    check answer.outText.countLines == 2 # one line and its newline
     check answer.errText.len == 0
 
   delEnv("RUNQUOTA_SOCKET")

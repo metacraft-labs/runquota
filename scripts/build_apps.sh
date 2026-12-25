@@ -18,6 +18,15 @@ if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
   knob_flags=(-d:runquotaTestKnobs)
 fi
 
+# WHICH COMMIT, for `--version` (`runquota_core/source_commit`). A caller that
+# knows better says so (the flake builds from a copy without git); otherwise
+# it is this checkout's.
+# shellcheck source=scripts/lib/source_commit.sh
+. "$(dirname "$0")/lib/source_commit.sh"
+if [ -z "${RUNQUOTA_SOURCE_COMMIT+set}" ]; then
+  RUNQUOTA_SOURCE_COMMIT="$(source_commit .)"
+fi
+
 # WHICH APPS. apps/entrypoints.txt by default; the fleet hub's
 # (apps/hub-entrypoints.txt), which no host installs, only when asked for.
 entrypoints="${RUNQUOTA_ENTRYPOINTS:-apps/entrypoints.txt}"
@@ -36,6 +45,9 @@ while read -r name path _; do
     --nimcache:"build/nimcache/${name}" \
     --out:"build/bin/${name}" \
     "${path}"
+  built="build/bin/${name}"
+  [ -f "${built}" ] || built="${built}.exe"
+  write_source_commit "${built}" "${RUNQUOTA_SOURCE_COMMIT}"
 done < "${entrypoints}"
 
 # RECORD WHAT WAS BUILT, so a later consumer can ask rather than assume.

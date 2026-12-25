@@ -38,7 +38,7 @@ proc wantsVersion*(args: openArray[string]): bool =
   args.len == 1 and args[0] in ["--version", "-V"]
 
 proc renderVersion*(programName: string): string =
-  programName & " " & versionString()
+  versionLine(programName)
 
 proc renderUsage*(programName: string): string =
   ## The general usage: every command of the verb table (`verb_help`), in
