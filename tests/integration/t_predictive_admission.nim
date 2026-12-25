@@ -64,6 +64,13 @@
 ##    holder releases its memory, it is, reclaimed. Mutation: not raising
 ##    the completion's peak from the leaf -- the command is then charged its
 ##    128 MiB reservation and starts in the tail.
+## 8. Pressure that rises AFTER a reclaimed grant stops the next one. One
+##    1-CPU job is reclaimed in the first job's tail; pressure then goes
+##    above `admission.pressure-high`, and an equal job, for which CPU is
+##    still predicted free, is not admitted. The grant already made is not
+##    taken back. Below `pressure-low` the waiting job is admitted in the
+##    same tail, so pressure was what held it. Mutation: reading the
+##    pressure once and never again.
 ##
 ## WHY THE PRESSURE AND THE HOST'S BUSY SHARE ARE FILES. The daemon reads
 ## CPU pressure from a file of `/proc/pressure/cpu`'s format,
@@ -342,6 +349,20 @@ when defined(linux) or defined(macosx):
     startProcess(cliPath(), env = env, args = ["run", "--width", "3:3",
       "--stats-key", (if key.len > 0: key else: jobKey), "--", "/bin/sh",
       "-c", script], options = {poStdErrToStdOut})
+
+  proc startSmall(env: StringTableRef; dir: string): Process =
+    ## One CPU for 14 s, under a key with no shape (predicted at its
+    ## charge); outlives the first job's 12 s.
+    createDir(dir)
+    startProcess(cliPath(), env = env, args = ["run", "--width", "1:1",
+      "--stats-key", "small-job", "--", self, "--spin", "14",
+      dir / "t"], options = {poStdErrToStdOut})
+
+  proc awaitStart(dir: string): bool =
+    ## Whether the job of `dir` started within 10 s.
+    for _ in 0 ..< 1000:
+      if timesOf(dir).started: return true
+      sleep(10)
 
   proc finish(job: Process): (int, string) =
     let text = job.outputStream.readAll()
@@ -674,6 +695,72 @@ when defined(linux) or defined(macosx):
       check peak <= memoryBudget
       holderSession.closeSession()
 
+    test "pressure that rises after a reclaimed grant stops the next one":
+      let root = scratchDir("rqtailrise")
+      defer: removeDir(root)
+      let socket = root / "ep" / "d.sock"
+      let daemon = startDaemon(root, socket, predictive = true)
+      defer: stopOwned(daemon)
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not bind " & socket)
+      prerequisite awaitCapture(socket), "capture never came on"
+      let env = clientEnv(socket)
+      train(socket, root, env, 4.0, 8.0)
+      let a = startJob(env, jobScript(root / "a", 4.0, 8.0))
+      prerequisite awaitStart(root / "a"), "the first job did not start"
+      let firstStart = timesOf(root / "a").startNs
+      proc sleepUntil(offsetSeconds: float64) =
+        let target = firstStart + int64(offsetSeconds * 1e9)
+        while monoNs() < target: sleep(20)
+      # Granted from free capacity: 3 + 1 CPUs fill the 4-CPU ledger. The
+      # gate is open, and the grant above the floor has read it.
+      let b = startSmall(env, root / "b")
+      prerequisite awaitStart(root / "b"), "the 1-CPU job did not start"
+      # Reclaimed in the tail, where 2 CPUs are predicted free.
+      let c = startSmall(env, root / "c")
+      prerequisite awaitStart(root / "c"), "nothing was reclaimed in the tail"
+      check reclaimedGranted(socket) == 1
+      # PRESSURE RISES. The daemon reads it at most every 500 ms, so the
+      # next request comes when the last reading is certainly older.
+      writePressure(root / "psi", 50.0)
+      sleep(700)
+      prerequisite monoNs() < firstStart + 7_000_000_000'i64,
+        "the reclaimed job started too late to leave a tail to observe"
+      let d = startSmall(env, root / "d")
+      sleepUntil(8.5)
+      let held = inspect(socket, "status")["admission_prediction"]
+      checkpoint $held
+      check held["cpu_pressure"]["gate_closed"].getBool
+      check not timesOf(root / "d").started
+      check reclaimedGranted(socket) == 1
+      # The grant already made stands: its job is still running.
+      check not fileExists(root / "c" / "t")
+      # CONTROL: pressure falls, and the waiting job is let in, in the same
+      # tail.
+      writePressure(root / "psi", 1.0)
+      let admitted = awaitStart(root / "d")
+      if not admitted:
+        checkpoint "status: " &
+          $inspect(socket, "status")["admission_prediction"]
+      check admitted
+      var outputs = ""
+      for job in [a, b, c, d]:
+        let (code, text) = job.finish()
+        outputs.add(text)
+        check code == 0
+      checkpoint outputs
+      let first = timesOf(root / "a")
+      for name in ["b", "c", "d"]:
+        let t = timesOf(root / name)
+        echo name, " started ", seconds(t.startNs - first.startNs),
+          " s after the first, nice ", t.nice
+      check timesOf(root / "c").startNs >= first.wideEndNs
+      check timesOf(root / "d").startNs >= firstStart + 8_500_000_000'i64
+      check timesOf(root / "d").startNs < first.endNs
+      checkNice(timesOf(root / "c").nice, nicedBy(ReclaimedNiceIncrement))
+      checkNice(timesOf(root / "d").nice, nicedBy(ReclaimedNiceIncrement))
+      check reclaimedGranted(socket) == 2
+
     test "a reclaimed grant is judged on the memory of the command's whole tree":
       when defined(linux):
         const
@@ -793,25 +880,14 @@ when defined(linux) or defined(macosx):
       prerequisite awaitCapture(socket), "capture never came on"
       let env = clientEnv(socket)
       train(socket, root, env, 4.0, 8.0)
-      proc startSmall(dir: string): Process =
-        ## One CPU for 14 s, under a key with no shape (predicted at its
-        ## charge); outlives the first job's 12 s.
-        createDir(dir)
-        startProcess(cliPath(), env = env, args = ["run", "--width", "1:1",
-          "--stats-key", "small-job", "--", self, "--spin", "14",
-          dir / "t"], options = {poStdErrToStdOut})
-      proc awaitStart(dir: string): bool =
-        for _ in 0 ..< 1000:
-          if timesOf(dir).started: return true
-          sleep(10)
       let a = startJob(env, jobScript(root / "a", 4.0, 8.0))
       prerequisite awaitStart(root / "a"), "the first job did not start"
       # Granted from free capacity: 3 + 1 CPUs fill the 4-CPU ledger.
-      let b = startSmall(root / "b")
+      let b = startSmall(env, root / "b")
       prerequisite awaitStart(root / "b"), "the 1-CPU job did not start"
       var queued: seq[Process]
       for name in ["c", "d", "e"]:
-        queued.add(startSmall(root / name))
+        queued.add(startSmall(env, root / name))
         sleep(200)
       var outputs = ""
       for job in @[a, b] & queued:
