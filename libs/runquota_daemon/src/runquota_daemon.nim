@@ -7873,20 +7873,21 @@ proc lostChildVerdict(lease: LeaseRow): ChildVerdict =
   ## without one the child is all the daemon can ask about.
   lostChildVerdict(lease.childProcessId, lease.childStartStamp, lease.witness)
 
+proc waitingFor(lease: LeaseRow): string =
+  ## What a lost lease waits for; "" for a lease whose client is there.
+  if lease.state != leaseStateSupervisorLost: ""
+  else:
+    case lease.lostChildVerdict
+    of cvAlive: "child"
+    of cvWitnessPopulated: "witness"
+    of cvWitnessUnreadable: "unreadable_witness"
+    of cvNoChild, cvExited, cvPidReused: "nothing"
+
 proc witnessJson(lease: LeaseRow): string =
   ## What a lost lease waits for, and the witness that can say so.
-  ## ``waiting_for`` is "" for a lease whose client is there.
-  let waitingFor =
-    if lease.state != leaseStateSupervisorLost: ""
-    else:
-      case lease.lostChildVerdict
-      of cvAlive: "child"
-      of cvWitnessPopulated: "witness"
-      of cvWitnessUnreadable: "unreadable_witness"
-      of cvNoChild, cvExited, cvPidReused: "nothing"
   "{\"path\":" & jsonEscape(lease.witness.path) &
     ",\"problem\":" & jsonEscape(lease.witnessProblem) &
-    ",\"waiting_for\":" & jsonEscape(waitingFor) & "}"
+    ",\"waiting_for\":" & jsonEscape(lease.waitingFor) & "}"
 
 proc registerLeaseWitness(daemon: RunQuotaDaemon; lease: var LeaseRow;
                           path: string) =
@@ -7946,6 +7947,46 @@ proc reapLostLeases(daemon: var RunQuotaDaemon): int =
     daemon.removeLeaseFromTable(id)
   daemon.lostLeasesReaped += uint64(dead.len)
   dead.len
+
+proc releaseLostLease(daemon: var RunQuotaDaemon; peer: PeerIdentity;
+                      id: uint64): LostLeaseReleaseMessage =
+  ## A host administrator ends a lost lease. Its cgroup can hold a process
+  ## that will never end, or be unreadable to this daemon; no time limit ends
+  ## such a lease, because its work may still be running, and the daemon
+  ## cannot tell. A person can.
+  ##
+  ## NOT WHILE ITS CHILD RUNS: the lease names that process, and ending it is
+  ## the way out. A child whose start stamp was never read is excepted, since
+  ## its pid may name another process by now.
+  if not peer.peerIsHostAdministrator(daemonOwnerId()):
+    return LostLeaseReleaseMessage(outcome: lostLeaseNotPermitted,
+      detail: "only root or the account runquotad runs as may release a " &
+        "lost lease")
+  if not daemon.leases.hasKey(id):
+    return LostLeaseReleaseMessage(outcome: lostLeaseUnknown,
+      detail: "there is no lease " & $id)
+  let lease = daemon.leases[id]
+  if lease.state != leaseStateSupervisorLost:
+    return LostLeaseReleaseMessage(outcome: lostLeaseStillHeld,
+      detail: "lease " & $id & " is " & lease.state.stateName &
+        ", not supervisor_lost; its client ends it")
+  let verdict = lease.lostChildVerdict
+  if verdict == cvAlive and lease.childStartStamp != 0'u64:
+    return LostLeaseReleaseMessage(outcome: lostLeaseChildRuns,
+      detail: "the child of lease " & $id & " still runs, as process " &
+        $lease.childProcessId & "; end it, and the lease goes with it")
+  result = LostLeaseReleaseMessage(outcome: lostLeaseReleased,
+    detail: "lease " & $id & " (" & jsonEscape(lease.label) & ", user " &
+      $lease.peer.userId & ") released; it waited for " &
+      jsonEscape(lease.waitingFor) &
+      (if lease.witness.path.len > 0: ", cgroup " &
+        jsonEscape(lease.witness.path) else: ""))
+  daemon.removeLeaseFromTable(id)
+  try:
+    echo "runquotad: by order of user " & $peer.userId & " (process " &
+      $peer.processId & "): " & result.detail
+  except CatchableError:
+    discard
 
 proc parentHolds(parent: LeaseRow): bool =
   ## Whether a lease may grant sub-leases now: it holds its reservation and
@@ -11614,6 +11655,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         discard
       connection.sendError(frame.header.requestId, diagnostic(
           diagInvalidArgument, message))
+  of rqReleaseLostLease:
+    var msg: ReleaseLostLeaseMessage
+    if not decodeReleaseLostLease(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid ReleaseLostLease payload"))
+      return
+    connection.sendResponse(rqLostLeaseRelease, frame.header.requestId,
+        encodeLostLeaseRelease(
+          daemon.releaseLostLease(context.peer, msg.leaseId.value)))
   of rqRetireDaemon:
     # AUTHORITY IS THE PEER'S CREDENTIALS, decided in `retirementAnswer`; a
     # refusal is an ANSWER rather than an error, so the client can tell "may

@@ -190,6 +190,13 @@ type
       ## One row of a RUN-KEYED extension table, attached to the run the
       ## session registered (`RunExtensionMinor`). One-way, like
       ## `rqExtensionRow`.
+    rqReleaseLostLease = 72
+      ## `runquota leases release`: a host administrator ends a lease whose
+      ## client is lost and which the daemon cannot see an end of. Answered
+      ## with `rqLostLeaseRelease`. Sent only to a daemon whose `HelloOk`
+      ## reports protocol minor >= `LeaseWitnessMinor`, for the reason
+      ## `rqDeclarePools` gives.
+    rqLostLeaseRelease = 73
 
   MessageKind* = RqspMessageKind
 
@@ -803,6 +810,23 @@ type
     otherConnections*: uint32
       ## Client connections open besides the requester's own. The daemon
       ## exits when the requester disconnects if this is 0.
+    detail*: string
+
+  ReleaseLostLeaseMessage* = object
+    leaseId*: LeaseId
+
+  LostLeaseReleaseOutcome* = enum
+    lostLeaseReleased = 0
+    lostLeaseNotPermitted = 1
+      ## the caller is no host administrator; nothing else is said
+    lostLeaseUnknown = 2
+    lostLeaseStillHeld = 3
+      ## its client is there, or it never started
+    lostLeaseChildRuns = 4
+      ## its child still runs, which an administrator can see and end
+
+  LostLeaseReleaseMessage* = object
+    outcome*: LostLeaseReleaseOutcome
     detail*: string
 
   CacheDeadlineChange* = enum

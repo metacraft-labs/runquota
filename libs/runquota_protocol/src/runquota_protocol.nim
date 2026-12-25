@@ -601,7 +601,9 @@ const PeakOriginMinor* = 39'u16
   ## connection whose client announced this minor, only beside P, and only
   ## when the origin is recorded.
 const LeaseWitnessMinor* = 40'u16
-  ## The first daemon minor that reads `LeaseRunningMessage.witnessPath`.
+  ## The first daemon minor that reads `LeaseRunningMessage.witnessPath`,
+  ## and that answers `ReleaseLostLease`, the way out for a lease whose
+  ## witness never says that it is empty.
   ## Client to daemon only, and gated: an older daemon refuses a
   ## `LeaseRunning` with bytes it does not know, so a client sends it none
   ## and such a daemon judges a lost lease by its child alone, as before.
@@ -3425,6 +3427,39 @@ proc decodeDaemonRetirement*(payload: string;
   if not r.readU32(decoded.otherConnections): return false
   if not r.readString(decoded.detail): return false
   if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeReleaseLostLease*(msg: ReleaseLostLeaseMessage): string =
+  var w = writer()
+  w.writeU64(msg.leaseId.value)
+  w.data
+
+proc decodeReleaseLostLease*(payload: string;
+                             msg: var ReleaseLostLeaseMessage): bool =
+  var r = reader(payload)
+  var raw: uint64
+  if not r.readU64(raw) or r.remaining != 0: return false
+  msg = ReleaseLostLeaseMessage(leaseId: leaseId(raw))
+  true
+
+proc encodeLostLeaseRelease*(msg: LostLeaseReleaseMessage): string =
+  var w = writer()
+  w.writeU8(uint8(ord(msg.outcome)))
+  w.writeString(msg.detail)
+  w.data
+
+proc decodeLostLeaseRelease*(payload: string;
+                             msg: var LostLeaseReleaseMessage): bool =
+  ## Refuses an outcome this build does not know: read as another one it
+  ## could be taken for a release that did not happen.
+  var r = reader(payload)
+  var outcome: uint8
+  var decoded: LostLeaseReleaseMessage
+  if not r.readU8(outcome): return false
+  if outcome > uint8(ord(high(LostLeaseReleaseOutcome))): return false
+  decoded.outcome = LostLeaseReleaseOutcome(outcome)
+  if not r.readString(decoded.detail) or r.remaining != 0: return false
   msg = decoded
   true
 

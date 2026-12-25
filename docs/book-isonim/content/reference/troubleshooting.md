@@ -201,6 +201,19 @@ has one, is empty or gone.
 lost lease that stays while nothing is running under its `child_process_id`
 or in its witness is a bug.
 
+There is no time limit, because the work may still be running. To get the
+capacity back, end the processes listed in the witness's `cgroup.procs`. When
+that is not possible, or the witness is unreadable, root or the account the
+daemon runs as can end the lease:
+
+```
+runquota leases release LEASE_ID
+```
+
+The daemon logs who did it. It refuses while the lease's client or its child
+is still there. Whatever still runs is no longer accounted for afterwards, so
+look at the processes first.
+
 A lease whose `foreign_pid_namespace` is `true` came from a client in another
 pid namespace, such as a build in a container reaching the host daemon
 through a forwarded socket. The child pid such a client reports is its own

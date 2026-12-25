@@ -546,6 +546,25 @@ const daemonStopNotReachedExitCode* = 3
   ## `daemon stop --wait`: the daemon accepted the stop but still answered
   ## when the timeout ran out, because clients were still connected to it.
 
+proc runLeaseRelease(id: uint64): int =
+  ## `runquota leases release ID`: ends a lost lease, for an administrator.
+  var client: RunQuotaClient
+  try:
+    client = connectDefault()
+  except CatchableError as error:
+    stderr.writeLine("no runquotad answers: " & error.msg)
+    return 1
+  defer: client.close()
+  try:
+    let answer = client.releaseLostLease(leaseId(id))
+    if answer.outcome == lostLeaseReleased:
+      echo answer.detail
+      return 0
+    stderr.writeLine("not released: " & answer.detail)
+  except RunQuotaClientError as error:
+    stderr.writeLine("not released: " & error.msg)
+  1
+
 proc runDaemonStop*(args: seq[string]): int =
   ## Ask the daemon at the default endpoint (`RUNQUOTA_SOCKET`, else the
   ## platform default) to stop: it RETIRES -- finishes serving every client
@@ -1807,7 +1826,8 @@ proc runThinApp*(programName: string): int =
   # The verbs that have sub-verbs dispatch on them below; any other verb
   # given one by the table is not wired.
   if subVerb.len > 0 and verb notin ["observations", "bench", "fleet",
-      "daemon", "stats", "pressure", "vm", "session", "config", "endpoint"]:
+      "daemon", "stats", "pressure", "vm", "session", "config", "endpoint",
+      "leases"]:
     return unwired()
   try:
     case verb
@@ -1815,7 +1835,22 @@ proc runThinApp*(programName: string): int =
       if rest.len == 0 or onlyJson:
         return printStatus(onlyJson)
       return wrongArguments()
-    of "sessions", "leases", "topology", "estimates":
+    of "leases":
+      case subVerb
+      of "release":
+        if rest.len != 1:
+          return wrongArguments()
+        let id =
+          try: parseBiggestUInt(rest[0])
+          except ValueError: return wrongArguments()
+        return runLeaseRelease(uint64(id))
+      of "":
+        if onlyJson:
+          return printInspection(verb)
+        return wrongArguments()
+      else:
+        return unwired()
+    of "sessions", "topology", "estimates":
       # The daemon's inspection JSON for these subjects; `estimates` is
       # its learned estimates per command stats key: memory, the CPU
       # shape, and the learned I/O class with its figures.

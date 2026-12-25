@@ -357,6 +357,56 @@ when defined(linux):
         check request.finishedWithin(GrantBudgetMillis)
         check processAlive(holder.descendant)
 
+    test "an administrator can end it while the cgroup holds a process":
+      var reason = ""
+      let root = delegatedMemoryTestRoot(reason)
+      if root.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        var scene = newScene("rqadmin")
+        defer:
+          scene.cleanup()
+          let left = removeTestRoot(root)
+          check left == ""
+        scene.startDaemon()
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in scene.env: env[key] = value
+        env.del("RUNQUOTA_MEMORY_CAP")
+        env["RUNQUOTA_CGROUP_ROOT"] = root
+        let holder = scene.startHolder(env)
+        defer: discard endProcess(holder.descendant)
+        var id = ""
+        for lease in scene.leasesJson(){"leases"}.getElems():
+          if lease{"label"}.getStr() == Held: id = $lease{"id"}.getInt()
+        prerequisite id.len > 0, "no lease"
+        proc release(scene: RestartScene): tuple[code: int; output: string] =
+          scene.runquota(["leases", "release", id])
+        # Its client is there, and then its child: neither can be cut off.
+        var answer = scene.release()
+        check answer.code == 1
+        check "not supervisor_lost" in answer.output
+        killAndClose(holder.client)
+        prerequisite scene.awaitState(Held, "supervisor_lost"),
+          "the lease did not become supervisor_lost"
+        answer = scene.release()
+        check answer.code == 1
+        check ("process " & $holder.shell) in answer.output
+        check holder.letTheShellExit()
+        let request = scene.second()
+        defer: killAndClose(request)
+        sleep(NotGrantedWindowMillis)
+        check request.running
+        # THE CLAUSE.
+        answer = scene.release()
+        check answer.code == 0
+        check "released; it waited for \"witness\"" in answer.output
+        check request.finishedWithin(GrantBudgetMillis)
+        check processAlive(holder.descendant)
+        answer = scene.release()
+        check answer.code == 1
+        check "there is no lease" in answer.output
+
     test "a cgroup that cannot be read is let go once it is empty":
       # The cgroup above it still says when nothing is left below.
       var reason = ""

@@ -12,6 +12,7 @@ usage:
   runquota status [--json]
   runquota sessions --json
   runquota leases --json
+  runquota leases release LEASE
   runquota topology --json
   runquota estimates --json
   runquota observations --json

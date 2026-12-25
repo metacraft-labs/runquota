@@ -3362,6 +3362,26 @@ proc retireDaemon*(client: var RunQuotaClient; expectedImageDigest = "";
       "invalid DaemonRetirement payload")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
+proc releaseLostLease*(client: var RunQuotaClient;
+                       lease: LeaseId): LostLeaseReleaseMessage =
+  ## Ask the daemon to end a `supervisor_lost` lease that waits for something
+  ## the daemon cannot see an end of (`ReleaseLostLease`). Only a host
+  ## administrator may; the answer says so for anybody else. Raises
+  ## `RunQuotaClientError` when the daemon predates the message.
+  if client.capabilities.protocolMinor < LeaseWitnessMinor:
+    client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the running runquotad (" & client.daemonVersion & ", protocol minor " &
+      $client.capabilities.protocolMinor & ") predates ReleaseLostLease")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  let requestId = client.requestFrame(rqReleaseLostLease,
+    encodeReleaseLostLease(ReleaseLostLeaseMessage(leaseId: lease)))
+  let frame = client.readResponse(requestId)
+  if frame.header.messageKind != rqLostLeaseRelease or
+      not decodeLostLeaseRelease(frame.payload, result):
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "daemon did not answer ReleaseLostLease")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
 proc reloadHostConfig*(client: var RunQuotaClient): HostConfigReloadedMessage =
   ## Ask the daemon to re-read its host budget file and put it in force
   ## (`ReloadHostConfig`). Raises `RunQuotaClientError` with the daemon's

@@ -13,6 +13,7 @@ when defined(linux):
   from std/posix import getuid
 
   import runquota_core
+  import runquota_protocol
   import runquota_ipc
   import runquota_daemon {.all.}
   import runquota_daemon/child_identity
@@ -104,6 +105,41 @@ when defined(linux):
         # THE CLAUSE.
         check claimed.witness.path == ""
         check "runs as another user" in claimed.witnessProblem
+
+    test "only an administrator ends a lost lease":
+      # Not its owner either: this is a decision about the host's budget.
+      let gone = own + 1'u64 shl 40
+      for (state, child, stamp, user, outcome) in [
+          (leaseStateSupervisorLost, gone, 1'u64, uint64(getuid()),
+            lostLeaseReleased),
+          (leaseStateSupervisorLost, gone, 1'u64, 0'u64, lostLeaseReleased),
+          (leaseStateSupervisorLost, gone, 1'u64, uint64(getuid()) + 1,
+            lostLeaseNotPermitted),
+          (leaseStateRunning, gone, 1'u64, uint64(getuid()),
+            lostLeaseStillHeld),
+          (leaseStateSupervisorLost, own, processStartStamp(own),
+            uint64(getuid()), lostLeaseChildRuns),
+          # Never stamped: the pid may be anybody's by now.
+          (leaseStateSupervisorLost, own, 0'u64, uint64(getuid()),
+            lostLeaseReleased)]:
+        checkpoint $outcome & " for " & $user & " in " & $state
+        var daemon = testDaemon()
+        var lease = ownLease(1)
+        lease.state = state
+        lease.childProcessId = child
+        lease.childStartStamp = stamp
+        lease.peer.userId = uint64(getuid()) + 1
+        daemon.leases[1] = lease
+        let asker = PeerIdentity(kind: peerIdentityProcess, processId: own,
+          userId: user)
+        check daemon.releaseLostLease(asker, 1).outcome == outcome
+        check daemon.leases.hasKey(1) == (outcome != lostLeaseReleased)
+        if outcome == lostLeaseReleased:
+          check daemon.releaseLostLease(asker, 1).outcome == lostLeaseUnknown
+        elif outcome == lostLeaseNotPermitted:
+          # And nothing about the lease, not even that it is there.
+          check daemon.releaseLostLease(asker, 1) ==
+            daemon.releaseLostLease(asker, 99)
 
     test "another user's lease neither loses nor blocks a witness":
       let path = cgroupOf(readFile("/proc/self/cgroup"))

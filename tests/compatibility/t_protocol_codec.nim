@@ -465,6 +465,33 @@ suite "RQSP protocol and codec":
     check messageKindFromWire(37'u16, kind) and kind == rqRetireDaemon
     check messageKindFromWire(38'u16, kind) and kind == rqDaemonRetirement
 
+suite "the release of a lost lease (LeaseWitnessMinor)":
+  test "both messages come back as they went, on their own kinds":
+    var kind: RqspMessageKind
+    check messageKindFromWire(72'u16, kind) and kind == rqReleaseLostLease
+    check messageKindFromWire(73'u16, kind) and kind == rqLostLeaseRelease
+    let request = ReleaseLostLeaseMessage(leaseId: leaseId(0x0102030405'u64))
+    var asked: ReleaseLostLeaseMessage
+    check decodeReleaseLostLease(encodeReleaseLostLease(request), asked)
+    check asked.leaseId.value == request.leaseId.value
+    check not decodeReleaseLostLease(encodeReleaseLostLease(request) & "x",
+      asked)
+    check not decodeReleaseLostLease("1234567", asked)
+    for outcome in LostLeaseReleaseOutcome:
+      let answer = LostLeaseReleaseMessage(outcome: outcome, detail: "why")
+      var read: LostLeaseReleaseMessage
+      check decodeLostLeaseRelease(encodeLostLeaseRelease(answer), read)
+      check read == answer
+
+  test "an outcome this build does not know is no release":
+    var wire = encodeLostLeaseRelease(LostLeaseReleaseMessage(detail: "x"))
+    wire[0] = char(ord(high(LostLeaseReleaseOutcome)) + 1)
+    var read: LostLeaseReleaseMessage
+    check not decodeLostLeaseRelease(wire, read)
+    check not decodeLostLeaseRelease("", read)
+    check not decodeLostLeaseRelease(encodeLostLeaseRelease(
+      LostLeaseReleaseMessage(detail: "x")) & "y", read)
+
 suite "the I/O choice in the width flags (IoMinor)":
   # Bits 2-3 of the width block's flags: who chose the I/O class. A
   # declared class rides in `resources.ioClass` (charged); a learned one
