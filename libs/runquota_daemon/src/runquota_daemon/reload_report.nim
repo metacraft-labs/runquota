@@ -3,7 +3,7 @@
 ## `HostConfigReloaded` answer. One proc, so the log and the CLI say the same
 ## thing about the same reload.
 
-import std/strutils
+import std/[os, strutils]
 
 import runquota_protocol
 import ./host_config
@@ -19,6 +19,10 @@ proc reloadReport*(answer: HostConfigReloadedMessage): string =
       parts.add(pool.name & "=" & $pool.units)
     result.add(", pools " & parts.join(" "))
   result.add("; from " & (if answer.sourcePath.len > 0: answer.sourcePath
+    elif fileExists(answer.configPath):
+      "the built-in defaults (the host file " & answer.configPath &
+        " is ignored: another account could have changed it or a folder " &
+        "on its path; `runquota config show` says which)"
     else: "the built-in defaults (no " & answer.configPath & ")"))
   if answer.pinnedByFlags.len > 0:
     result.add("; pinned by runquotad flags, so the file's value is not " &

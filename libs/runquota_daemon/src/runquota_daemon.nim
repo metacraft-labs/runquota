@@ -9928,6 +9928,7 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
         next.cpuShareGroups.hasKey(group):
       next.cpuShareGroups[group] = cpuShareGroup(group, next.cpuSlots)
   next.hostConfigSource = host.sourcePath
+  next.hostConfigIgnored = host.ignoredReason
   # THE CLASS SOCKETS LAST, because they are the one part of a reload with
   # an effect outside this process: every check above has passed, so a
   # refusal here is the only way the reload can still fail, and it leaves
@@ -12054,9 +12055,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         encodeStatus(daemon.status()))
   of rqReloadHostConfig:
     # NO AUTHORISATION BEYOND THE CONNECTION, on purpose: the request names
-    # no values. The daemon re-reads the one file it was started with, which
-    # only the host's administrators can write, so the worst a client can do
-    # is make the daemon enforce what the operator wrote down.
+    # no values. The daemon re-reads the one file it was started with, and
+    # reads it only when no account but an administrator or its own could
+    # have changed it (`host_file_trust`), so the worst a client can do is
+    # make the daemon enforce what the operator wrote down.
     if frame.payload.len != 0:
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "ReloadHostConfig carries no payload"))
@@ -12065,6 +12067,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       let answer = daemon.reloadHostConfig(ownerKeyOf(context.peer))
       try:
         echo "runquotad: host configuration reloaded: " & reloadReport(answer)
+        if daemon.config.hostConfigIgnored.len > 0:
+          echo "runquotad: " & daemon.config.hostConfigIgnored
+        if earlierHostConfigNotice().len > 0:
+          echo "runquotad: " & earlierHostConfigNotice()
       except CatchableError:
         discard
       connection.sendResponse(rqHostConfigReloaded, frame.header.requestId,
@@ -15010,7 +15016,17 @@ proc serve*(config: DaemonConfig): int =
        $config.socketActivation.fd & ")" else: "") &
     classSocketReport() & "; " &
     statsPublisherReport(sharedDaemon.daemon.statsPublisher) & "; " &
-    sharedDaemon.daemon.leaseFileReport()
+    sharedDaemon.daemon.leaseFileReport() &
+    # An ignored host file is a degradation too: said on this line.
+    (if config.hostConfigIgnored.len > 0:
+      "; HOST FILE IGNORED: " & config.hostConfigIgnored.replace("\n", " ")
+    elif config.hostConfigSource.len == 0:
+      "; no host file at " & config.hostConfigPath & ": built-in defaults"
+    else: "") &
+    # Said whether the host file is read, ignored or missing.
+    (if earlierHostConfigNotice().len > 0:
+      "; " & earlierHostConfigNotice()
+    else: "")
   # The report is the "clear report" half of degrade-never-fail: a store that will not
   # open says so on stdout and the daemon carries on serving leases.
   #

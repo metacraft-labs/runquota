@@ -253,6 +253,10 @@ type
     hostConfigSource*: string
       ## The file the budget in force was read from; empty when none existed.
       ## Set at start by `runquotad` and by every reload.
+    hostConfigIgnored*: string
+      ## Not empty when the host file existed but was ignored because another
+      ## account could have changed it (`HostConfig.ignoredReason`): the
+      ## budget in force is the built-in one. Set with `hostConfigSource`.
     retentionMaxDeferredSweeps*: int
       ## How many consecutive sweeps a live lease may defer before one
       ## runs anyway. A prune competes for the disk the work runs on, so

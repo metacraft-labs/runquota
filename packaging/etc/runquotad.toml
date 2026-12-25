@@ -1,6 +1,12 @@
 # RunQuota host budget. One file per host: every workspace and every user on
 # this machine shares the one runquotad that reads it.
 #
+# It is read from /etc/runquota/runquotad.toml, and on Windows from
+# <Program Files>\runquota\etc\runquotad.toml. On Windows this file is an
+# example beside it: an administrator copies it to that name to use it. Only
+# an administrator may be able to change the file and the folders on its
+# path, or it is ignored.
+#
 # Every key is optional; an absent key keeps the built-in default. A runquotad
 # flag (--memory-bytes, --cpu-milli, --pool) overrides the file for that launch.
 # Change it with `runquota config set KEY VALUE` (or `unset KEY`), which checks

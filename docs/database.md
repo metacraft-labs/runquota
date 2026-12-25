@@ -826,11 +826,11 @@ the command below gives, minus the operator's own account, which the service
 (SYSTEM or Administrators), which the check accepts, and it is `Permanent`:
 an uninstall leaves it and its contents. `tests/unit/t_host_state_directory_rules`
 applies that SDDL to a real directory and asserts the daemon's check accepts
-it. The MSI also seeds the host budget file there, once; see "The host budget
-file" below. The authoring is unit-tested in reprobuild's
+it. The MSI writes no host budget file, there or anywhere; see "The host
+budget file" below. The authoring is unit-tested in reprobuild's
 `t_packaging_msi_authoring`. A sample package using it was built with the
 pinned WiX 3.14, and its `MsiLockPermissionsEx`, `CreateFolder` and
-`Component` rows were read back (Permanent; NeverOverwrite on the seed).
+`Component` rows were read back (Permanent).
 RunQuota's own x64 and ARM64 MSI packages were built and qualified in release
 rehearsal `37142894685` at `3138d5a`: actual tables, ICE validation,
 administrative extraction and exact template bytes pass. This does not yet
@@ -872,17 +872,22 @@ before the daemon starts.
 
 ### The host budget file
 
-The daemon's budget is read from `runquotad.toml`. On Windows it lives in the
-state directory above; on POSIX it is configuration, not state, and lives in
-`/etc`:
+The daemon's budget is read from `runquotad.toml`. It is configuration, not
+state: on POSIX it lives in `/etc/runquota`, and on Windows in
+`<Program Files>\runquota\etc`, never in the state directory, which a daemon's
+account must be able to write.
+A file that an account other than an administrator could change is ignored
+(see the daemon guide, "The host file"):
 
 | Platform | File | Directory owner, mode | Provisioned by |
 |----------|------|-----------------------|----------------|
-| Windows | `C:\ProgramData\runquota\runquotad.toml` | the state directory's DACL, inherited | the MSI: seeded once, `NeverOverwrite`, `Permanent` |
+| Windows | `<Program Files>\runquota\etc\runquotad.toml` | Program Files' rights: administrators write, users read | the MSI makes the folder with the example; an administrator writes the file |
+| Windows, earlier | `C:\ProgramData\runquota\runquotad.toml` | | NOT READ; the daemon and `runquota config show` say where the file belongs |
 | Linux | `/etc/runquota/runquotad.toml` | `root`, `0755`; file `0644` | the deb/rpm/Arch package, as a conffile / `%config(noreplace)`; the NixOS module (`hostConfig`, or an empty directory) |
 | macOS | `/etc/runquota/runquotad.toml` | `root:wheel`, `0755` | the nix-darwin module |
 
-The seeded file is `packaging/etc/runquotad.toml`, byte for byte the daemon's
+The file the POSIX packages seed, and the MSI's `runquotad.toml.example`,
+is `packaging/etc/runquotad.toml`, byte for byte the daemon's
 `HostConfigTemplate`, with every key commented out: installing it changes no
 budget. The daemon reads the file and never writes or creates it. `runquota
 config set` writes it -- atomically, validated by the daemon's reader, never

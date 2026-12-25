@@ -50,6 +50,7 @@ proc hostStateDir(root: string): string =
 
 type DaemonHandle = object
   process: Process
+  startup: seq[string]
 
 proc startDaemon(socketPath, hostConfig, stateDir: string;
                  extraArgs: openArray[string] = []): DaemonHandle =
@@ -73,14 +74,15 @@ proc startDaemon(socketPath, hostConfig, stateDir: string;
       if endpointIsBound(socketPath): break
       sleep(25)
     doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
-    discard readRequiredStartupLines(process, 3, "t_runquota_config_reload")
+    let startup = readRequiredStartupLines(process, 3,
+      "t_runquota_config_reload")
     started = true
+    return DaemonHandle(process: process, startup: startup)
   finally:
     if not started:
       process.kill()
       discard process.waitForExit(5000)
       process.close()
-  DaemonHandle(process: process)
 
 proc stop(handle: var DaemonHandle) =
   if handle.process.running:
@@ -337,6 +339,44 @@ suite "runquota config and a running daemon":
     session.closeSession()
     check "pools.compile" notin runCli("config", "show", "--file",
       file).output
+
+  when defined(posix):
+    # A mode others may write is a POSIX notion; Windows' rule is a DACL's.
+    test "a host file others may write is ignored, said, and not written":
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      let root = scratchRoot("writable")
+      defer: removeScratchRoot(root)
+      var endpointPolicy5: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy5)
+      let socket = rendezvousDir(root, endpointPolicy5) / "d.sock"
+      let state = hostStateDir(root)
+      putEnv("RUNQUOTA_SOCKET", socket)
+      let file = root / "open.toml"
+      writeFile(file, "schema = \"runquota.host-config.v1\"\n\n[machine]\n" &
+        "cpu_milli = 1234\n")
+      setFilePermissions(file, {fpUserRead, fpUserWrite, fpGroupRead,
+        fpGroupWrite, fpOthersRead, fpOthersWrite})
+      var daemon = startDaemon(socket, file, state)
+      defer: daemon.stop()
+      check ("HOST FILE IGNORED: " & file & " is ignored and the built-in " &
+        "defaults are used: " & file & " may be changed by its group or " &
+        "others") in daemon.startup[0]
+      let reload = runCli("config", "reload")
+      check reload.code == 0
+      check "cpu_milli = 1234" notin reload.output
+      check (file & " is ignored") in reload.output
+      let edit = runCli("config", "set", "machine.cpu_milli", "2000",
+        "--file", file)
+      check edit.code == 1
+      check "nothing written" in edit.output
+      check "cpu_milli = 1234" in readFile(file)
+      # The same file, once only its owner may write it, is read.
+      setFilePermissions(file, {fpUserRead, fpUserWrite, fpGroupRead,
+        fpOthersRead})
+      let again = runCli("config", "reload")
+      check again.code == 0
+      check "cpu_milli = 1234" in again.output
 
   test "a file the daemon does not read is reported as not in force":
     let privateOwner = bindPrivateBrokerOwnerToCaller()

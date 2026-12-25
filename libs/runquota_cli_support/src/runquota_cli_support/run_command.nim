@@ -571,8 +571,10 @@ proc launcherMemoryCapSetting*(): Option[MemoryCapMode] =
   result = enforcementMemoryCapSetting(problem)
   if problem.len > 0 and not hostFileProblemSaid:
     hostFileProblemSaid = true
-    stderr.writeLine("runquota: warning: cannot read " & hostConfigPath &
-      " (" & problem & "); the memory cap is at its default (" &
+    stderr.writeLine("runquota: warning: " & (
+      if " is ignored and the built-in defaults are used: " in problem: problem
+      else: "cannot read " & hostConfigPath & " (" & problem & ")") &
+      "; the memory cap is at its default (" &
       $defaultMemoryCapMode() & " on this OS, narrowed for each launch)")
 
 proc launcherMemoryCapMode*(explicitStatsKey: bool;

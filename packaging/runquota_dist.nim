@@ -101,29 +101,44 @@ const
     ## Generated once and pasted, like `RunQuotaUpgradeCode`, and for the
     ## same reason it must never change.
 
+  WindowsConfigSubdir* = "etc"
+    ## The folder of the Windows host file below the install folder:
+    ## `<Program Files>\runquota\etc\runquotad.toml` (`hostConfigPath`).
+    ## A configuration component on Windows installs at `<prefix>\etc`, so
+    ## the MSI makes this folder when it installs the example into it, with
+    ## Program Files' rights: only administrators may create or change
+    ## anything there. Windows Installer removes only the files of its own
+    ## components, and a folder it made only once it is empty, so neither an
+    ## uninstall nor an upgrade touches an administrator's `runquotad.toml`.
+
   FleetShipTaskScriptPath* = "packaging/windows/runquota-fleet-ship-task.ps1"
     ## The Windows counterpart of the Nix modules' shipper timer: run once
     ## by an administrator (infra on the Windows CI hosts, home-switch.ps1
     ## on developer machines) to register the scheduled task.
   HostConfigFileName* = "runquotad.toml"
+  HostConfigExampleName* = "runquotad.toml.example"
+    ## On Windows the template is installed under this name in
+    ## `<install folder>\etc` (`WindowsConfigSubdir`), never as a settings
+    ## file: see `runQuotaConfigurationComponents`.
   HostConfigTemplatePath* = "etc/runquotad.toml"
-    ## The host budget file every package seeds, project-relative. Its
+    ## The host budget file the POSIX packages seed and the MSI installs as
+    ## an example, project-relative. Its
     ## bytes are `HostConfigTemplate` in `runquota_daemon/host_config`
     ## (`tests/unit/t_packaging_contract` refuses a drift): every key
     ## commented out, so installing it changes no budget -- the daemon's
     ## built-in default is 75% of physical memory -- and the operator
     ## finds the file, and what it can say, where the daemon reads it.
     ##
-    ## Seeded ONCE on every format: an MSI seed is `NeverOverwrite` and
-    ## `Permanent`, and the POSIX packages ship it as a conffile /
-    ## `%config(noreplace)` at `/etc/runquota/runquotad.toml`. After the
-    ## first install it is the operator's file, written with `runquota
-    ## config set`.
+    ## The POSIX packages ship it as a conffile / `%config(noreplace)` at
+    ## `/etc/runquota/runquotad.toml`; after the first install it is the
+    ## operator's file, written with `runquota config set`. The MSI installs
+    ## it only as `runquotad.toml.example` and writes no settings file.
 
 proc runQuotaConfigurationComponents*(targetOs: TargetOs): seq[DistComponent] =
   ## POSIX packages seed the host budget through their conffile mechanism.
-  ## Windows seeds it through the host directory below, outside Program Files.
-  ## Windows also ships the fleet shipper's scheduled-task script
+  ## Windows writes no settings file: it installs the template as an example
+  ## in the folder the host file belongs in (`WindowsConfigSubdir`). Windows
+  ## also ships the fleet shipper's scheduled-task script
   ## (`FleetShipTaskScriptPath`), the install step a host that ships runs.
   if targetOs != toWindows:
     result.add(component(crConfigFile, HostConfigTemplatePath,
@@ -132,6 +147,11 @@ proc runQuotaConfigurationComponents*(targetOs: TargetOs): seq[DistComponent] =
     # A data file installs under `share/<package name>`, so no subdir: the
     # release stages it at `share/runquota/` (scripts/release/build.ps1).
     result.add(component(crDataFile, FleetShipTaskScriptPath))
+    # The host file as an EXAMPLE, in the folder the real one belongs in:
+    # an installer that wrote a real one could not tell an administrator's
+    # file from its own.
+    result.add(component(crConfigFile, HostConfigTemplatePath,
+      installName = HostConfigExampleName))
 
 func runQuotaHostDirectories*(targetOs: TargetOs): seq[HostDirectory] =
   ## What the installer provisions outside the prefix. Windows only: the
@@ -144,8 +164,12 @@ func runQuotaHostDirectories*(targetOs: TargetOs): seq[HostDirectory] =
       path: WindowsStateDir,
       windowsSddl: WindowsStateDirSddl,
       windowsComponentGuid: WindowsStateDirComponentGuid,
-      seedFiles: @[HostSeedFile(name: HostConfigFileName,
-        buildPath: HostConfigTemplatePath)])]
+      # NO SEED: the installer writes no settings file here. Earlier MSIs
+      # seeded `runquotad.toml` here as a
+      # `Permanent`, `NeverOverwrite` component; Windows Installer leaves a
+      # permanent component's file in place on uninstall, a major upgrade's
+      # included, so dropping the component keeps an existing file as it is.
+      seedFiles: @[])]
 
 func runQuotaStateDir*(targetOs: TargetOs): string =
   ## The daemon's state root FOR THE TARGET. A per-target value rather
@@ -193,8 +217,9 @@ proc runQuotaDaemonService*(targetOs: TargetOs): ServiceDef =
   ## machine's build capacity against a budget nobody chose, on the first
   ## reboot after installation. Installing the software and handing it
   ## authority over a machine are two decisions, and the package makes
-  ## only the first. The seeded `runquotad.toml` (`HostConfigTemplatePath`)
-  ## and `runquota config set` are where the operator makes the second.
+  ## only the first. The host file (`HostConfigTemplatePath`: seeded on POSIX,
+  ## an example on Windows) and `runquota config set` are where the
+  ## operator makes the second.
   ##
   ## ## `execArgs` IS EMPTY, deliberately
   ##

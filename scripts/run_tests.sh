@@ -20,6 +20,10 @@
 #     Every other command in this script still aborts on error as before.
 #
 set -euo pipefail
+# Files and folders the tests make are only their own account's: a host file
+# its group may write is ignored by every reader (host_file_trust), and a
+# umask of 0002 would make every fixture's file group-writable.
+umask 022
 
 # macOS limits Unix-domain socket paths to 104 bytes. Nix can extend the
 # inherited /var/folders TMPDIR enough that a fixture's directory and socket

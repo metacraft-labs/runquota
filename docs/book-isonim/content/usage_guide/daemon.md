@@ -47,7 +47,7 @@ whichever shell started it. `runquotad` reads it at start from:
 
 | OS | Path |
 |---|---|
-| Windows | `C:\ProgramData\runquota\runquotad.toml` |
+| Windows | `<Program Files>\runquota\etc\runquotad.toml` (Program Files from the system, never from an environment variable) |
 | Linux, macOS | `/etc/runquota/runquotad.toml` |
 
 ```toml
@@ -65,6 +65,78 @@ fetch   = 2
 Every key is optional; an absent one keeps the built-in default: **75% of
 physical memory** and one core (`1000` milli-CPU) per logical processor. A
 flag given on the command line overrides the file for that launch.
+
+**Only an administrator may be able to change the file.** The file sets the
+budget, the enforcement and the fleet hub of every daemon and client that
+reads it, so a file another account could change is ignored: the built-in
+defaults apply, and the reader says so in one line (`runquotad` on its
+listening line at start and on every reload, `runquota config show`,
+`runquota run`, the fleet commands). `runquota config set` refuses to write
+into such a file. To use such a file again, REPLACE it: an administrator
+writes a new file IN THE SAME FOLDER and renames it over the old one
+(`runquota config set` writes this way). A file written elsewhere and moved
+in keeps the rights it was given there. Changing the rights of the file that
+is there is not enough: a program that opened it for writing before keeps
+that access. On Windows a file an administrator makes there is, on client
+editions, owned by that administrator's own account, and Program Files'
+inherited CREATOR OWNER entry gives the account that made it full control;
+neither is one of those below. `runquota config set` makes the file with
+its own rights. A file made another way is given them by hand:
+
+```bat
+icacls <file> /reset
+icacls <file> /setowner *S-1-5-32-544
+icacls <file> /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *S-1-5-32-545:R
+```
+
+(`/reset` drops entries it brought from elsewhere; then owner
+Administrators; full control for SYSTEM and Administrators, read for Users;
+nothing inherited). Otherwise the file is ignored, and the line says
+which account may change it. Administrators are root, or on Windows SYSTEM,
+Administrators and TrustedInstaller. A file named on the reader's own
+command line (`runquotad --host-config`, `runquota config --file`) may also
+be its own account's: that account chose it, and gains nothing from a file
+it could have written itself. Every other rule is the same. So a daemon
+started as a CI account with its own `--host-config` reads a file that the
+jobs of that account could change: they could already start that account's
+daemon with any flags.
+
+- **Linux and macOS.** The path is followed one name at a time, through
+  every link, so the folder of each link and every folder of the final file
+  are judged. The file must be a regular file owned by an administrator and
+  not writable by its group or by others. Every folder and every link must
+  be an administrator's, and no folder may be writable by its group or by
+  others unless it is sticky and owned by root: that is the Nix store
+  (`/nix/store`, `1775`), which a Nix-managed `/etc/runquota/runquotad.toml`
+  links into. In a sticky folder nobody can replace an entry they do not
+  own, and every entry on the path must be an administrator's.
+- **Windows.** The file and every folder above it must each be owned by
+  an administrator, none may be a junction or a symbolic link, and no DACL
+  may grant another principal a right that changes it -- write, append,
+  delete, change the DACL or the owner, add or delete an entry -- whether
+  the grant applies to it or only to what is created below it. The drive
+  root is not judged: on a stock installation it lets every user create a
+  folder, but not replace or rename one an administrator made. The file is
+  below Program Files, where only administrators may create anything, and
+  not in the state folder `C:\ProgramData\runquota`, which a daemon's
+  account must be able to write; a file left there by an earlier version is
+  not read, and the daemon's listening line and `runquota config show` say
+  so. The reader opens the file once, judges that open file, and reads it.
+  The path is fixed: Program Files comes from the system, never from an
+  environment variable, and an install into another folder does not move
+  the file (it moves only the example). RunQuota on Windows is 64-bit only, so the daemon, the CLI and
+  the MSI name the same Program Files folder.
+
+**Upgrading on Windows from a version that read
+`C:\ProgramData\runquota\runquotad.toml`.** That file is no longer read, and
+it is not copied anywhere: after the upgrade the daemon runs on the built-in
+defaults until an administrator puts the settings in
+`<Program Files>\runquota\etc\runquotad.toml`. The daemon's listening line,
+every reload, and `runquota config show` say so while the earlier file is
+there.
+
+A missing file is not refused: it is the empty file, every key at its
+default.
 
 An amount of memory (`memory_bytes`, `floor_bytes` and a class's
 `memory-bytes`) is a number of bytes, or a [size](/usage_guide/cli#sizes) in

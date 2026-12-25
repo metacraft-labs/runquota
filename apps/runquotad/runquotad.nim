@@ -605,6 +605,7 @@ when isMainModule:
     let host = readHostConfig(config.hostConfigPath)
     config.resolveBudget(host)
     config.hostConfigSource = host.sourcePath
+    config.hostConfigIgnored = host.ignoredReason
   except HostConfigError as err:
     echo "runquotad: " & err.msg
     quit 2

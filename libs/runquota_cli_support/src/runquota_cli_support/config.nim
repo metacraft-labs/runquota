@@ -1,6 +1,6 @@
 ## `runquota config`: read, change and reload the host budget file.
 ##
-## The file is `hostConfigPath` (`C:\ProgramData\runquota\runquotad.toml`,
+## The file is `hostConfigPath` (`<Program Files>\runquota\etc\runquotad.toml`,
 ## `/etc/runquota/runquotad.toml`); its shape and precedence are documented
 ## in `docs/book-isonim/content/usage_guide/daemon.md`, "Configuring the
 ## budget". This verb is one of the file's writers, beside the installers and
@@ -25,6 +25,7 @@ import runquota_client
 import runquota_core
 from runquota_ipc import defaultEndpoint
 import runquota_daemon/host_config
+import runquota_daemon/host_file_trust
 import runquota_daemon/cpu_pressure
 import runquota_daemon/host_load
 import runquota_daemon/host_memory
@@ -62,7 +63,8 @@ type
 proc parseConfigOptions(args: seq[string]; options: var ConfigOptions): bool =
   if args.len == 0:
     return false
-  options = ConfigOptions(verb: args[0], file: hostConfigPath, reload: true)
+  options = ConfigOptions(verb: args[0], file: hostConfigPath,
+    reload: true)
   var positional: seq[string] = @[]
   var i = 1
   while i < args.len:
@@ -111,7 +113,11 @@ proc showFile(path: string): int =
     return 1
   let physical = hostPhysicalMemoryBytes(memoryProcRootFromEnvironment())
   let defaultMemory = defaultMemoryBudgetBytes(physical)
-  if host.sourcePath.len == 0:
+  if earlierHostConfigNotice().len > 0:
+    echo "  " & earlierHostConfigNotice()
+  if host.ignoredReason.len > 0:
+    echo "  " & host.ignoredReason
+  elif host.sourcePath.len == 0:
     echo "  (no file: every key is its built-in default)"
   echo "  machine.memory_bytes = " & (
     if host.memoryBytes.isSome: describeValue(host.memoryBytes.get, true)
@@ -298,6 +304,15 @@ proc runConfig*(args: seq[string]): int =
       return 1
     var changed = false
     try:
+      # A file another account could change is ignored by every reader, so
+      # an edit of it would say "wrote" and change nothing: refused, with why.
+      if fileExists(options.file):
+        let refusal = hostFileRefusal(options.file,
+          readerNamedIt = not isHostsOwnConfigPath(options.file))
+        if refusal.len > 0:
+          echo "runquota config " & options.verb & ": " &
+            ignoredHostFileText(options.file, refusal) & "; nothing written"
+          return 1
       var text: string
       try:
         text = editHostConfig(options.file, options.key, options.value,
@@ -322,6 +337,14 @@ proc runConfig*(args: seq[string]): int =
           echo "runquota config " & options.verb & ": " & err.msg
           return 1
         echo "wrote " & options.file
+        # A file written into a folder another account may change is still
+        # ignored by every reader: said, and a failure.
+        let after = hostFileRefusal(options.file,
+          readerNamedIt = not isHostsOwnConfigPath(options.file))
+        if after.len > 0:
+          echo "runquota config " & options.verb & ": " &
+            ignoredHostFileText(options.file, after)
+          return 1
     finally:
       lock.release()
     if options.reload and changed:

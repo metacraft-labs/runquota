@@ -13,6 +13,11 @@ Copy-Item LICENSE $ReleaseStage
 # the MSI carries it; the MSI's own table check requires it.
 New-Item -ItemType Directory -Force "$ReleaseStage/share/runquota" | Out-Null
 Copy-Item packaging/windows/runquota-fleet-ship-task.ps1 "$ReleaseStage/share/runquota/"
+# The host file as an EXAMPLE only, in the folder the real one belongs in
+# (packaging/runquota_dist.nim, WindowsConfigSubdir, HostConfigExampleName):
+# no installer writes a settings file.
+New-Item -ItemType Directory -Force "$ReleaseStage/etc" | Out-Null
+Copy-Item packaging/etc/runquotad.toml "$ReleaseStage/etc/runquotad.toml.example"
 # The package renderers come from the Reprobuild that pins/reprobuild.json
 # names, read at the metacraft-github-actions revision flake.lock records:
 # the same source flake.nix's RELEASE_PACKAGING_SRC is.

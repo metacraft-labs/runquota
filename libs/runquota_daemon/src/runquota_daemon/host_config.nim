@@ -37,6 +37,7 @@ import runquota_core/memory_cap
 import ./cpu_pressure
 import ./io_pressure
 import ./host_load
+import ./host_file_trust
 
 when defined(posix):
   import std/posix
@@ -50,19 +51,70 @@ when defined(posix):
 # mode and factor bounds, and `runquota_core/byte_sizes`, for the sizes
 # (neither imports anything at all).
 
+when defined(windows):
+  # ONE BITNESS. A 32-bit program is given "Program Files (x86)" by the same
+  # call, and would read another file than the 64-bit MSI's daemon and CLI
+  # (`ProgramFiles64Folder`): so only 64-bit Windows builds exist.
+  static:
+    doAssert sizeof(pointer) == 8,
+      "runquota on Windows is 64-bit only: the host file is below the " &
+      "64-bit Program Files folder"
+  type KnownFolderId = object
+    d1: uint32
+    d2, d3: uint16
+    d4: array[8, uint8]
+  const FolderIdProgramFiles = KnownFolderId(d1: 0x905e63b6'u32,
+    d2: 0xc1bf'u16, d3: 0x494e'u16,
+    d4: [0xb2'u8, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a])
+  proc shGetKnownFolderPath(id: ptr KnownFolderId; flags: uint32;
+                            token: pointer; path: ptr WideCString): int32 {.
+    stdcall, dynlib: "shell32", importc: "SHGetKnownFolderPath".}
+  proc coTaskMemFree(memory: pointer) {.
+    stdcall, dynlib: "ole32", importc: "CoTaskMemFree".}
+
+  proc programFilesFolder(): string {.gcsafe, raises: [].} =
+    ## The machine's Program Files folder, from the known-folder call and
+    ## NEVER from an environment variable, which the reading process's
+    ## caller sets. `C:\Program Files` when the call fails.
+    var id = FolderIdProgramFiles
+    var text: WideCString = nil
+    if shGetKnownFolderPath(addr id, 0, nil, addr text) == 0 and
+        not text.isNil:
+      result = $text
+    if not text.isNil:
+      coTaskMemFree(cast[pointer](text))
+    if result.len < 3:
+      result = r"C:\Program Files"
+
+  proc windowsHostConfigPath*(): string {.gcsafe, raises: [].} =
+    ## `<Program Files>\runquota\etc\runquotad.toml`: the `etc` folder of
+    ## the MSI's default install folder (`packaging/runquota_dist.nim`).
+    ## Only administrators may create anything below Program Files, so no
+    ## other account can make this folder first. FIXED: an install into
+    ## another folder (the MSI's INSTALLFOLDER) does not move it, and no
+    ## registry value or environment variable does either.
+    programFilesFolder() & r"\runquota\etc\runquotad.toml"
+
+  template hostConfigPath*: string =
+    ## The host file every reader reads.
+    windowsHostConfigPath()
+else:
+  const hostConfigPath* = "/etc/runquota/runquotad.toml"
+    ## The host file every reader reads: beside the `/run/runquota`
+    ## rendezvous, where configuration belongs.
+
 const
   HostConfigSchema* = "runquota.host-config.v1"
 
-  # Spelled as literals, like `hostWideStateDir`, and for the same reason: an
-  # environment reference in a service-visible path is how a directory
-  # literally called `%ProgramData%` gets made. POSIX puts configuration under
-  # `/etc`, beside the `/run/runquota` rendezvous; Windows has no config/state
-  # split, so it shares the host-wide state directory.
-  hostConfigPath* =
+  earlierHostConfigPath* =
     when defined(windows):
       r"C:\ProgramData\runquota\runquotad.toml"
     else:
-      "/etc/runquota/runquotad.toml"
+      ""
+    ## Where Windows hosts kept the file before: in the state folder, which
+    ## a daemon's account must be able to write. NEVER READ; while a file is
+    ## there, the daemon's listening line and `runquota config show` say so
+    ## and where the host file belongs (`earlierHostConfigNotice`).
 
   DefaultMemoryBudgetPercent* = 75'u64
     ## The memory budget of a host whose file sets no `memory_bytes`: this
@@ -151,6 +203,12 @@ const
 
   HostConfigTemplate* = """# RunQuota host budget. One file per host: every workspace and every user on
 # this machine shares the one runquotad that reads it.
+#
+# It is read from /etc/runquota/runquotad.toml, and on Windows from
+# <Program Files>\runquota\etc\runquotad.toml. On Windows this file is an
+# example beside it: an administrator copies it to that name to use it. Only
+# an administrator may be able to change the file and the folders on its
+# path, or it is ignored.
 #
 # Every key is optional; an absent key keeps the built-in default. A runquotad
 # flag (--memory-bytes, --cpu-milli, --pool) overrides the file for that launch.
@@ -351,8 +409,12 @@ type
       ## `[fleet] defer-while-leased`: the shipper waits while a lease is
       ## live (benchmark hosts). Default false.
     sourcePath*: string
-      ## Where it was read from; empty when no file existed. Kept so a denial
-      ## can say whose budget it enforced.
+      ## Where it was read from; empty when no file existed, or when it was
+      ## ignored. Kept so a denial can say whose budget it enforced.
+    ignoredReason*: string
+      ## Not empty when a file existed but another account could have
+      ## changed it (`host_file_trust`): every key is its default, and this
+      ## is the one line a reader prints about it.
 
   HostConfigError* = object of ValueError
 
@@ -1127,19 +1189,48 @@ proc parseHostConfig*(text, path: string;
       "one, and an absent one is its default; to raise warning above " &
       "critical, raise critical first")
 
+proc isHostsOwnConfigPath*(path: string): bool =
+  ## The host's own path, read by every account, as opposed to one a
+  ## reader named itself (`--host-config`, `--file`).
+  path == hostConfigPath
+
+proc earlierHostConfigNoticeFor*(earlierPath, hostPath: string;
+                                  earlierExists: bool): string =
+  ## The notice for a file at the earlier path: its PATH only. The file is
+  ## never opened, parsed or echoed, and nothing copies it to the new
+  ## place: an administrator decides what goes there. Pure.
+  if earlierPath.len == 0 or not earlierExists:
+    return ""
+  earlierPath & " is NOT READ: the host's settings belong in " & hostPath &
+    ", which only an administrator may write; an administrator puts " &
+    "them there"
+
+proc earlierHostConfigNotice*(): string =
+  ## "" unless a file lies at the earlier Windows path; then that it is not
+  ## read and where the host file belongs.
+  earlierHostConfigNoticeFor(earlierHostConfigPath, hostConfigPath,
+    earlierHostConfigPath.len > 0 and fileExists(earlierHostConfigPath))
+
 proc readHostConfig*(path = hostConfigPath;
                      platform = currentHostConfigPlatform()): HostConfig =
-  ## The empty config when the file does not exist.
-  if not fileExists(path):
+  ## The empty config when the file does not exist, and when an account
+  ## other than an administrator could have changed it (then
+  ## `ignoredReason` says so).
+  # Judged and read through ONE open (`readTrustedHostFile`): what is read
+  # is the file that passed, never a name changed after the check.
+  let read = readTrustedHostFile(path,
+    readerNamedIt = not isHostsOwnConfigPath(path))
+  if read.absent:
     result.pools = initOrderedTable[string, uint32]()
     return
-  let text =
-    try:
-      readFile(path)
-    except IOError as err:
-      raise newException(HostConfigError,
-        path & ": cannot read runquota host configuration: " & err.msg)
-  parseHostConfig(text, path, platform)
+  if read.error.len > 0:
+    raise newException(HostConfigError,
+      path & ": cannot read runquota host configuration: " & read.error)
+  if read.refusal.len > 0:
+    result.pools = initOrderedTable[string, uint32]()
+    result.ignoredReason = ignoredHostFileText(path, read.refusal)
+    return
+  parseHostConfig(read.text, path, platform)
 
 const DefaultCgroupsOn* = defined(linux)
   ## `[enforcement] cgroups` when the host file does not set it: on on
@@ -1209,7 +1300,9 @@ proc enforcementMemoryCapSetting*(problem: var string;
   ## the file names is the host's choice.
   problem = ""
   try:
-    readHostConfig(path).enforcementMemoryCap
+    let host = readHostConfig(path)
+    problem = host.ignoredReason
+    host.enforcementMemoryCap
   except CatchableError as failure:
     problem = failure.msg
     none(MemoryCapMode)

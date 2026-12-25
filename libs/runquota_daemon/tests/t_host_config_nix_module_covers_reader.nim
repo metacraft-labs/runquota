@@ -79,7 +79,8 @@ when defined(posix):
       # `nix/host-config.nix` has no option that renders it.
       var missing: seq[string] = @[]
       for name, value in fieldPairs(cfg):
-        when name == "sourcePath":
+        when name == "sourcePath" or name == "ignoredReason":
+          # Facts about the reading, not settings a module renders.
           discard
         else:
           let problem = unsetProblem(name, value)

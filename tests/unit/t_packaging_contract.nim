@@ -122,6 +122,35 @@ suite "packaging contract":
     doAssert quotedValueAfter(distText, "WindowsStateDir* =",
       "the package's Windows state directory") == windowsArm,
       "the package and the daemon disagree about C:\\ProgramData\\runquota"
+    # The Windows host file's folder: the package makes it at
+    # `<Program Files>\<package>\<WindowsConfigSubdir>`, and the daemon reads
+    # `hostConfigPath` there, the Program Files part from the known-folder
+    # call alone.
+    let configText = readSource(
+      "libs/runquota_daemon/src/runquota_daemon/host_config.nim")
+    let packageName = quotedValueAfter(distText, "RunQuotaPackageName* =",
+      "the package name")
+    let tail = "\\" & packageName & "\\" & quotedValueAfter(distText,
+      "WindowsConfigSubdir* =", "the host file's folder") & "\\" &
+      quotedValueAfter(distText, "HostConfigFileName* =", "the host file name")
+    doAssert ("programFilesFolder() & r\"" & tail & "\"") in configText,
+      "the package and the daemon disagree about the Windows host file"
+    # The folder comes from the known-folder call alone: the body may call
+    # nothing that reads the environment, under any of its names.
+    let first = configText.find("proc programFilesFolder")
+    let last = configText.find("proc windowsHostConfigPath")
+    doAssert first >= 0 and last > first, "programFilesFolder is not found"
+    var body = ""
+    for line in configText[first ..< last].splitLines:
+      if not line.strip.startsWith("#"):
+        body.add(line.toLowerAscii & "\n")
+    doAssert "shgetknownfolderpath(" in body and "folderidprogramfiles" in body,
+      "the Windows host file's folder must come from SHGetKnownFolderPath"
+    for word in ["env", "expandenvironmentstrings", "programw6432",
+        "programfiles%", "$programfiles"]:
+      doAssert word notin body,
+        "the Windows host file's folder must not come from the environment (" &
+        word & ")"
     doAssert quotedValueAfter(distText, "DarwinStateDir* =",
       "the package's macOS state directory") == darwinArm,
       "the package and the daemon disagree about the macOS state directory"
@@ -223,6 +252,16 @@ suite "packaging contract":
       "dist.components.add(runQuotaConfigurationComponents(targetOs))" in
         readSource("packaging/release_metadata.nim"),
       "the POSIX packages no longer ship /etc/runquota/runquotad.toml"
+    # No installer writes a settings file into a host folder: the Windows
+    # template is an example beside the program.
+    doAssert "seedFiles: @[HostSeedFile" notin distText,
+      "a host folder seeds a settings file again"
+    doAssert "component(crConfigFile, HostConfigTemplatePath,\n      installName = HostConfigExampleName)" in
+      distText, "the Windows example host file is no longer installed"
+    doAssert "runquota-config" notin distText,
+      "a host-file folder below ProgramData again"
+    doAssert quotedValueAfter(distText, "HostConfigExampleName* =",
+      "the example's name") == "runquotad.toml.example"
     let guid = quotedValueAfter(distText, "WindowsStateDirComponentGuid* =",
       "the host directory's component GUID")
     doAssert guid.len == 38 and guid[0] == '{' and guid[^1] == '}',

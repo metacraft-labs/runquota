@@ -59,7 +59,11 @@ proc fleetHub*(hub: var string; error: var string): bool =
   hub = getEnv(fleetHubEnv)
   if hub.len == 0:
     try:
-      hub = readHostConfig().fleetHub
+      let host = readHostConfig()
+      if host.ignoredReason.len > 0:
+        error = "no fleet hub is configured: " & host.ignoredReason
+        return false
+      hub = host.fleetHub
     except CatchableError as e:
       error = "the host configuration could not be read: " & e.msg
       return false

@@ -137,7 +137,7 @@ The daemon's budget lives in one file per host (see
 
 | OS | File | Created by |
 |---|---|---|
-| Windows | `C:\ProgramData\runquota\runquotad.toml` | the MSI, once (never overwritten, never removed) |
+| Windows | `<Program Files>\runquota\etc\runquotad.toml` (Program Files from the system, never from an environment variable) | installed to its default folder, the MSI makes the folder, with Program Files' rights, when it installs the example `runquotad.toml.example` there; installed to another folder, it puts the example in that folder's `etc` and the host's folder is made by hand (below). No installer writes a settings file, and neither an uninstall nor an upgrade removes one |
 | Linux | `/etc/runquota/runquotad.toml` | the deb/rpm/Arch package, as a conffile; `/etc/runquota` is root-owned `0755` |
 | macOS, NixOS | `/etc/runquota/runquotad.toml` | the Nix module, from `services.runquotad.hostConfig` |
 
@@ -146,6 +146,26 @@ changes no budget; the daemon's default is 75% of physical memory. Change it
 with `runquota config set` (elevated on Windows, root elsewhere), which never
 creates the directory: a host without it is unprovisioned, and the verb says
 so.
+
+**Only an administrator may be able to change the file and every folder on
+its path**; otherwise every reader ignores it and keeps the built-in defaults
+(see [Running the daemon](/usage_guide/daemon#the-host-file)). On Windows
+that is why the file is below Program Files, where only administrators may
+create anything, and not in the state folder `C:\ProgramData\runquota`,
+which a daemon's account must be able to write. A file left there by an
+earlier version is not read; the daemon and `runquota config show` say so.
+On a host that got RunQuota another way, or whose MSI went to another
+folder, an administrator makes the folder from an elevated `cmd.exe` and
+gives it the rights the rule accepts: on client editions a folder an
+administrator makes is owned by that administrator's own account, and
+Program Files' inherited CREATOR OWNER entry would name that account too.
+The file goes there, not beside the example:
+
+```bat
+mkdir "%ProgramW6432%\runquota\etc"
+icacls "%ProgramW6432%\runquota" /setowner *S-1-5-32-544 /T
+icacls "%ProgramW6432%\runquota" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T
+```
 
 **`/run` is cleared on boot** (and so is `/var/run` on macOS), so the
 rendezvous directory has to be re-created on every boot. That is what the
