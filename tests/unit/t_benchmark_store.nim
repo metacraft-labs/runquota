@@ -53,6 +53,14 @@ proc hardware(): HardwareProfile =
     arch: "x86_64", os: "linux", osVersion: "6", kernelVersion: "6.1",
     virtualization: "bare-metal", cpuShareGroup: "local")
 
+# Every case closes the in-process SQLite connection pool before it removes
+# its directory. The store's bound writes and reads run on pooled
+# connections, which stay open, idle, after each call, so in every case that
+# opens a store the pool still holds the store file when the case ends.
+# Windows, unlike POSIX, refuses to delete an open file, so without the close
+# `removeDir` raises there after every check has passed. The last case opens
+# no store and closes the pool for uniformity.
+
 proc setup(dir: string): (ObservationStore, string) =
   let store = openObservationStore(dir / "s.sqlite")
   doAssert store.captureEnabled, store.report
@@ -89,7 +97,9 @@ proc artifactOf(exported: FleetExport; class: ConsentClass): string =
 suite "a record and its results":
   test "written together; the record is journaled, the results travel with it":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.setJournalHost(Host)
     check store.recordBenchmark(record("r-1", hw, Service, 1000, some("j-1")),
@@ -104,7 +114,9 @@ suite "a record and its results":
 
   test "refused whole, naming why, and nothing written":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.recordBenchmark(record("r-0", hw, Service, 1000, some("j-1")),
       [result("wall")]) == ""
@@ -134,7 +146,9 @@ suite "a record and its results":
 suite "benchmark records travel by consent":
   test "a service account's record ships whole under ci, with its closure":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.setJournalHost(Host)
     check store.recordBenchmark(record("r-1", hw, Service, 1000, some("j-1")),
@@ -165,7 +179,9 @@ suite "benchmark records travel by consent":
 
   test "a person's record ships inside consent under default; a stranger's never":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.setJournalHost(Host)
     check store.setShareConsent(Person, true, 500).sharing
@@ -191,7 +207,9 @@ suite "benchmark records travel by consent":
 
   test "an erasure covers the owner's records":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.setJournalHost(Host)
     check store.setShareConsent(Person, true, 500).sharing
@@ -207,7 +225,9 @@ suite "benchmark records travel by consent":
 
   test "a backfill journals the records since its date":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     let (store, hw) = setup(dir)
     check store.recordBenchmark(record("old", hw, Service, 1000),
       [result("wall")]) == ""
@@ -223,7 +243,9 @@ suite "benchmark records travel by consent":
 suite "the artifact schema":
   test "the benchmark tables travel from schema 18 on":
     let dir = createTempDir("rq-bench-", "")
-    defer: removeDir(dir)
+    defer:
+      closePooledConnections()
+      removeDir(dir)
     var detail = ""
     check createArtifactSchema(dir / "a17.sqlite", detail, atVersion = 17)
     check createArtifactSchema(dir / "a18.sqlite", detail, atVersion = 18)
