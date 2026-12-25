@@ -486,6 +486,14 @@
             fi
             unset _own_repo_root
           '';
+          # The MinGW-w64 gcc of the pinned nixpkgs, with which
+          # `scripts/check_windows_generated_c.nim` (part of `just lint`)
+          # compiles the generated C of the Windows entrypoints, syntax only.
+          # The dev shell and the pure lint check (`checks.pre-commit-check`)
+          # both export it as `RUNQUOTA_WINDOWS_CC`: a variable, not a
+          # `packages` entry, because on PATH its binutils and `cc` would
+          # shadow the host toolchain's.
+          windowsCc = "${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/${pkgs.pkgsCross.mingwW64.stdenv.cc.targetPrefix}gcc";
           pre-commit-check = git-hooks.lib.${system}.run {
             src = ./.;
             # THE CHECK'S GENERATED CONFIG GOES BESIDE THE COMMITTED ONE, NOT
@@ -670,7 +678,11 @@
 
           checks = {
             # Keep the original complete hook, with its native source inputs.
-            pre-commit-check = pre-commit-check.overrideAttrs (_: buildSourceEnv);
+            # `RUNQUOTA_WINDOWS_CC` beside the source inputs: `just lint` compiles
+            # the generated Windows C with it (see `windowsCc`).
+            pre-commit-check = pre-commit-check.overrideAttrs (
+              _: buildSourceEnv // { RUNQUOTA_WINDOWS_CC = windowsCc; }
+            );
             package-build = runquota;
           }
           # A switch that changes a class socket, in a NixOS VM (Linux only:
@@ -1241,6 +1253,8 @@
               pkgs.libarchive
             ];
             inherit (buildSourceEnv) REPROBUILD_PACKAGES_ROOT SHM_LEASE_SRC RUNQUOTA_SQLITE_LIBRARY;
+            # The Windows C compiler of `just lint` (see `windowsCc`).
+            RUNQUOTA_WINDOWS_CC = windowsCc;
             # The pinned Reprobuild's source tree. The flakeRef carries the
             # pin's rev and narHash, so it is locked; only the source and the
             # one input named below are fetched, none of Reprobuild's others.

@@ -53,6 +53,7 @@ lint:
     mkdir -p test-logs
     bash scripts/check_repo_requirements.sh 2>&1 | tee test-logs/lint.log
     bash scripts/check_nim_sources.sh 2>&1 | tee -a test-logs/lint.log
+    nim r --hints:off --nimcache:build/nimcache/check-windows-generated-c-tool scripts/check_windows_generated_c.nim 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_nix_host_config.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_test_discovery.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_schedule.sh 2>&1 | tee -a test-logs/lint.log
