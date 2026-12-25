@@ -13458,7 +13458,14 @@ proc handleSizingQuery(connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "invalid QuerySizing payload"))
     return
+  # THE SLOT IS GIVEN BACK BEFORE ANY WRITE: a client that stops reading
+  # holds up only its own answer, never another's place.
   takeStoreSlot(sakSizing)
+  var held = true
+  template giveBack() =
+    if held:
+      held = false
+      releaseStoreSlot(sakSizing)
   try:
     var snap: SizingSnapshot
     var routeRefused = none(Diagnostic)
@@ -13470,6 +13477,7 @@ proc handleSizingQuery(connection: var LocalConnection;
     finally:
       release(sharedDaemon.lock)
     if routeRefused.isSome:
+      giveBack()
       connection.sendError(frame.header.requestId, routeRefused.get)
       return
     let lastErrorBefore = snap.store.lastErrorOrEmpty()
@@ -13487,6 +13495,7 @@ proc handleSizingQuery(connection: var LocalConnection;
         frame.header.messageKind)
     finally:
       release(sharedDaemon.lock)
+    giveBack()
     if late.isSome:
       connection.sendError(frame.header.requestId, late.get)
       return
@@ -13501,7 +13510,7 @@ proc handleSizingQuery(connection: var LocalConnection;
     connection.sendResponse(rqSizingAnswer, frame.header.requestId,
       encodeSizingAnswer(SizingAnswerMessage(json: json)))
   finally:
-    releaseStoreSlot(sakSizing)
+    giveBack()
 
 proc handleStatsQuery(connection: var LocalConnection;
                       context: ConnectionContext; frame: RqspFrame) =
@@ -13527,7 +13536,13 @@ proc handleStatsQuery(connection: var LocalConnection;
   if refusal.isSome:
     connection.sendError(frame.header.requestId, refusal.get)
     return
+  # The slot is given back before the write, as for sizing.
   takeStoreSlot(sakStats)
+  var held = true
+  template giveBack() =
+    if held:
+      held = false
+      releaseStoreSlot(sakStats)
   try:
     var snap: StatsSnapshot
     acquire(sharedDaemon.lock)
@@ -13545,13 +13560,14 @@ proc handleStatsQuery(connection: var LocalConnection;
       late = sharedDaemon.daemon.statsRefusal(context, msg)
     finally:
       release(sharedDaemon.lock)
+    giveBack()
     if late.isSome:
       connection.sendError(frame.header.requestId, late.get)
       return
     connection.sendResponse(rqStatsResponse, frame.header.requestId,
       encodeStatsResponse(answer))
   finally:
-    releaseStoreSlot(sakStats)
+    giveBack()
 
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
