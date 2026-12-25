@@ -3,7 +3,8 @@
 # the record `write_source_commit` leaves beside a program.
 #
 # Falsifying mutations: not comparing the top level (the nested case then
-# names the outer repository's commit); leaving out `-dirty`.
+# names the outer repository's commit); leaving out `-dirty`; refusing a
+# SHA-256 commit id, or keeping the older record then.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib/source_commit.sh
@@ -46,6 +47,15 @@ expect "a record: the program's digest and the commit" \
   "sha256:277089d91c0bdf4f2e6862ba7e4a07605119431f5d13f726dd352b06f1b206a9 $head" "$(cat "$program.source-commit")"
 ! write_source_commit "$program" abc123 2>/dev/null || { echo "FAIL: a shortened commit was recorded"; exit 1; }
 echo "PASS: a shortened commit is refused"
+long="$head${head:0:24}"
+for id in "$long" "$long-dirty"; do
+  write_source_commit "$program" "$head"
+  write_source_commit "$program" "$id" 2>"$work/warning" || { echo "FAIL: a SHA-256 commit id stops the build"; exit 1; }
+  [ ! -e "$program.source-commit" ] || { echo "FAIL: a record was left for a SHA-256 commit id"; exit 1; }
+  grep -q "warning: '$id'" "$work/warning" || { echo "FAIL: a SHA-256 commit id is skipped without a warning"; exit 1; }
+done
+echo "PASS: a SHA-256 commit id: a warning and no record"
+write_source_commit "$program" "$head"
 write_source_commit "$program" ""
 [ ! -e "$program.source-commit" ] || { echo "FAIL: an older record was left"; exit 1; }
 echo "PASS: no commit known: an older record is removed"

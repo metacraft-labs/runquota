@@ -44,7 +44,9 @@ from between two releases. It says `with uncommitted changes` when the
 checkout had any. The commit is read from a file beside the program
 (`runquotad.source-commit`), which also holds the program's digest. Without
 that file, or when it belongs to another build of the program, the answer is
-`source commit not recorded`.
+`source commit not recorded`. The commit is for people to read. Nothing in
+RunQuota acts on it, and it proves nothing: whoever can write the file can
+write any commit into it.
 
 `runquota --help` (or `-h`) prints this usage on stdout and exits **0**.
 `runquota VERB --help` and `runquota VERB SUB-VERB --help` print that verb's

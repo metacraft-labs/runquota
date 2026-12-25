@@ -185,7 +185,7 @@ from then says `complete` and counts.
 
 **Leftovers that use little CPU are not noticed**, nor are any where the
 command had no cgroup of its own (macOS, Windows, or Linux without a usable
-cgroup) or [its CPU could not be read](/reference/troubleshooting#the-cpu-of-the-commands-cgroup-could-not-be-read). Such a run still counts, with the time until its command ended.
+cgroup), its [memory cap mode was off](/usage_guide/cli#memory-caps), or [its CPU could not be read](/reference/troubleshooting#the-cpu-of-the-commands-cgroup-could-not-be-read). Such a run still counts, with the time until its command ended.
 
 A command that exits with a status because one of *its* children was killed
 has exited: `sh -c` returning 143 counts, and is under `failed`.

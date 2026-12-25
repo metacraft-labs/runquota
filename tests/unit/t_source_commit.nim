@@ -3,7 +3,8 @@
 ##
 ## Falsifying mutations: not comparing the digest (a replaced program then
 ## claims the older one's commit); dropping the note on uncommitted changes;
-## accepting a shortened id.
+## accepting a shortened id; believing the record when the program cannot be
+## read.
 import std/[os, strutils, tempfiles, unittest]
 import runquota_core
 import runquota_core/image_digest
@@ -40,7 +41,9 @@ suite "the source commit in --version":
     check sourceCommitOf(program) == ""
 
   test "a program that cannot be read has no commit":
-    writeFile(record, " " & Commit & "\n")
+    # The record is good, so only the missing program can be the reason.
+    writeFile(record, imageDigestOf(program) & " " & Commit & "\n")
+    check sourceCommitOf(program) == Commit
     removeFile(program)
     check sourceCommitOf(program) == ""
 

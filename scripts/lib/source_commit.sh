@@ -28,6 +28,13 @@ write_source_commit() {
     rm -f -- "$file"
     return 0
   fi
+  if [[ "$commit" =~ ^[0-9a-f]{64}(-dirty)?$ ]]; then
+    # A repository in git's SHA-256 format. The record has no form for its
+    # ids, and what a program says about itself must not stop its build.
+    echo "source_commit: warning: '$commit' is a SHA-256 commit id; $program will say that its commit is not recorded" >&2
+    rm -f -- "$file"
+    return 0
+  fi
   if ! [[ "$commit" =~ ^[0-9a-f]{40}(-dirty)?$ ]]; then
     echo "source_commit: '$commit' is neither a 40-digit commit id nor one followed by -dirty" >&2
     return 1

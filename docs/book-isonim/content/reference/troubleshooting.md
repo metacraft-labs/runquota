@@ -237,7 +237,10 @@ here it could not. The run is recorded `complete`, and for this run that means
 low. An unreadable file does not show that something is missing, so the run is
 not recorded `degraded` either. This line is the only place the reason is
 kept, so keep the log if you size a lease from such a run. `runquota acquire`
-and `runquota jobserver` print it too, under their own names. A program that
+and `runquota jobserver` print it too, under their own names. A `runquota run`
+or `runquota acquire` that joined a `runquota jobserver` prints nothing of its
+own: its command is in the jobserver's cgroup, so look for the jobserver's
+line. A program that
 starts commands through the RunQuota library, without these launchers, prints
 nothing unless it does so itself.
 

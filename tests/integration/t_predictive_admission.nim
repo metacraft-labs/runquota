@@ -524,8 +524,8 @@ when defined(linux) or defined(macosx):
             "/" & SharedLeafName
           # In its group's directory, not in the reclaimed subtree. The
           # session names no group.
-          check run.first.cgroup == relativeRoot & "/group-interactive/" &
-            SharedLeafName
+          check run.first.cgroup == relativeRoot & "/" & GroupDirPrefix &
+            InteractiveSessionGroup & "/" & SharedLeafName
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:

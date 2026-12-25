@@ -35,6 +35,7 @@
 import std/[json, os, strutils, unittest]
 
 import runquota_core
+import runquota_core/image_digest
 import daemon_binary
 import pinned_cpu_pressure
 import runquota_cli_support
@@ -346,12 +347,22 @@ suite "runquota refuses unknown verbs and answers --help":
     check not fileExists(root / "absent.sock")
 
   test "--version names the version and what it was built from":
-    let answer = runCli("--version")
-    check answer.code == 0
-    # Release checks and scripts read the first two words.
-    check answer.outText.startsWith("runquota " & versionString() & " (source ")
-    check answer.outText.countLines == 2 # one line and its newline
-    check answer.errText.len == 0
+    # A copy, so that the case decides what is recorded beside the program.
+    # 40 hexadecimal digits, in pieces: a whole one looks like a secret.
+    const Commit = "0123456789" & repeat("abcdef0123", 3)
+    let program = root / "versioned".addFileExt(ExeExt)
+    copyFileWithPermissions(cliPath(), program)
+    for (recorded, note) in [("", "(source commit not recorded)"),
+        (Commit, "(source 0123456789ab)")]:
+      if recorded.len > 0:
+        writeFile(program & SourceCommitSuffix,
+          imageDigestOf(program) & " " & recorded & "\n")
+      let answer = runCapturedProcess(program, ["--version"], options = {})
+      check answer.failure.len == 0
+      check answer.exitCode == 0
+      # Release checks and scripts read the first two words.
+      check answer.output == "runquota " & versionString() & " " & note & "\n"
+      check answer.error.len == 0
 
   delEnv("RUNQUOTA_SOCKET")
   delEnv("RUNQUOTA_USER_ENDPOINT_DIR")
