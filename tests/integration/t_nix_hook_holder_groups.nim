@@ -126,6 +126,37 @@ when defined(linux):
       elif line.startsWith("connected="): result.connected = line[10 .. ^1]
       elif line.startsWith("reach="): result.reach = line[6 .. ^1]
 
+  proc statusField(pid: int; key: string): string =
+    ## One field of `/proc/<pid>/status`; empty when the process is gone.
+    try:
+      for line in readFile("/proc" / $pid / "status").splitLines():
+        if line.startsWith(key & ":"):
+          return line[key.len + 1 .. ^1].strip()
+    except CatchableError:
+      discard
+
+  proc childrenOf(parent: int): seq[int] =
+    for kind, dir in walkDir("/proc"):
+      let name = extractFilename(dir)
+      if name.len > 0 and name.allCharsInSet(Digits) and
+          statusField(parseInt(name), "PPid") == $parent:
+        result.add(parseInt(name))
+
+  proc groupsOfHolder(hook: int): string =
+    ## The `Groups` of the process that holds the lease for `hook`. The hook
+    ## starts a watcher, which keeps its rights, and the watcher forks the
+    ## holder, which drops them. Both have the same command line, and other
+    ## hooks may run on the host, so the holder is found by its descent: the
+    ## one child of the hook's one child. Anything else is named, never
+    ## guessed.
+    let watchers = childrenOf(hook)
+    if watchers.len != 1:
+      return "the hook has " & $watchers.len & " children, not 1"
+    let holders = childrenOf(watchers[0])
+    if holders.len != 1:
+      return "the watcher has " & $holders.len & " children, not 1"
+    statusField(holders[0], "Groups")
+
   proc hookCase(root: string; env: StringTableRef; uid, gid, gate: int) =
     ## The shipped hook, run as root of the namespace with this process as
     ## its worker: a client process of the requester's uid connects to a
@@ -208,16 +239,7 @@ when defined(linux):
       if answer != "postpone": break
       sleep(300)
     if answer == "decline":
-      for kind, dir in walkDir("/proc"):
-        let name = extractFilename(dir)
-        if name.len == 0 or not name[0].isDigit: continue
-        try:
-          if "--hold" notin readFile(dir / "cmdline"): continue
-          for line in readFile(dir / "status").splitLines():
-            if line.startsWith("Groups:"):
-              holderGroups = line["Groups:".len .. ^1].strip()
-        except CatchableError:
-          discard
+      holderGroups = groupsOfHolder(hook.processID)
       let (code, text) = cli(env)
       granted = if code == 0:
           $parseJson(text)["capacity"]["host"]["cpu_granted_milli"].getInt()
