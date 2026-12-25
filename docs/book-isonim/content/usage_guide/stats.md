@@ -165,6 +165,34 @@ exit codes are those of the other verbs. `--json` carries the same figures:
 `started_at_unix_millis`, `git_commit`, `termination`, `exit_status`), per
 profile, plus `limit` and `rows_read`.
 
+### Why a successful run is `degraded`
+
+A run is recorded `degraded` when RunQuota knows that its `peak_rss_bytes`
+covers only part of the command's processes. That says nothing about how the
+command ended. There are two such cases:
+
+- **The command died of a signal.** Its child processes were then usually not
+  waited for, and their memory is not in the figure.
+- **Processes the command did not wait for used CPU** (Linux, where RunQuota
+  places the command in a cgroup of its own). The command can have exited 0: a
+  build that starts a compiler server or another background helper and does not
+  wait for it. A `timeout` that fires can cause it too, with exit status 124: it
+  signals every process of its group but waits only for its own child, so a
+  process the child had started may be collected by another process. RunQuota
+  sees that the cgroup used more CPU than the command and the processes it
+  waited for, by more than 100 ms and more than 5%.
+
+Two things follow for such a run:
+
+- Its `peak_rss_bytes` is a **lower bound**. Do not size a lease from it.
+- `stats summary` leaves its duration out of `p50`, `p90` and `max`. A command
+  that leaves a busy helper behind every time therefore shows no durations
+  there. `stats export` has them.
+
+To get complete rows, let the command wait for what it starts, or start a
+long-lived helper before the run, outside it. Processes left behind that used
+little CPU are not noticed, and the row then says `complete`.
+
 ## Scope
 
 | Flag | Default | With the flag |
