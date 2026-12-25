@@ -64,7 +64,7 @@ suite "an ambient sample's REAL figures round-trip exactly":
     let version = querySqlite(dir / "observations.sqlite",
       "select sqlite_version()", [])
     echo "  sqlite_version: ", (if version.ok: version.output.strip()
-                                else: "unknown: " & version.error)
+      else: "unknown: " & version.error)
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     check store.ensureHostRow(hostId, "boot-0")
     let hardwareId = store.ensureHostHardware(hostId,

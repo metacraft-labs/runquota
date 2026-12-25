@@ -51,7 +51,7 @@ proc operatorCmdEnvironment*(parent: openArray[(string, string)];
   # Join without doubling a separator, and never strip one: a drive root
   # (`D:\`) must stay `D:\`, because a bare `D:` names D's current directory.
   let sub = (if systemRoot[^1] in {'\\', '/'}: systemRoot
-             else: systemRoot & "\\")
+    else: systemRoot & "\\")
   for (key, value) in parent:
     if cmpIgnoreCase(key, "PATH") != 0 and cmpIgnoreCase(key, "PATHEXT") != 0:
       result.add((key, value))
