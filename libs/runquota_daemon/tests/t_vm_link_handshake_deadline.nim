@@ -293,6 +293,34 @@ suite "a link that never attaches cannot keep a slot":
     check vmCpuCharged() == 0'u32
     stopHostLink()
 
+suite "a link whose first frame is wrong, malformed or too large is " &
+    "refused, and counted before it is closed":
+  proc refusedFor(bytes: string): tuple[closed: bool; counted: uint64] =
+    let before = counters().refused
+    let fd = connectTo(path)
+    doAssert writeAllFd(fd, bytes, 1000)
+    result.closed = fd.closedWithin(2000)
+    # Read at once after the close: counted before it, or not at all.
+    result.counted = counters().refused - before
+    discard posix.close(fd)
+
+  test "a first frame that is not MachineLink":
+    let r = refusedFor(encodeFrame(rqMachineReport, 0'u16, 1'u64,
+      encodeMachineReport(MachineReportMessage(sequence: 1'u64))))
+    check r.closed
+    check r.counted == 1'u64
+
+  test "a first frame whose header is malformed":
+    let r = refusedFor(repeat('x', int(RqspHeaderLen)))
+    check r.closed
+    check r.counted == 1'u64
+
+  test "a first frame over the link's frame limit":
+    let r = refusedFor(encodeFrame(rqMachineLink, 0'u16, 1'u64,
+      repeat('\0', MaxLinkFrameBytes)))
+    check r.closed
+    check r.counted == 1'u64
+
 if linked >= 0: discard posix.close(linked)
 stopVmLinkListener()
 removeDir(root)

@@ -12338,10 +12338,18 @@ when defined(linux):
     discard posix.close(conn.fd)
     conn.fd = -1
 
+  proc countUnattachedLinkRefused() =
+    ## A link whose first frame is wrong, malformed or too large never came
+    ## to be: counted in `links_refused`, before the listener closes it.
+    acquire(sharedDaemon.lock)
+    inc sharedDaemon.daemon.vmLinksRefused
+    release(sharedDaemon.lock)
+
   proc serveVmLinkFrame(conn: var VmLinkConnection; frame: RqspFrame): bool =
     ## One frame of a link; false ends the link.
     if conn.leaseId == 0'u64:
       if frame.header.messageKind != rqMachineLink:
+        countUnattachedLinkRefused()
         return false
       var msg: MachineLinkMessage
       var answer: MachineLinkedMessage
@@ -12395,9 +12403,11 @@ when defined(linux):
       var kindKnown: bool
       if not decodeFrameHeaderRaw(conn.buffer[0 ..< int(RqspHeaderLen)],
           header, kindRaw, kindKnown) or not kindKnown:
+        if conn.leaseId == 0'u64: countUnattachedLinkRefused()
         return false
       let total = int(RqspHeaderLen) + int(header.payloadLen)
       if total > MaxLinkFrameBytes:
+        if conn.leaseId == 0'u64: countUnattachedLinkRefused()
         return false
       if conn.buffer.len < total:
         break
