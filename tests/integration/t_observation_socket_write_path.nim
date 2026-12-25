@@ -345,6 +345,57 @@ suite "observation_socket_write_path":
     check row.ioReadBytes.isNone
 
   # -------------------------------------------------------------------------
+  # Figures of part of the tree: the row says `degraded`
+  # -------------------------------------------------------------------------
+
+  test "a finish whose figures cover part of the tree is recorded degraded":
+    # Mutations: the row's completeness left `complete` whatever the finish
+    # says (the first row); the bit sent to an older daemon as well (the
+    # third finish's row then says `degraded`, and a real older daemon would
+    # have refused the finish).
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("partial")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let db = state / "observations" / "observations.sqlite3"
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id"])
+    var rows: seq[ExecutionRow] = @[]
+    try:
+      var client = connectDefault()
+      proc signalled(key: string; partialTree: bool) =
+        var session = client.registerSession("m13-partial", "0.2.0")
+        var lease = leaseForKey(client, session, "partial", key)
+        lease.finish(outcome = crashed(15'u32),
+          peakMemoryBytes = 17_137_664'u64, partialTree = partialTree)
+        lease.release()
+        session.closeSession()
+      signalled("partial", true)
+      signalled("whole", false)
+      # Towards a daemon that does not know the bit, one minor below (36),
+      # it is not sent.
+      client.capabilities.protocolMinor = PartialTreeMinor - 1
+      signalled("older-daemon", true)
+      rows = waitForExecutions(db, 3)
+      client.close()
+    finally:
+      daemon.stop()
+      closePooledConnections()
+    check rows.len == 3
+    var verdicts = initTable[string, CaptureCompleteness]()
+    for row in rows:
+      verdicts[row.commandStatsId] = row.captureCompleteness
+      check row.peakRssBytes == 17_137_664
+    check verdicts.getOrDefault("partial", ccSampled) == ccDegraded
+    check verdicts.getOrDefault("whole", ccSampled) == ccComplete
+    check verdicts.getOrDefault("older-daemon", ccSampled) == ccComplete
+
+  # -------------------------------------------------------------------------
   # A ROW MUST NOT CARRY A TERMINATION ITS OTHER COLUMNS CONTRADICT
   # -------------------------------------------------------------------------
   #

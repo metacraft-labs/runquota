@@ -30,6 +30,11 @@
 ## The completion reports the leaf's peak there too, so the signalled case
 ## is not passing for a reason that would hold without the leaf.
 ##
+## NO LEAF: the same signalled tree launched without placement. Nothing
+## counted the tree, so the completion must say its figures cover only part
+## of it (`figuresCoverPartOfTree`); with a leaf, and for a leafless root
+## that exits by itself, it must not.
+##
 ## Falsifying mutations (to be applied to the fix and observed to fail
 ## here): placing an uncapped tree in the group's `shared/` leaf (the peak is
 ## then not the tree's own, and the leaf check fails); reading the leaf only
@@ -37,7 +42,9 @@
 ## peak); not raising the completion's peak from the leaf (the signalled
 ## case's `peakResidentMemoryBytes` is then the few MB `wait4` saw, and the
 ## timeout-root case likewise); not raising the totals from the leaf's
-## `cpu.stat` (the CPU case then reads the killed root's few milliseconds).
+## `cpu.stat` (the CPU case then reads the killed root's few milliseconds);
+## `figuresCoverPartOfTree` always false (the no-leaf case), or true for any
+## signalled root (the leaf case).
 ##
 ## NO MOCKS: real git, a real hook, real processes and real cgroups of a
 ## test-owned root below the user's delegated subtree
@@ -150,6 +157,7 @@ when defined(linux):
           done.totals.maxRssBytes
         child.close()
         check done.signaled
+        check not done.figuresCoverPartOfTree()
         # The tree had a leaf of its own, not the group's shared one.
         check info.cgroupPath.len > 0
         check not info.cgroupPath.endsWith("/shared")
@@ -224,6 +232,34 @@ when defined(linux):
         check done.totals.cpuUserMicros >= 1_500_000'u64
         removeDir(repo)
         removeFile(marker)
+
+    test "no leaf: a signalled root says its figures cover part of the tree":
+      # Needs no delegated controller: the tree is not placed at all.
+      let marker = getTempDir() / ("rq-treepeak-noleaf-" &
+        $getCurrentProcessId())
+      removeFile(marker)
+      let repo = scratchRepo(3_000, marker)
+      var spec = commitSpec(repo, "/nonexistent", "none")
+      spec.cgroup = CgroupTarget()
+      var child = launchProcess(spec)
+      check waitForFile(marker, 20_000)
+      check posix.kill(Pid(child.pid), SIGTERM) == 0
+      let done = child.waitForCompletion(30_000)
+      child.close()
+      check done.signaled
+      # The defect itself: the hook's memory is not in the figures...
+      check max(done.peakResidentMemoryBytes, done.totals.maxRssBytes) <
+        HookMiB.uint64 * MiB
+      # ...and the completion says so.
+      check done.figuresCoverPartOfTree()
+      # A leafless root that ends by itself makes no such claim.
+      var plain = launchProcess(commandSpec(@["true"]))
+      let ended = plain.waitForCompletion(30_000)
+      plain.close()
+      check ended.exited
+      check not ended.figuresCoverPartOfTree()
+      removeDir(repo)
+      removeFile(marker)
 
     test "control: the same hook run to its end":
       if testRoot.len == 0:

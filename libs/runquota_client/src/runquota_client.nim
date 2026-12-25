@@ -2990,6 +2990,11 @@ proc supportsMemoryCap*(client: RunQuotaClient): bool =
   ## later.
   client.capabilities.protocolMinor >= MemoryCapMinor
 
+proc supportsPartialTree*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a finish that says its figures cover only part
+  ## of the tree (`PartialTreeMinor`).
+  client.capabilities.protocolMinor >= PartialTreeMinor
+
 proc finishForDaemon*(outcome: LeaseFinish; memoryCapSupported: bool):
     LeaseFinish =
   ## The finish as a daemon of that minor can read it. A daemon below
@@ -3012,7 +3017,7 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
              askExpectedDuration = false;
              sizing = noFinishSizing();
              memoryCap = FinishMemoryCap(present: false);
-             taskId = "") =
+             taskId = ""; partialTree = false) =
   ## Report how this execution ended, and free what it held.
   ##
   ## ONE PARAMETER SAYS WHY IT ENDED, and it is a ``LeaseFinish``. It used
@@ -3050,6 +3055,11 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
   ## returned it on this connection; sent only to a daemon at
   ## ``IdentityMinor``. A task not declared on this connection costs the
   ## execution's row (counted by the daemon), never the finish.
+  ##
+  ## ``partialTree`` says the figures cover only part of the tree
+  ## (``runquota_process.figuresCoverPartOfTree``): the daemon then records
+  ## the execution ``degraded`` and learns its peak only as a lower bound.
+  ## Sent only to a daemon at ``PartialTreeMinor``.
   if not lease.active:
     return
   let capSupported = lease.session[].client[].supportsMemoryCap()
@@ -3076,7 +3086,9 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
     else: FinishMemoryCap(present: false)),
-    taskId: (if lease.session[].client[].supportsIdentity(): taskId else: "")
+    taskId: (if lease.session[].client[].supportsIdentity(): taskId else: ""),
+    partialTree: partialTree and
+      lease.session[].client[].supportsPartialTree()
   )
   let requestId = lease.session[].client[].requestFrame(rqLeaseFinished,
       encodeLeaseFinished(msg))

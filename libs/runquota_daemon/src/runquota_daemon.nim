@@ -6923,7 +6923,11 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     maxProcesses: int64(finish.processCount),
     majorPageFaults: clientInt64(max(finish.majorPageFaults,
       finish.totals.majorPageFaults)),
-    captureCompleteness: ccComplete,
+    # DEGRADED WHEN THE FIGURES COVER ONLY PART OF THE TREE: the launcher
+    # says so (`LeaseFinishedMessage.partialTree`). A launcher older than
+    # that word says nothing, and its row stays `complete`.
+    captureCompleteness:
+      if finish.partialTree: ccDegraded else: ccComplete,
     droppedObservations: 0,
     # FROM PEER CREDENTIALS, never from the client. `lease.peer` was filled
     # in by `getpeereid`/`SO_PEERCRED` on the accepted connection;

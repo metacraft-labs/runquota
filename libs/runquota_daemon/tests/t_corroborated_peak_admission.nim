@@ -29,6 +29,12 @@
 ## 5. A run that went on past a warning enters the window; one stopped at a
 ##    cap does not.
 ##
+## 6. A peak that covers only part of the tree (`partialTree`: the root was
+##    signalled and nothing counted the tree) is a lower bound: it founds no
+##    figure, lowers none, and raises one it exceeds. Mutations: taking it
+##    as any other peak (three of them then found a figure, and a run of
+##    them drags P down); never taking it (it then raises nothing).
+##
 ## Written against the rule's figures only (`learnFromFinish` and the row's
 ## `conservativeMemoryBytes`), so it compiled and failed against the code
 ## before the rule. NO MOCKS: pure functions over values.
@@ -130,6 +136,66 @@ suite "a stated peak is never learned":
     for i in 1 .. 3:
       check not learnFromFinish(row, success(0), 0, MiB, uint64(i))
     check row == LearnedEstimateRow()
+
+suite "a peak of part of the tree is a lower bound":
+  proc partial(peak: uint64): LeaseFinishedMessage =
+    ## A signalled root with no leaf: only what it had waited for.
+    LeaseFinishedMessage(finish: crashed(15'u32), peakMemoryBytes: peak,
+      partialTree: true)
+
+  test "it founds no figure, however often it repeats":
+    var row: LearnedEstimateRow
+    for i in 1 .. 8:
+      row.learn(partial(17'u64 * MiB), uint64(i))
+    check row.conservativeMemoryBytes == 0'u64
+    check row.peakWindow.len == 0
+    check row.recentPeakMemoryBytes == 0'u64
+
+  test "it lowers no figure":
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      row.learn(success(4'u64 * GiB), uint64(i))
+    for i in 4 .. 14:
+      row.learn(partial(17'u64 * MiB), uint64(i))
+      check row.conservativeMemoryBytes == 5'u64 * GiB
+    check row.recentPeakMemoryBytes == 4'u64 * GiB
+
+  test "above the figure's peak it raises it, under the same corroboration":
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      row.learn(success(4'u64 * GiB), uint64(i))
+    row.learn(partial(8'u64 * GiB), 4'u64)
+    # One run alone still sets nothing.
+    check row.conservativeMemoryBytes == 5'u64 * GiB
+    row.learn(partial(8'u64 * GiB), 5'u64)
+    check row.conservativeMemoryBytes == 10'u64 * GiB
+
+  test "a whole tree that failed keeps its own rule beside it":
+    # Counted whole, a failure founds a figure and never lowers one.
+    # Mutation: one condition for both kinds of finish.
+    var row: LearnedEstimateRow
+    var failure = partial(2'u64 * GiB)
+    failure.partialTree = false
+    for i in 1 .. 3:
+      row.learn(failure, uint64(i))
+    check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
+    failure.peakMemoryBytes = 17'u64 * MiB
+    for i in 4 .. 14:
+      row.learn(failure, uint64(i))
+    check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
+    # Nor did one of them enter the window, where it would lower the figure
+    # at the next success, which recomputes it.
+    check row.peakWindow.len == 3
+    row.learn(success(2'u64 * GiB), 15'u64)
+    check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
+
+  test "control: the same finishes with the whole tree counted do count":
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      var whole = partial(17'u64 * MiB)
+      whole.partialTree = false
+      row.learn(whole, uint64(i))
+    check row.conservativeMemoryBytes == quarter(17'u64 * MiB)
 
 suite "kills need a second kill":
   proc settled(): LearnedEstimateRow =

@@ -24,7 +24,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 36'u16 else: 36'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 37'u16 else: 37'u16)
+  ## MINOR 37 (`PartialTreeMinor`) ON BOTH ARMS: a finish may say that its
+  ## figures cover only part of the tree, on every platform.
+  ##
   ## MINOR 35 (`RunExtensionMinor`) ON BOTH ARMS: an extension may be keyed
   ## on the run rather than on an execution, on every platform.
   ##
@@ -545,6 +548,16 @@ const InspectionPartsMinor* = 36'u16
   ## (an older one refuses trailing bytes); a request without it is answered
   ## in one frame as before, or with an `Error` when the answer does not
   ## fit. Numbered when it landed, as the next free minor.
+const PartialTreeMinor* = 37'u16
+  ## The first minor whose `LeaseFinished` may say that its figures cover
+  ## only PART OF THE TREE (presence bit 9 of the totals block, no fields):
+  ## the root died of a signal and nothing had counted the whole tree, so
+  ## the peak and the CPU totals hold only what the root had waited for. The
+  ## daemon records the execution's `capture_completeness` as `degraded` and
+  ## learns its peak only as a lower bound. A client sets the bit only
+  ## towards a daemon at this minor or above, since an older one refuses an
+  ## unknown presence bit; towards an older daemon the finish is sent
+  ## without it. Numbered when it landed, as the next free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -1977,10 +1990,13 @@ const
     ## The tree's I/O series and block-I/O wait (`IoMinor`).
   finishBlockTask = 256'u32
     ## The task the execution ran, by id (`IdentityMinor`).
+  finishBlockPartialTree = 512'u32
+    ## No fields: the finish's figures cover only part of the tree
+    ## (`PartialTreeMinor`).
   finishBlockKnownBits = finishBlockTotals or finishBlockProfile or
     finishBlockWantExpected or finishBlockMemoryProfile or finishBlockIo or
     finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile or
-    finishBlockTask
+    finishBlockTask or finishBlockPartialTree
   finishIoWaitKnownBit = 1'u8
     ## The I/O section's flags byte: the wait was measured.
   finishCapReachedBit = 1'u8
@@ -2026,7 +2042,7 @@ proc readFinishMemoryCap(r: var BinaryReader; cap: var FinishMemoryCap): bool =
 proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
                             profile: CpuProfile; wantExpected: bool;
                             sizing: FinishSizing; memoryCap: FinishMemoryCap;
-                            taskId: string) =
+                            taskId: string; partialTree: bool) =
   ## The optional trailing block of `LeaseFinished` (`FinishTotalsMinor`):
   ## a u32 of presence bits, then the totals (bit 0) and the profile
   ## (bit 1). Written only when there is something in it, so a finish with
@@ -2049,6 +2065,7 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
   # An id longer than any content address is not one, and is not sent.
   let sendsTask = taskId.len > 0 and taskId.len <= MaxIdentityIdBytes
   if sendsTask: bits = bits or finishBlockTask
+  if partialTree: bits = bits or finishBlockPartialTree
   if bits == 0'u32:
     return
   w.writeU32(bits)
@@ -2104,7 +2121,8 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
                            wantExpected: var bool;
                            sizing: var FinishSizing;
                            memoryCap: var FinishMemoryCap;
-                           taskId: var string): bool =
+                           taskId: var string;
+                           partialTree: var bool): bool =
   ## Reads the block `writeFinishTotalsBlock` wrote. Refuses unknown
   ## presence bits, a profile with a zero interval, and a profile longer
   ## than `MaxCpuProfileSamples`: a bound the sender is required to keep is
@@ -2115,6 +2133,7 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
   if bits == 0'u32 or (bits and not finishBlockKnownBits) != 0'u32:
     return false
   wantExpected = (bits and finishBlockWantExpected) != 0'u32
+  partialTree = (bits and finishBlockPartialTree) != 0'u32
   if (bits and finishBlockTotals) != 0'u32:
     totals.known = true
     if not r.readU64(totals.cpuUserMicros): return false
@@ -2225,7 +2244,8 @@ proc encodeLeaseFinished*(msg: LeaseFinishedMessage): string =
   w.writeU32(msg.pressureEvents)
   w.writeDiagnostic(msg.diagnostic)
   w.writeFinishTotalsBlock(msg.totals, msg.cpuProfile,
-    msg.wantExpectedDuration, msg.sizing, msg.memoryCap, msg.taskId)
+    msg.wantExpectedDuration, msg.sizing, msg.memoryCap, msg.taskId,
+    msg.partialTree)
   w.data
 
 proc decodeLeaseFinished*(payload: string;
@@ -2259,9 +2279,10 @@ proc decodeLeaseFinished*(payload: string;
   var sizing = noFinishSizing()
   var memoryCap = FinishMemoryCap(present: false)
   var taskId = ""
+  var partialTree = false
   if r.remaining != 0:
     if not r.readFinishTotalsBlock(totals, profile, wantExpected, sizing,
-        memoryCap, taskId):
+        memoryCap, taskId, partialTree):
       return lfdMalformedPayload
   if r.remaining != 0: return lfdMalformedPayload
   var finish: LeaseFinish
@@ -2292,7 +2313,8 @@ proc decodeLeaseFinished*(payload: string;
     sizing: sizing,
     wantExpectedDuration: wantExpected,
     memoryCap: memoryCap,
-    taskId: taskId
+    taskId: taskId,
+    partialTree: partialTree
   )
   lfdOk
 

@@ -2982,7 +2982,8 @@ proc runJobserverVerb(args: seq[string];
         totals = completion.totals,
         cpuProfile = completion.cpuProfile,
         sizing = completion.finishSizing(),
-        memoryCap = capBlock)
+        memoryCap = capBlock,
+        partialTree = completion.figuresCoverPartOfTree())
       lease.release()
       pressure.reportEnded(session)
       session.closeSession()
@@ -3182,7 +3183,8 @@ proc runJobserverVerb(args: seq[string];
         totals = completion.totals,
         cpuProfile = completion.cpuProfile,
         sizing = completion.finishSizing(),
-        memoryCap = capBlock)
+        memoryCap = capBlock,
+        partialTree = completion.figuresCoverPartOfTree())
       code = exitCodeOf(completion)
       ran = true
       lease.release()

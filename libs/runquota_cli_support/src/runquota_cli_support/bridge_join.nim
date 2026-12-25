@@ -501,7 +501,8 @@ when defined(posix):
           processCount = completion.processCount,
           totals = completion.totals,
           cpuProfile = completion.cpuProfile,
-          sizing = completion.finishSizing())
+          sizing = completion.finishSizing(),
+          partialTree = completion.figuresCoverPartOfTree())
         lease.release()
         session.closeSession()
       except RunQuotaClientError as error:

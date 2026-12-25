@@ -429,7 +429,8 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
         totals = completion.totals,
         cpuProfile = completion.cpuProfile,
         sizing = completion.finishSizing(),
-        memoryCap = capBlock
+        memoryCap = capBlock,
+        partialTree = completion.figuresCoverPartOfTree()
       )
     except CatchableError as lost:
       result.daemonLost = lost.msg

@@ -386,3 +386,16 @@ type
       ## Linux: read the leaf's `memory.events.local` and `memory.peak`
       ## once the root is reaped, to classify the end (the tree is in a
       ## memory-capped leaf of its own, and the stage includes the reads).
+
+func figuresCoverPartOfTree*(completion: ProcessCompletion): bool =
+  ## Whether the completion's peak and CPU may cover only part of the tree.
+  ##
+  ## The wait for the root counts a descendant only once its parent reaped
+  ## it, and a root that dies of a signal has usually reaped none, so a
+  ## multi-GB tree then reads as the few MB of its root. The figures still
+  ## cover the tree when something counted every process of it, reaped or
+  ## not: its own cgroup leaf (`memory.peak`) or its Job Object. The macOS
+  ## footprint walk does not qualify, because it sees only the instants it
+  ## looks at.
+  completion.signaled and
+    completion.memoryPeakSource notin {mpsCgroup, mpsJob}

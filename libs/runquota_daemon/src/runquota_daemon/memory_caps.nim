@@ -383,6 +383,10 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    A peak from `ru_maxrss` or tree sampling never feeds M: those are
   ##    lower bounds of another mechanism. M is reported; it no longer sets
   ##    the cap, which is computed from P (`grantMemoryCap`).
+  ## 5. A PEAK OF PART OF THE TREE IS A LOWER BOUND
+  ##    (`LeaseFinishedMessage.partialTree`): it enters the window only when
+  ##    the row has a P and the peak is above it, so it can raise the figure
+  ##    and never lower it or found one. It is not the recent peak either.
   let capBlock = finish.memoryCap
   let breach = finishBreachesCap(finish)
   let measuredSuccess = finish.finish.kind == lfSucceeded and
@@ -410,7 +414,7 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
         capBlock.treePeakBytes
       else: observedPeakBytes
     row.lastBreachUnixMillis = nowMillis
-  elif observedPeakBytes > 0'u64:
+  elif observedPeakBytes > 0'u64 and not finish.partialTree:
     row.recentPeakMemoryBytes = observedPeakBytes
   let succeededRun = finish.finish.kind == lfSucceeded
   let figureBefore = row.conservativeMemoryBytes
@@ -419,9 +423,15 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   of mfRanToEnd:
     # Above P, a peak can only raise P, whichever older one it pushes out:
     # P or something larger stays in the window beside it. Without a P (0)
-    # every peak is above it, and there is nothing to lower.
-    if treePeak > 0'u64 and
-        (succeededRun or treePeak > corroboratedPeakBytes(row)):
+    # every peak is above it, and there is nothing to lower. A peak of part
+    # of the tree founds no figure, so it also needs a P to be above.
+    let corroborated = corroboratedPeakBytes(row)
+    let entersWindow =
+      if finish.partialTree:
+        corroborated > 0'u64 and treePeak > corroborated
+      else:
+        treePeak > 0'u64 and (succeededRun or treePeak > corroborated)
+    if entersWindow:
       row.peakWindow.keepNewest(treePeak)
     if succeededRun:
       row.recentFinishes.keepNewest(MemoryFinish(kind: mfRanToEnd))

@@ -138,6 +138,29 @@ suite "sizing codec":
     var got: LeaseFinishedMessage
     check decodeLeaseFinished(prefix & w.data, got) == lfdMalformedPayload
 
+  test "a finish of part of the tree sets bit 9 alone, and decodes":
+    # `PartialTreeMinor`. Mutation: not writing the bit (the decoded finish
+    # then says nothing, and the daemon records it as complete).
+    var sent = LeaseFinishedMessage(sessionId: sessionId(1),
+      leaseId: leaseId(2), finish: crashed(15'u32),
+      diagnostic: okDiagnostic())
+    let bare = encodeLeaseFinished(sent)
+    sent.partialTree = true
+    let bytes = encodeLeaseFinished(sent)
+    var w = writer()
+    w.writeU32(512'u32)
+    check bytes == bare & w.data
+    var got: LeaseFinishedMessage
+    check decodeLeaseFinished(bytes, got) == lfdOk
+    check got.partialTree
+    var plain: LeaseFinishedMessage
+    check decodeLeaseFinished(bare, plain) == lfdOk
+    check not plain.partialTree
+    # The first bit past the last one defined is still refused.
+    var next = writer()
+    next.writeU32(1024'u32)
+    check decodeLeaseFinished(bare & next.data, plain) == lfdMalformedPayload
+
   test "QuerySizing round trips and refuses unknown values":
     let sent = QuerySizingMessage(what: swSizing, project: "p",
       entryPoint: "build", cpus: @[2'u32, 8, 16], quantilePpm: 950_000,

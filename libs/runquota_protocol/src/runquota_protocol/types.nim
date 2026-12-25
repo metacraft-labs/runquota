@@ -693,6 +693,11 @@ type
       ## it applied, its basis, the tree's peak by the cap's own mechanism
       ## and the breach flags (presence bit 6 of the totals block,
       ## `MemoryCapMinor`). Sent only towards a daemon at that minor.
+    partialTree*: bool
+      ## The figures cover only part of the tree: its root died of a signal
+      ## and nothing had counted the whole tree (presence bit 9 of the
+      ## totals block, `PartialTreeMinor`). The peak is then a lower bound,
+      ## and the execution is recorded `degraded`.
 
   LeaseFinishedAckMessage* = object
     sessionId*: SessionId
