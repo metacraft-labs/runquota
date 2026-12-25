@@ -26,6 +26,7 @@ import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/store_files
 import runquota_observation_store
+import runquota_persistence
 
 proc testConfig(root: string): DaemonConfig =
   DaemonConfig(
@@ -63,6 +64,8 @@ suite "the daemon applies the narrower's finding":
       stopAmbientSampler()
       stopRetentionSweeper()
       stopObservationWriter()
+      stopEstimateStore(daemon.estimateStore)
+      closePooledConnections()
     check not daemon.observationCaptureEnabled
     check not storeFileFindingPending()
     checkpoint(daemon.observationStore.report)

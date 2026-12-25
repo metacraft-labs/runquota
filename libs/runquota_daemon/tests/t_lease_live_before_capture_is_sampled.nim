@@ -29,6 +29,7 @@ import std/[os, tables, tempfiles, unittest]
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_observation_store
+import runquota_persistence
 
 proc testConfig(root: string): DaemonConfig =
   DaemonConfig(
@@ -66,6 +67,8 @@ suite "a lease live before the store is installed":
       stopAmbientSampler()
       stopRetentionSweeper()
       stopObservationWriter()
+      stopEstimateStore(daemon.estimateStore)
+      closePooledConnections()
     require ambientSamplerActive()
     check ambientLiveLeaseCount() == 1
     # And the run is sampled: the window a finish would be judged on holds

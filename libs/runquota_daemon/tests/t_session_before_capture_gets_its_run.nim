@@ -30,6 +30,7 @@ import std/[os, tables, tempfiles, unittest]
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_observation_store
+import runquota_persistence
 import runquota_protocol
 
 proc testConfig(root: string): DaemonConfig =
@@ -78,6 +79,8 @@ suite "a session registered before capture came on":
       stopAmbientSampler()
       stopRetentionSweeper()
       stopObservationWriter()
+      stopEstimateStore(daemon.estimateStore)
+      closePooledConnections()
     require daemon.observationCaptureEnabled
     check daemon.observationRunIds.hasKey(1'u64)
     check daemon.observationRunIds.hasKey(2'u64)
@@ -108,6 +111,8 @@ suite "a session registered before capture came on":
       stopAmbientSampler()
       stopRetentionSweeper()
       stopObservationWriter()
+      stopEstimateStore(daemon.estimateStore)
+      closePooledConnections()
     require daemon.observationCaptureEnabled
     # A session with no run, after the hand-over.
     daemon.addSession(7'u64, "no-run", monoMillis())

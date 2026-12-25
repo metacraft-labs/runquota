@@ -40,6 +40,7 @@ import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/learned_width
 import runquota_observation_store
+import runquota_persistence
 import runquota_protocol
 
 import ../../../tests/support/reasoned_skip
@@ -115,6 +116,8 @@ suite "the learned width judges the busiest sample":
         stopAmbientSampler()
         stopRetentionSweeper()
         stopObservationWriter()
+      stopEstimateStore(daemon.estimateStore)
+      closePooledConnections()
     require ambientSamplerActive()
     # THE WINDOW OPENS ONCE THE SAMPLER IS SAMPLING. Its first reading can
     # come late: on Windows the first performance-counter query takes most
