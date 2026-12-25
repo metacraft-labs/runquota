@@ -21,6 +21,11 @@
 ##   inside an interval; anyone else's never leave, and the cursor passes
 ##   them. Mutation: the interval check taking every row of a consenting
 ##   owner (the row from before the interval ships).
+## * Erasures that cannot be read refuse the export: nothing is written and
+##   the cursor stays, so an erased row waiting in the journal never ships.
+##   Mutation: the failed read of `fleet_erasure` taken for an empty table
+##   (the erased run ships), or the failed read of the executions under an
+##   erased run taken for none (the export fails later, for another reason).
 ## * The cursor: an export without an ack re-exports the same range; an ack
 ##   past the last export is refused; a failure keeps the cursor and is
 ##   recorded; the batch limit and ``remaining`` hold.
@@ -255,6 +260,70 @@ suite "consent and erasure":
     exported = store.exportSince(owners, 0, dir / "spool", 5300)
     check exported.ok
     check personRuns(exported.artifacts, consentService) == "s2"
+
+  test "an export that cannot read the erasures refuses, and ships nothing":
+    # FALSIFYING MUTATION: taking the failed read of `fleet_erasure` for an
+    # empty table ships the erased run and moves nothing to stop it.
+    let dir = createTempDir("rqfleet_erasure_read_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.setShareConsent(Person, true, 1000).sharing
+    check store.write([run("p1", Person, 1200)],
+      [execution("p1", hw, Person, 1200)])
+    # Off: p1 is erased while its entries still wait in the journal.
+    check store.setShareConsent(Person, false, 3000).erasurePending
+    # The export window is what was journaled BEFORE the erasure, so the
+    # artifact itself needs nothing from `fleet_erasure`: only the decision
+    # whether p1 is erased does.
+    let window = parseInt(scalar(store.path, "select count(*) from " &
+      "ship_journal where seq < (select min(seq) from ship_journal where " &
+      "table_name = 'fleet_erasure');"))
+    # VACUITY GUARD: the window holds p1, inside its consent interval.
+    check scalar(store.path, "select count(*) from ship_journal where " &
+      "seq < (select min(seq) from ship_journal where table_name = " &
+      "'fleet_erasure') and table_name = 'runs' and owner_uid = " &
+      $Person & ";") == "1"
+    let ackedBefore = store.fleetStatus().ackedSeq
+    let spool = dir / "spool"
+    # The table cannot be read: renamed away from another connection.
+    check runSqlite(store.path,
+      "alter table fleet_erasure rename to fleet_erasure_away;").ok
+    var exported = store.exportSince(owners, window, spool, 3600)
+    checkpoint exported.detail
+    check not exported.ok
+    check "could not read the fleet erasures" in exported.detail
+    check exported.artifacts.len == 0
+    check personRuns(exported.artifacts, consentPerson) == ""
+    check store.fleetStatus().ackedSeq == ackedBefore
+    var written: seq[string] = @[]
+    if dirExists(spool):
+      for path in walkDir(spool):
+        written.add(path.path)
+    checkpoint "in the spool: " & written.join(", ")
+    check written.len == 0
+    # NEGATIVE CONTROL: readable again, the same export works and p1, which
+    # is erased, is still not in it.
+    check runSqlite(store.path,
+      "alter table fleet_erasure_away rename to fleet_erasure;").ok
+    exported = store.exportSince(owners, window, spool, 3700)
+    checkpoint exported.detail
+    check exported.ok
+    check personRuns(exported.artifacts, consentPerson) == ""
+    # The executions under an erased run cannot be read: refused for that
+    # reason, before anything is copied.
+    check runSqlite(store.path,
+      "alter table executions rename to executions_away;").ok
+    exported = store.exportSince(owners, window, spool, 3800)
+    checkpoint exported.detail
+    check not exported.ok
+    check "could not read the executions under an erased run" in
+      exported.detail
+    check store.fleetStatus().ackedSeq == ackedBefore
+    check runSqlite(store.path,
+      "alter table executions_away rename to executions;").ok
 
   test "consent and erasure travel in the owner's artifact, and backfill":
     let dir = createTempDir("rqfleet_share_ship_", "")

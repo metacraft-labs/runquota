@@ -1445,7 +1445,9 @@ export, a merge and a fleet artifact never carry them.
 Everyone else's rows never leave the host, and the cursor passes them. And
 in either class, a row that started before its owner's latest erasure
 (`fleet_erasure`, below) is never exported again, whatever the listing, the
-interval, the cursor or a backfill says.
+interval, the cursor or a backfill says. An export that cannot read the
+erasures, or the executions under an erased run, is refused: it writes
+nothing, the cursor stays, and the shipper tries again.
 
 **Consent: `runquota fleet share on|off`.** Any owner may open or close
 their own consent (`ShareConsent`, protocol minor 31). The daemon takes the

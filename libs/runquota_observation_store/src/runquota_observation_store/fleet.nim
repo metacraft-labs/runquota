@@ -849,32 +849,46 @@ proc serviceOwners(path: string; owners: FleetOwners;
     if uid notin seen and owners.ownerNamed(uid, $uid, none(string)):
       result.incl(uid)
 
-proc erasures(path: string): Table[int64, int64] =
-  ## Each owner's latest erasure: every row of that owner that started
-  ## before it is never exported again.
+proc erasures(path: string; erased: var Table[int64, int64]): string =
+  ## Each owner's latest erasure into ``erased``: every row of that owner
+  ## that started before it is never exported again. "" when the table was
+  ## read, else why it was not.
+  ##
+  ## A FAILED READ IS NOT "NOTHING ERASED". Taken for an empty table, it
+  ## would let the export ship every erased row in its window, and a
+  ## backfill puts an owner's whole history there; a shipped row cannot be
+  ## called back. So the caller refuses the export instead.
   let outcome = runSqlite(path, "select owner_uid || '|' || " &
     "max(erased_before_unix_millis) from fleet_erasure group by owner_uid;")
+  if not outcome.ok:
+    return outcome.error
   for line in outcome.lines:
     let f = line.split('|')
     if f.len == 2:
       let owner = optInt(f[0])
       let before = optInt(f[1])
       if owner.isSome and before.isSome:
-        result[owner.get] = before.get
+        erased[owner.get] = before.get
+  ""
 
 proc erasedRunExecutions(path: string; hostId: string;
-                         erasures: Table[int64, int64]): HashSet[string] =
+                         erasures: Table[int64, int64];
+                         executions: var HashSet[string]): string =
   ## The executions of ``hostId`` whose RUN an erasure covers, whoever owns
-  ## the execution: a run's executions are erased with it, so a run erased
-  ## once never travels again as an execution's parent.
+  ## the execution, into ``executions``: a run's executions are erased with
+  ## it, so a run erased once never travels again as an execution's parent.
+  ## "" when every read worked, else why one did not (see ``erasures``).
   for owner, before in erasures:
     let outcome = runSqlite(path, "select hex(e.execution_id) from " &
       "executions e join runs r on r.host_id = e.host_id and r.run_id = " &
       "e.run_id where e.host_id = " & encodeText(hostId) & " and " &
       "r.owner_uid = " & $owner & " and r.started_at_unix_millis < " &
       $before & ";")
+    if not outcome.ok:
+      return outcome.error
     for line in outcome.lines:
-      result.incl(hexText(line))
+      executions.incl(hexText(line))
+  ""
 
 proc erased(erasures: Table[int64, int64]; owner: int64;
             startedAt: Option[int64]): bool =
@@ -1213,12 +1227,21 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
   let intervals = consentIntervals(store.path)
   # An erasure is a condition on every owner, listed or consenting: a row
   # erased once never ships again, whatever the cursor or a backfill holds.
-  let erasedBefore = erasures(store.path)
-  let underErasedRuns =
-    if erasedBefore.len > 0 and entries.len > 0:
-      erasedRunExecutions(store.path, entries[0].hostId, erasedBefore)
-    else:
-      initHashSet[string]()
+  # Nothing is written and the cursor stays when they cannot be read: the
+  # shipper sees a failure and tries again (`erasures`).
+  var erasedBefore = initTable[int64, int64]()
+  let erasureFailure = erasures(store.path, erasedBefore)
+  if erasureFailure.len > 0:
+    result.detail = "could not read the fleet erasures: " & erasureFailure
+    return
+  var underErasedRuns = initHashSet[string]()
+  if erasedBefore.len > 0 and entries.len > 0:
+    let runFailure = erasedRunExecutions(store.path, entries[0].hostId,
+      erasedBefore, underErasedRuns)
+    if runFailure.len > 0:
+      result.detail = "could not read the executions under an erased " &
+        "run: " & runFailure
+      return
   var byClass: array[ConsentClass, seq[JournalEntry]]
   for e in entries:
     if e.owner.isNone:
