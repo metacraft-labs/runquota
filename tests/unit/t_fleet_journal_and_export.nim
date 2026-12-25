@@ -26,6 +26,12 @@
 ##   Mutation: the failed read of `fleet_erasure` taken for an empty table
 ##   (the erased run ships), or the failed read of the executions under an
 ##   erased run taken for none (the export fails later, for another reason).
+## * An export rests on complete reads or does not happen: consent intervals
+##   or owner names that cannot be read refuse it and the cursor stays.
+##   Mutations: either failed read taken for an empty answer (an ok export
+##   without the consenting owner's, or the listed service's, run). Pruned
+##   counters that cannot be read are unknown in the status, not zero, and
+##   refuse the export. Mutation: that read taken for no counters.
 ## * The cursor: an export without an ack re-exports the same range; an ack
 ##   past the last export is refused; a failure keeps the cursor and is
 ##   recorded; the batch limit and ``remaining`` hold.
@@ -324,6 +330,96 @@ suite "consent and erasure":
     check store.fleetStatus().ackedSeq == ackedBefore
     check runSqlite(store.path,
       "alter table executions_away rename to executions;").ok
+
+  test "an export that cannot read the consent intervals refuses, and the cursor stays":
+    # FALSIFYING MUTATION: taking the failed read of `fleet_consent` for
+    # "nobody consented" exports nothing of p1 and answers ok, so the ack
+    # that follows moves the cursor past p1 for good.
+    let dir = createTempDir("rqfleet_consent_read_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.setShareConsent(Person, true, 1000).sharing
+    # The consent entry itself ships and is acknowledged first, so what is
+    # left in the window needs nothing from `fleet_consent` but the decision
+    # whether p1 may ship.
+    var exported = store.exportSince(owners, 0, dir / "spool", 1100)
+    check exported.ok
+    check store.ackExport(exported.lastSeq, false, "", 0, 1100) == ""
+    check store.write([run("p1", Person, 1200)],
+      [execution("p1", hw, Person, 1200)])
+    let ackedBefore = store.fleetStatus().ackedSeq
+    check runSqlite(store.path,
+      "alter table fleet_consent rename to fleet_consent_away;").ok
+    exported = store.exportSince(owners, 0, dir / "spool", 1300)
+    checkpoint exported.detail
+    check not exported.ok
+    check "could not read the consent intervals" in exported.detail
+    check exported.artifacts.len == 0
+    check store.fleetStatus().ackedSeq == ackedBefore
+    # NEGATIVE CONTROL: readable again, p1 ships.
+    check runSqlite(store.path,
+      "alter table fleet_consent_away rename to fleet_consent;").ok
+    exported = store.exportSince(owners, 0, dir / "spool", 1400)
+    checkpoint exported.detail
+    check exported.ok
+    check personRuns(exported.artifacts, consentPerson) == "p1"
+
+  test "an export that cannot read the owner names refuses, and the cursor stays":
+    # FALSIFYING MUTATION: taking the failed read of `users` for "nobody
+    # listed by name" judges the `ci-*` service a person who never
+    # consented, so its run is passed by the cursor and never ships.
+    let dir = createTempDir("rqfleet_users_read_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.write([run("s1", Service, 1200)],
+      [execution("s1", hw, Service, 1200)])
+    let ackedBefore = store.fleetStatus().ackedSeq
+    check runSqlite(store.path, "alter table users rename to users_away;").ok
+    var exported = store.exportSince(owners, 0, dir / "spool", 1300)
+    checkpoint exported.detail
+    check not exported.ok
+    check "could not read the owner names" in exported.detail
+    check exported.artifacts.len == 0
+    check store.fleetStatus().ackedSeq == ackedBefore
+    # NEGATIVE CONTROL: readable again, the service's run ships.
+    check runSqlite(store.path, "alter table users_away rename to users;").ok
+    exported = store.exportSince(owners, 0, dir / "spool", 1400)
+    checkpoint exported.detail
+    check exported.ok
+    check personRuns(exported.artifacts, consentService) == "s1"
+
+  test "pruned counters that cannot be read are unknown, not zero, and no export runs":
+    # FALSIFYING MUTATION: taking the failed read of
+    # `fleet_unshipped_pruned` for no counters reports zero pruned rows and
+    # lets the export run.
+    let dir = createTempDir("rqfleet_pruned_read_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.write([run("s1", Service, 1200)],
+      [execution("s1", hw, Service, 1200)])
+    check runSqlite(store.path, "alter table fleet_unshipped_pruned rename " &
+      "to fleet_unshipped_pruned_away;").ok
+    let status = store.fleetStatus()
+    check status.ok
+    checkpoint status.unshippedPrunedFailure
+    check status.unshippedPrunedFailure.len > 0
+    check status.unshippedPruned.len == 0
+    let exported = store.exportSince(owners, 0, dir / "spool", 1300)
+    checkpoint exported.detail
+    check not exported.ok
+    check "could not read the unshipped-pruned counters" in exported.detail
+    check runSqlite(store.path, "alter table fleet_unshipped_pruned_away " &
+      "rename to fleet_unshipped_pruned;").ok
+    check store.fleetStatus().unshippedPrunedFailure == ""
 
   test "consent and erasure travel in the owner's artifact, and backfill":
     let dir = createTempDir("rqfleet_share_ship_", "")

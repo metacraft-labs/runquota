@@ -1445,9 +1445,11 @@ export, a merge and a fleet artifact never carry them.
 Everyone else's rows never leave the host, and the cursor passes them. And
 in either class, a row that started before its owner's latest erasure
 (`fleet_erasure`, below) is never exported again, whatever the listing, the
-interval, the cursor or a backfill says. An export that cannot read the
-erasures, or the executions under an erased run, is refused: it writes
-nothing, the cursor stays, and the shipper tries again.
+interval, the cursor or a backfill says. An export rests on complete reads
+or does not happen: one that cannot read the erasures, the executions under
+an erased run, the consent intervals, the owner names, the extension tables'
+shape or the pruned-before-export counters is refused. It writes nothing,
+the cursor stays, and the shipper tries again.
 
 **Consent: `runquota fleet share on|off`.** Any owner may open or close
 their own consent (`ShareConsent`, protocol minor 31). The daemon takes the
@@ -1592,7 +1594,10 @@ never the token):
            "forced_after_deferral": 0, "unshipped_pruned": {"executions": 2}}}
 ```
 
-`store` is `null` while capture is off. The `fleet-ship` measurement (on by
+`store` is `null` while capture is off. When the pruned-before-export
+counters cannot be read, `unshipped_pruned` is `null` and
+`unshipped_pruned_error` says why: the counts are unknown, not zero, and no
+export runs until they can be read. The `fleet-ship` measurement (on by
 default, `runquotad --measurement fleet-ship=off`) is the daemon-side switch
 for the journal; it does nothing on a host without `[fleet]`.
 

@@ -5044,7 +5044,12 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
     ",\"deferring_since_unix_millis\":" &
       optMillis(status.deferringSinceUnixMillis) &
     ",\"forced_after_deferral\":" & $status.forcedAfterDeferral &
-    ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
+    # Counters that could not be read are unknown, not zero: null, with why.
+    (if status.unshippedPrunedFailure.len > 0:
+      ",\"unshipped_pruned\":null,\"unshipped_pruned_error\":" &
+        jsonEscape(status.unshippedPrunedFailure) & "}}"
+    else:
+      ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}")
 
 # ---------------------------------------------------------------------------
 # Store answers off the lock: at most `StoreAnswerSlots[kind]` of each kind

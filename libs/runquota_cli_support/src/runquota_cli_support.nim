@@ -1883,8 +1883,12 @@ proc runThinApp*(programName: string): int =
               "  failures: ", store{"consecutive_failures"}.getBiggestInt
             if store{"last_error"}.kind == JString:
               echo "last error: ", store{"last_error"}.getStr
-            for table, rows in store{"unshipped_pruned"}.pairs:
-              echo "pruned before export: ", table, " ", rows.getBiggestInt
+            if store{"unshipped_pruned"}.kind == JObject:
+              for table, rows in store{"unshipped_pruned"}.pairs:
+                echo "pruned before export: ", table, " ", rows.getBiggestInt
+            else:
+              echo "pruned before export: unknown, the counters could not ",
+                "be read: ", store{"unshipped_pruned_error"}.getStr
         return 0
       else:
         return unwired()

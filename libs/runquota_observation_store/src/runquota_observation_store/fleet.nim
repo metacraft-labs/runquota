@@ -117,6 +117,9 @@ type
     nextAttemptAtUnixMillis*: Option[int64]
     lastError*: string
     unshippedPruned*: seq[(string, int64)]
+    unshippedPrunedFailure*: string
+      ## "" when the counters were read; else why not, and
+      ## ``unshippedPruned`` is then empty because it is unknown, not zero.
     deferringSinceUnixMillis*: Option[int64]
       ## When the daemon began deferring exports because a lease was live
       ## (`deferExport`); none when it is not deferring.
@@ -311,14 +314,20 @@ proc ensureExtensionJournalTriggers*(store: ObservationStore): bool =
 # Status
 # ---------------------------------------------------------------------------
 
-proc readUnshippedPruned(path: string): seq[(string, int64)] =
+proc readUnshippedPruned(path: string;
+                         counters: var seq[(string, int64)]): string =
+  ## The pruned-before-export counters into ``counters``. "" when read, else
+  ## why not: a failed read is not "nothing pruned".
   let outcome = runSqlite(path,
     "select hex(table_name) || '|' || row_count from fleet_unshipped_pruned " &
     "order by table_name;")
+  if not outcome.ok:
+    return outcome.error.strip()
   for line in outcome.lines:
     let parts = line.split('|')
     if parts.len == 2:
-      result.add((hexText(parts[0]), optInt(parts[1]).get(0)))
+      counters.add((hexText(parts[0]), optInt(parts[1]).get(0)))
+  ""
 
 proc fleetStatus*(store: ObservationStore): FleetStatus =
   ## What ``runquota fleet status`` reports. Never raises.
@@ -341,7 +350,8 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
     # Never configured: no row, the journal off, nothing pending.
     let pending = runSqlite(store.path, "select count(*) from ship_journal;")
     result.backlog = optInt(pending.output.strip()).get(0)
-    result.unshippedPruned = readUnshippedPruned(store.path)
+    result.unshippedPrunedFailure = readUnshippedPruned(store.path,
+      result.unshippedPruned)
     return
   let f = rows[0].split('|')
   if f.len != 10:
@@ -359,7 +369,8 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
   result.backlog = optInt(f[7]).get(0)
   result.deferringSinceUnixMillis = optInt(f[8])
   result.forcedAfterDeferral = optInt(f[9]).get(0)
-  result.unshippedPruned = readUnshippedPruned(store.path)
+  result.unshippedPrunedFailure = readUnshippedPruned(store.path,
+    result.unshippedPruned)
 
 # ---------------------------------------------------------------------------
 # AckExport
@@ -819,16 +830,22 @@ proc readEntries(path: string; afterSeq: int64; limit: int;
 
 proc serviceOwners(path: string; owners: FleetOwners;
                    candidates: HashSet[int64];
-                   namedServices: var HashSet[int64]): HashSet[int64] =
+                   namedServices: var HashSet[int64];
+                   failure: var string): HashSet[int64] =
   ## Which of ``candidates`` ``[fleet]`` names, by uid, principal or name;
   ## ``namedServices`` gets those of them whose names ``ci`` keeps
-  ## (``serviceAccountNamed``).
+  ## (``serviceAccountNamed``). ``failure`` says why ``users`` could not be
+  ## read: an owner listed by name would then be judged a person, and its
+  ## rows passed by the cursor, never to ship.
   if candidates.len == 0 or
       owners.shareOwners.len + owners.agentOwners.len == 0:
     return
   let outcome = runSqlite(path,
     "select owner_uid || '|' || hex(principal) || '|' || " &
     "coalesce(hex(name), '-') from users;")
+  if not outcome.ok:
+    failure = outcome.error.strip()
+    return
   var seen = initHashSet[int64]()
   for line in outcome.lines:
     let f = line.split('|')
@@ -899,11 +916,16 @@ proc erased(erasures: Table[int64, int64]; owner: int64;
     return false
   startedAt.isNone or startedAt.get < erasures[owner]
 
-proc consentIntervals(path: string):
-    Table[int64, seq[(int64, Option[int64])]] =
+proc consentIntervals(path: string;
+    intervals: var Table[int64, seq[(int64, Option[int64])]]): string =
+  ## Each owner's consent intervals into ``intervals``. "" when read, else
+  ## why not: taken for "nobody consented", a failed read would pass every
+  ## consenting owner's rows by the cursor, never to ship.
   let outcome = runSqlite(path,
     "select owner_uid || '|' || opened_at_unix_millis || '|' || " &
     "coalesce(closed_at_unix_millis, '') from fleet_consent;")
+  if not outcome.ok:
+    return outcome.error.strip()
   for line in outcome.lines:
     let f = line.split('|')
     if f.len != 3:
@@ -912,7 +934,8 @@ proc consentIntervals(path: string):
     let opened = optInt(f[1])
     if owner.isNone or opened.isNone:
       continue
-    result.mgetOrPut(owner.get, @[]).add((opened.get, optInt(f[2])))
+    intervals.mgetOrPut(owner.get, @[]).add((opened.get, optInt(f[2])))
+  ""
 
 proc consented(intervals: Table[int64, seq[(int64, Option[int64])]];
                owner: int64; startedAt: Option[int64]): bool =
@@ -1161,18 +1184,23 @@ insert or ignore into art.projects select p.* from main.projects p
     else: "0") & ");\n")
   result.add("commit;\ndetach database art;\n")
 
-proc extensionTableSql(path: string): Table[string, string] =
-  ## Each extension table's ``create table`` text, as the store holds it.
+proc extensionTableSql(path: string; ddl: var Table[string, string]): string =
+  ## Each extension table's ``create table`` text, as the store holds it,
+  ## into ``ddl``. "" when read, else why not: without it the copy skips
+  ## every extension table, and the cursor would pass their rows.
   let outcome = runSqlite(path,
     "select hex(name) || '|' || hex(sql) from sqlite_master where type = " &
     "'table' and substr(name, 1, " & $extensionTablePrefix.len & ") = " &
     encodeText(extensionTablePrefix) & ";")
+  if not outcome.ok:
+    return outcome.error.strip()
   for line in outcome.lines:
     let f = line.split('|')
     if f.len == 2:
       let name = hexText(f[0])
       if isPlainIdentifier(name):
-        result[name] = hexText(f[1])
+        ddl[name] = hexText(f[1])
+  ""
 
 type ArtifactFileCreator* = proc (path: string): string {.nimcall, gcsafe.}
   ## Creates ``path`` EMPTY with access for the exporting account only, ""
@@ -1199,6 +1227,12 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
   if not status.ok:
     result.detail = "fleet state unreadable: " & status.detail
     return
+  # AN EXPORT RESTS ON COMPLETE READS OR DOES NOT HAPPEN: every read below
+  # that fails refuses it, so nothing is written and the cursor stays.
+  if status.unshippedPrunedFailure.len > 0:
+    result.detail = "could not read the unshipped-pruned counters: " &
+      status.unshippedPrunedFailure
+    return
   var entries: seq[JournalEntry] = @[]
   var detail = ""
   if not readEntries(store.path, status.ackedSeq, limit + 1, entries,
@@ -1223,8 +1257,17 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
     if e.owner.isSome:
       candidates.incl(e.owner.get)
   var namedServices = initHashSet[int64]()
-  let service = serviceOwners(store.path, owners, candidates, namedServices)
-  let intervals = consentIntervals(store.path)
+  var ownersFailure = ""
+  let service = serviceOwners(store.path, owners, candidates, namedServices,
+    ownersFailure)
+  if ownersFailure.len > 0:
+    result.detail = "could not read the owner names: " & ownersFailure
+    return
+  var intervals = initTable[int64, seq[(int64, Option[int64])]]()
+  let consentFailure = consentIntervals(store.path, intervals)
+  if consentFailure.len > 0:
+    result.detail = "could not read the consent intervals: " & consentFailure
+    return
   # An erasure is a condition on every owner, listed or consenting: a row
   # erased once never ships again, whatever the cursor or a backfill holds.
   # Nothing is written and the cursor stays when they cannot be read: the
@@ -1294,7 +1337,12 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       try: removeFile(partial)
       except CatchableError: discard
 
-  let extensionSql = extensionTableSql(store.path)
+  var extensionSql = initTable[string, string]()
+  let ddlFailure = extensionTableSql(store.path, extensionSql)
+  if ddlFailure.len > 0:
+    result.detail = "could not read the extension tables' shape: " &
+      ddlFailure
+    return
   var pruned = initOrderedTable[string, int64]()
   for consentClass in ConsentClass:
     let selected = byClass[consentClass]
@@ -1408,5 +1456,13 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
     result.detail = "could not record the export: " & store.lastError
     discardWritten(result.artifacts, "")
     return
-  result.unshippedPruned = readUnshippedPruned(store.path)
+  let prunedFailure = readUnshippedPruned(store.path, result.unshippedPruned)
+  if prunedFailure.len > 0:
+    # The range is recorded, so a re-export does not count its pruned rows
+    # twice; the artifacts are not sent without the counters they carry.
+    result.detail = "could not read the unshipped-pruned counters: " &
+      prunedFailure
+    result.unshippedPruned = @[]
+    discardWritten(result.artifacts, "")
+    return
   result.ok = true
