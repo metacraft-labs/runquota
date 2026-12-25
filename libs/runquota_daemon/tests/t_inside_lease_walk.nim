@@ -1,0 +1,148 @@
+## The `inside_lease` walk's answers, over a process table the test writes,
+## and the sentence a waiting `inside` request's diagnostic gains.
+##
+## The walk goes up from the requester by (pid, start stamp) and matches a
+## running lease's CHILD. Each case is one way the answer must come out:
+##
+## * INSIDE at the second hop, with the lease id and label. Mutation: the walk
+##   always answers `not-inside` (`t_inside_lease_is_shown` too).
+## * A PID ALONE IS NOT A MATCH: a hop whose pid is a lease child's but whose
+##   start stamp is not answers `not-inside`. Mutation: matching by pid alone.
+## * NOT-INSIDE at pid 1, and at a process with no parent.
+## * UNKNOWN, each with its reason, never `inside` or `not-inside`:
+##   `reused-pid` (a parent started after its child), `other-owner` (a hop of
+##   another uid before any match), `gone` (the requester is not there),
+##   `stamp-unreadable` (a hop's stamp reads 0, or no requester pid),
+##   and `other-owner` only for a match ABOVE a hop of another uid: a chain
+##   that crosses one (pid 1 at least) and matches nothing is `not-inside`.
+##   Mutation: crossing another uid ends the walk -- the crossing case
+##   answers `other-owner` (and `t_inside_lease_is_shown`'s control too).
+##   `hop-limit` (64 hops), `foreign-pid-namespace` (not walked).
+##   Mutation: no reused-pid check -- the chain is followed into the reused
+##   pid's ancestry and matches a lease there.
+## * THE WAITING DETAIL: an `inside` request's queued diagnostic keeps its
+##   message and gains the sentence in its detail; any other answer adds
+##   nothing. Mutation: the sentence left out.
+##
+## NO MOCKS of a boundary: the walk is pure over its reader, and the reader
+## is the only thing replaced; the real one reads `/proc`
+## (`t_inside_lease_is_shown`).
+
+import std/[strutils, tables, unittest]
+
+import runquota_core
+import runquota_ipc
+import runquota_protocol
+import runquota_daemon {.all.}
+import runquota_daemon/inside_lease
+
+const Me = 1000'u64
+
+proc table(rows: openArray[(uint64, ProcessHop)]): HopReader =
+  var known = initTable[uint64, ProcessHop]()
+  for (pid, hop) in rows:
+    known[pid] = hop
+  result = proc (processId: uint64): ProcessHop {.closure, gcsafe.} =
+    {.cast(gcsafe).}:
+      known.getOrDefault(processId, ProcessHop(found: false))
+
+proc hop(parent, stamp: uint64; uid = Me): ProcessHop =
+  ProcessHop(found: true, parentId: parent, startStamp: stamp, userId: uid,
+    userKnown: true)
+
+# A chain 40 -> 30 -> 20 -> 1, each started after its parent.
+let chain = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
+  (20'u64, hop(1, 200)), (1'u64, hop(0, 1))])
+
+suite "the inside_lease walk":
+  test "a requester whose grandparent is a running lease's child is inside it":
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 200, label: "outer")], chain)
+    check answer.kind == iaInside
+    check answer.leaseId == 7'u64
+    check answer.label == "outer"
+    check answer.insideLeaseJson == "{\"answer\":\"inside\",\"lease\":7}"
+
+  test "a pid that is a lease child's with another start stamp is no match":
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 199, label: "outer")], chain)
+    check answer.kind == iaNotInside
+
+  test "the walk ends not-inside at pid 1 and at a process with no parent":
+    check walkAncestors(40, Me, [], chain).kind == iaNotInside
+    let orphan = table([(9'u64, hop(0, 50))])
+    check walkAncestors(9, Me, [], orphan).kind == iaNotInside
+    check walkAncestors(9, Me, [], orphan).insideLeaseJson ==
+      "{\"answer\":\"not-inside\"}"
+
+  test "a parent that started after its child ends the walk: reused-pid":
+    # 30's parent pid 20 now names a process started after 30.
+    let reused = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
+      (20'u64, hop(1, 350)), (1'u64, hop(0, 1))])
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 350, label: "outer")], reused)
+    check answer.kind == iaUnknown
+    check answer.reason == iuReusedPid
+    check answer.insideLeaseJson ==
+      "{\"answer\":\"unknown\",\"reason\":\"reused-pid\"}"
+
+  test "a chain that crosses another uid and matches nothing: not-inside":
+    # Every real chain reaches a process of another owner: pid 1.
+    let rooted = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300)),
+      (20'u64, hop(1, 200, 0)), (1'u64, hop(0, 1, 0))])
+    check walkAncestors(40, Me, [], rooted).kind == iaNotInside
+
+  test "a lease above a hop of another uid is not attributed: other-owner":
+    let crossed = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 300, 0)),
+      (20'u64, hop(1, 200)), (1'u64, hop(0, 1, 0))])
+    let answer = walkAncestors(40, Me, [LeaseChild(leaseId: 7, processId: 20,
+      startStamp: 200)], crossed)
+    check answer.kind == iaUnknown
+    check answer.reason == iuOtherOwner
+
+  test "a requester that is gone, or a stamp that reads 0: unknown":
+    check walkAncestors(41, Me, [], chain).reason == iuGone
+    check walkAncestors(41, Me, [], chain).kind == iaUnknown
+    let blind = table([(40'u64, hop(30, 400)), (30'u64, hop(20, 0))])
+    check walkAncestors(40, Me, [], blind).reason == iuStampUnreadable
+    check walkAncestors(0, Me, [], chain).reason == iuStampUnreadable
+
+  test "64 hops without an answer: hop-limit":
+    var rows: seq[(uint64, ProcessHop)] = @[]
+    for i in 0'u64 ..< 70'u64:
+      rows.add((100'u64 + i, hop(101'u64 + i, 1000'u64 - i)))
+    let answer = walkAncestors(100, Me, [], table(rows))
+    check answer.kind == iaUnknown
+    check answer.reason == iuHopLimit
+
+  test "a peer in another pid namespace is not walked":
+    let answer = insideLeaseAnswer(40, Me, true, [LeaseChild(leaseId: 7,
+      processId: 40, startStamp: 400)])
+    check answer.kind == iaUnknown
+    check answer.reason == iuForeignPidNamespace
+
+  test "a request not yet answered reads as unknown, pending":
+    check InsideAnswer().isUnknown
+    check InsideAnswer().insideLeaseJson ==
+      "{\"answer\":\"unknown\",\"reason\":\"pending\"}"
+
+suite "the waiting detail of an inside request":
+  let waits = diagnostic(diagDenied, "waiting for resource budget",
+    "cpu 1000 of 2000 free")
+
+  test "an inside request keeps its message and gains the sentence":
+    let lease = LeaseRow(queueDiagnostic: waits, insideLease: InsideAnswer(
+      kind: iaInside, leaseId: 7, label: "outer"))
+    let shown = lease.leaseDecision(leaseDecisionQueued).diagnostic
+    check shown.message == waits.message
+    check shown.detail.startsWith(waits.detail & "; ")
+    check "this request comes from inside lease 7 (\"outer\") and names " &
+      "no parent" in shown.detail
+    check "RUNQUOTA_PARENT_LEASE" in shown.detail
+
+  test "any other answer adds nothing":
+    for answer in [InsideAnswer(kind: iaNotInside), InsideAnswer(),
+        unknownAnswer(iuHopLimit)]:
+      let lease = LeaseRow(queueDiagnostic: waits, insideLease: answer)
+      check lease.leaseDecision(leaseDecisionQueued).diagnostic.detail ==
+        waits.detail

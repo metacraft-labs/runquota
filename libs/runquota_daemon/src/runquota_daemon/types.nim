@@ -21,6 +21,7 @@ import ./vm_records
 import ./host_config
 import ./child_identity
 import ./log_budget
+import ./inside_lease
 
 export cpu_shape
 export vm_records
@@ -594,6 +595,11 @@ type
       ## lease file name the client itself as this lease's child, for the
       ## next daemon only: this run keeps the lease granted and releases it
       ## with the connection, as any granted lease.
+    insideLease*: InsideAnswer
+      ## Whether this host-lease request came from inside a running lease's
+      ## own tree while naming no parent (`inside_lease`), decided once,
+      ## when it was queued. Shown only; admission never reads it. A
+      ## sub-lease keeps the default and is shown with no answer.
     expectedMemoryBytes*: uint64
       ## The expected peak the request sent (`ExpectedMemoryBit`), 0 when it
       ## sent none. Kept for inspection only (`runquota leases --json` and
@@ -825,6 +831,10 @@ type
       ## Together with
       ## ``declaredRepositories`` at most
       ## ``MaxDeclaredIdentitiesPerConnection`` entries.
+    insideAnswer*: InsideAnswer
+      ## The `inside_lease` answer for the host-lease request frame being
+      ## handled, walked on this connection's worker BEFORE the frame took
+      ## the daemon-wide lock. Set and consumed by the same frame.
     preparedDeclaration*: PreparedDeclaration
       ## The store half of the `DeclareExtension` frame being handled, done
       ## on this connection's worker BEFORE the request took the daemon-wide
@@ -1120,6 +1130,12 @@ type
       ## ``PressureReport`` messages refused (unreadable, or naming a session
       ## this connection did not register). Counted rather than answered:
       ## the message is one-way.
+    selfWaitsTotal*: uint64
+      ## Host-lease requests answered `inside` a running lease since this
+      ## daemon started (`self_waits_total`); each request counts once.
+    selfWaitsLogged*: HashSet[(uint64, uint64)]
+      ## (lease, requesting session) pairs already written to the log, so
+      ## each is logged once.
     observationsRejected*: uint64
       ## Reports refused, for any reason. Every lost
       ## observation must be COUNTED, and a refusal is a loss: the client believes
