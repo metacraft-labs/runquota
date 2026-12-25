@@ -57,7 +57,7 @@ runs:
 
 | Attribute | Values | Default |
 |---|---|---|
-| `priority` | `urgent`, `high`, `normal`, `low` | `normal`; the `interactive` group is `high` |
+| `priority` | `urgent`, `high`, `normal`, `low` | `normal`, the `interactive` group included |
 | `cache_deadline` | a UTC time, or none | none |
 
 The cache deadline is when the session's provider prompt cache expires if it
@@ -137,7 +137,9 @@ requests in this order:
 3. **Then** the group with the higher priority goes first, then the one whose
    cache deadline is earliest (a group with none goes after every group with
    one), then the group that became busy first. Inside one group, a request's
-   own priority class and then its arrival decide.
+   own priority class and then its arrival decide. The `interactive` group is
+   the exception: it pools unrelated sessions, so each of its requests takes
+   its place from its own arrival, as if it were a group of its own.
 
 This is first come first served, not an equal split: a build that arrived
 first may take the whole machine, and the next one waits for the slots it
@@ -156,7 +158,7 @@ The keys are applied in turn, each only where the ones before it tie:
 | `priority` | the group with the higher priority |
 | `cache-deadline` | the group with the earliest cache deadline; none goes last |
 | `fair-share` | the group that has used the least CPU recently |
-| `arrival` | the group that became busy first |
+| `arrival` | the group that became busy first; in `interactive`, the request that arrived first |
 
 Every order ends with `arrival`, listed or not. Leaving `starvation` out
 removes the bound. `fair-share` divides the host equally between busy groups:
