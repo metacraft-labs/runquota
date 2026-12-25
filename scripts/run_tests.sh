@@ -207,7 +207,8 @@ fi
 # the output naming the cause.
 #
 # The library is the one `RUNQUOTA_SQLITE_LIBRARY` names (the dev shell sets
-# it; the binaries record it when they are built). The `sqlite3` TOOL is
+# it, and on Windows `repro.nim`'s dev environment does; the binaries record
+# it when they are built). The `sqlite3` TOOL is
 # needed too: the stores no longer run it, but many tests inspect and corrupt
 # a store with it.
 #
@@ -219,7 +220,9 @@ sqlite_missing=""
 if ! command -v sqlite3 >/dev/null 2>&1; then
   sqlite_missing="no sqlite3 tool on PATH"
 fi
-if [ -z "${RUNQUOTA_SQLITE_LIBRARY:-}" ] || [ ! -f "${RUNQUOTA_SQLITE_LIBRARY}" ]; then
+# A bare file name on Windows names the file in the system directory
+# (`scripts/resolve_sqlite_library.sh`).
+if ! bash "$(dirname "$0")/resolve_sqlite_library.sh" >/dev/null; then
   sqlite_missing="${sqlite_missing:+${sqlite_missing}; }RUNQUOTA_SQLITE_LIBRARY does not name a SQLite library"
 fi
 if [ -n "${sqlite_missing}" ]; then
@@ -238,7 +241,7 @@ if [ -n "${sqlite_missing}" ]; then
     echo "tests would fail for a reason that is not in this tree:" >&2
     echo "  t_observation_flush_contract, t_ambient_sample_atomicity," >&2
     echo "  t_hardware_run_tool_streams" >&2
-    echo "run inside 'nix develop', or set RUNQUOTA_ALLOW_MISSING_SQLITE=1" >&2
+    echo "run inside 'nix develop' (on Windows: 'repro exec'), or set RUNQUOTA_ALLOW_MISSING_SQLITE=1" >&2
     echo "to accept those failures on purpose" >&2
     exit 1
   fi

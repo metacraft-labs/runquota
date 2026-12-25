@@ -67,6 +67,13 @@ import repro_dsl_stdlib/packages/sh
 # nothing but ``std``.
 import "./docs/book-isonim/sibling_paths"
 
+const windowsSqliteLibrary = "winsqlite3.dll"
+  ## The SQLite library the stores load on Windows, in the dev environment
+  ## and in every test action: the operating system's own, which every
+  ## Windows host has. `sqlite_inproc` reads a bare file name in
+  ## `RUNQUOTA_SQLITE_LIBRARY` as that file in the system directory, never
+  ## as a name to search for, and `scripts/run_tests.sh` checks it there.
+
 const projectRootPath = currentSourcePath().parentDir()
   ## This repository's checkout root: the directory holding this file. Used to
   ## locate ``docs/book-isonim`` and, through it, the workspace root the book's
@@ -191,6 +198,13 @@ package runquota:
   devEnv:
     when not defined(windows):
       useFlakeDevShell()
+    else:
+      # The SQLite library the stores load, as the test actions name it
+      # (`windowsSqliteLibrary`, below). On Linux and macOS the flake's dev
+      # shell records nixpkgs' library; Windows has no flake shell, so
+      # without this `just test` (`scripts/run_tests.sh`) refuses to start
+      # in `repro exec`, and so does `ci-reprobuild.yml`'s cross-check.
+      setEnv "RUNQUOTA_SQLITE_LIBRARY", windowsSqliteLibrary
 
     activity "default"
     task "test",
@@ -423,7 +437,7 @@ package runquota:
       const testEnv =
         when defined(windows):
           @[("RUNQUOTA_CGROUP_ROOT", "off"),
-            ("RUNQUOTA_SQLITE_LIBRARY", "winsqlite3.dll")]
+            ("RUNQUOTA_SQLITE_LIBRARY", windowsSqliteLibrary)]
         else:
           @[("RUNQUOTA_CGROUP_ROOT", "off")]
       let executed = shell(

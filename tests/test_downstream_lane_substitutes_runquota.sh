@@ -53,6 +53,23 @@
 # goes to the real nix.
 set -euo pipefail
 
+# THIS TESTS THE LINUX LEG (`scripts/downstream_lane.sh`), which relocks a
+# Nix consumer and evaluates it; the Windows leg
+# (`scripts/downstream_lane_windows.ps1`) uses no Nix and is not tested here.
+# A Windows host has no Nix, so there this is a capability record in the
+# shape `tests/support/reasoned_skip.nim` gives every platform gap, not a
+# failure, and it comes before anything is created. Everywhere else a
+# missing `nix` is a broken dev shell, and fails below.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    if ! command -v nix >/dev/null; then
+      echo "CAPABILITY: nix = unavailable on windows (this tests the Linux downstream leg's Nix relock; the Windows leg needs no Nix)"
+      echo "test_downstream_lane_substitutes_runquota: SKIPPED (no nix on Windows)"
+      exit 0
+    fi
+    ;;
+esac
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LANE="$ROOT/scripts/downstream_lane.sh"
 # The physical path: on macOS `TMPDIR` under `nix develop` is
