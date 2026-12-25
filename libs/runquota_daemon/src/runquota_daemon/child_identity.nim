@@ -290,6 +290,56 @@ func witnessRefusal*(path, child, client, daemon, directory: string;
   ""
 
 when defined(linux):
+  const OverflowUidFile = "/proc/sys/kernel/overflowuid"
+
+  func userRefusal*(client: uint64; child, overflow: Option[uint64];
+                    hidden: bool): string =
+    ## Why a lease of the user `client`, whose child runs as `child` (none when
+    ## it cannot be read), has no witness, or "".
+    ##
+    ## `overflow` IS NOBODY IN PARTICULAR. In a user namespace every id without
+    ## a mapping reads as that one, so there two users can look the same; and
+    ## with none, when the kernel's setting cannot be read, nobody can say. Only
+    ## `client` is compared with it: a child or an owner that reads as it
+    ## belongs to `client` only when `client` does too.
+    if child.isNone:
+      return "the user of the lease's child cannot be read" &
+        (if hidden: ": /proc is mounted with hidepid; add the daemon to the " &
+          "group of its gid= option"
+        else: "")
+    if overflow.isNone:
+      return "the overflow user id cannot be read, so users may look alike"
+    if client == overflow.get:
+      return "the client's user reads as the overflow user id, so users " &
+        "cannot be told apart"
+    if child.get != client:
+      return "the lease's child runs as another user"
+    ""
+
+  func hidesOtherUsers*(mountinfo: string): bool =
+    ## Whether the last `/proc` of a `/proc/<pid>/mountinfo` text is mounted
+    ## with `hidepid`, which keeps other users' processes from a reader outside
+    ## its `gid=` group
+    ## (https://docs.kernel.org/filesystems/proc.html#mount-options).
+    for line in mountinfo.splitLines():
+      let fields = line.splitWhitespace()
+      if fields.len < 5 or fields[4] != "/proc": continue
+      result = false
+      for option in fields[^1].split(','):
+        if option.startsWith("hidepid="):
+          result = option notin ["hidepid=0", "hidepid=off"]
+
+  proc overflowUser*(file = OverflowUidFile): Option[uint64] =
+    ## The id that stands for every user without a mapping, or none when it
+    ## cannot be read: it is a setting, so no value is assumed
+    ## (https://man7.org/linux/man-pages/man7/user_namespaces.7.html).
+    try: some(uint64(parseBiggestUInt(readFile(file).strip())))
+    except CatchableError: none(uint64)
+
+  proc processesAreHidden(): bool =
+    try: hidesOtherUsers(readFile("/proc/self/mountinfo"))
+    except CatchableError: false
+
   proc readCgroupOf(process: string): string =
     try: cgroupOf(readFile("/proc/" & process & "/cgroup"))
     except CatchableError: ""
@@ -371,7 +421,8 @@ proc registerWitness*(path: string; childPid, childStamp, clientPid,
   ## `clientUser` comes from the connection's credentials. The child must run
   ## as that user, and the directory belong to it: a launcher that creates the
   ## cgroup owns it. A child that has already changed its user (`sudo`) costs
-  ## the lease its witness, no more.
+  ## the lease its witness, no more. So does a user that cannot be told from
+  ## others (`userRefusal`).
   problem = ""
   when defined(linux):
     let child = readCgroupOf($childPid)
@@ -380,9 +431,9 @@ proc registerWitness*(path: string; childPid, childStamp, clientPid,
     # process that inherited its pid.
     if childVerdict(childPid, childStamp) != cvAlive:
       return
-    if childUser != some(clientUser):
-      problem = "the lease's child runs as another user, or its user cannot " &
-        "be read"
+    problem = userRefusal(clientUser, childUser, overflowUser(),
+      childUser.isNone and processesAreHidden())
+    if problem.len > 0:
       return
     # A client that died as soon as it had reported the child is in no cgroup
     # at all. It is the very client a witness is for, so it is no refusal.

@@ -188,7 +188,12 @@ outlives its shell stays accounted for, also across a daemon restart. In
   only one that belongs to the client's user and holds the child, which must
   run as that user, and holds neither the client, nor the daemon, nor another
   lease's tree. A command that has already changed its user when it is
-  reported (`sudo`, `runuser`) therefore has no witness.
+  reported (`sudo`, `runuser`) therefore has no witness. Nor has one whose
+  user the daemon cannot tell from others: a daemon in a user namespace sees
+  every user without a mapping as the same id. When `/proc` is mounted with
+  `hidepid`, a daemon outside the group of its `gid=` option cannot read whose
+  process the child is, and `problem` says so; add the daemon's account to
+  that group.
 
 A process that leaves the cgroup, for example into a systemd unit or scope of
 its own, is not waited for: the cgroup is all the daemon looks at.

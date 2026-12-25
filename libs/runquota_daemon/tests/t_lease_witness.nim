@@ -13,7 +13,7 @@
 
 when defined(linux):
   import std/[os, osproc, strutils, unittest]
-  from std/posix import chmod, getuid
+  from std/posix import Stat, chmod, getuid, stat
 
   import runquota_daemon/child_identity
 
@@ -113,6 +113,8 @@ when defined(linux):
     test "a client that has ended is in no cgroup":
       # This process is the child; the client is one that has exited. So the
       # next rule decides, which is the daemon's: it is this process too.
+      # Unless the cgroup is not this user's (an ssh session's scope, a
+      # service that root started): whose it is comes first.
       let gone = startProcess("true", options = {poUsePath})
       let client = uint64(gone.processID)
       discard gone.waitForExit()
@@ -123,10 +125,14 @@ when defined(linux):
         echo "SKIPPED: this test runs in the root cgroup"
         skip()
       else:
+        var info: Stat
+        check stat(cstring(path), info) == 0
         var problem = ""
         discard registerWitness(path, own, processStartStamp(own), client,
           uint64(getuid()), [], problem)
-        check "the daemon is in it" in problem
+        checkpoint problem
+        check (if info.st_uid == getuid(): "the daemon is in it"
+          else: "it belongs to another user") in problem
 
     test "a child of another user is refused":
       let own = uint64(getCurrentProcessId())
