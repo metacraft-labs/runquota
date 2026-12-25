@@ -154,6 +154,14 @@ proc forgeEntry(daemon: var RunQuotaDaemon; vm: uint64;
                 entry: VirtualMachineRow) =
   daemon.forgeBytes(vm, encodeVmEntry(entry))
 
+proc unreadableStamp(processId: uint64): uint64 =
+  ## A VM process the daemon may not read: its start stamp is 0.
+  0'u64
+
+proc laterStamp(processId: uint64): uint64 =
+  ## The process's id now names a process that started later.
+  processStartStamp(processId) + 1'u64
+
 proc rechargedWithoutRow(daemon: RunQuotaDaemon): seq[uint64] =
   for lease in daemon.leases.values:
     if lease.recharged and not daemon.virtualMachines.hasKey(lease.id.value):
@@ -595,6 +603,150 @@ suite "which recorded VM binds after a restart":
         check next.virtualMachines.len == 1
         check next.leases[vm].vmEntryProblem == ""
       next.leaseFile.close()
+
+  test "a record with no start stamp for its VM process binds nothing, " &
+      "though the process runs, and its CID and name stay free " &
+      "(CONTROL: the same record with its stamp binds)":
+    # What an old record holds, or one written while the process could not
+    # be read: a pid with stamp 0. The pid alone cannot tell this process
+    # from another given its id later, so it may not take the VM's place.
+    for stamped in [true, false]:
+      checkpoint "the record carries the process's start stamp: " & $stamped
+      let root = scratchRoot("unstamped-" & $stamped)
+      defer: removeDir(root)
+      block first:
+        var daemon = testDaemon(root, "rq-vm-unstamped")
+        daemon.startLeaseFile()
+        let vm = daemon.startVm("vm", VmCid)
+        var lease = daemon.leases[vm]
+        require lease.childProcessId == uint64(getCurrentProcessId())
+        require lease.childStartStamp != 0'u64
+        if not stamped:
+          lease.childStartStamp = 0'u64
+        daemon.commitFileSlot(lease)
+        daemon.leases[vm] = lease
+      var next = testDaemon(root, "rq-vm-unstamped")
+      next.startLeaseFile()
+      require next.leaseFileRecharged == 1
+      let vm = next.theVm
+      if stamped:
+        check next.virtualMachines.len == 1
+        check next.leases[vm].vmEntryProblem == ""
+      else:
+        check next.virtualMachines.len == 0
+        check next.leases[vm].vmEntryProblem == "the record has no start " &
+          "stamp for the VM's process " & $getCurrentProcessId() &
+          ", so it cannot be told from a later process of that id"
+        # Nothing holds the name or the CID: a new VM of the owner takes both.
+        let fresh = next.startVm("vm", VmCid)
+        check next.virtualMachines.hasKey(fresh)
+        check next.virtualMachines[fresh].vsockCid == VmCid
+      next.leaseFile.close()
+
+  test "a VM process whose start stamp is missing on either side cannot " &
+      "be told from a later one; with both stamps it can":
+    # The check restore and VirtualMachineStarted apply. The cases below
+    # take both through the daemon.
+    check unstampedProcessProblem(42'u64, 0'u64, 7'u64) == "the record " &
+      "has no start stamp for the VM's process 42, so it cannot be told " &
+      "from a later process of that id"
+    check unstampedProcessProblem(42'u64, 7'u64, 0'u64) == "the start " &
+      "stamp of the VM's process 42 cannot be read, so it cannot be told " &
+      "from a later process of that id"
+    check unstampedProcessProblem(42'u64, 0'u64, 0'u64) == "the record " &
+      "has no start stamp for the VM's process 42, so it cannot be told " &
+      "from a later process of that id"
+    check unstampedProcessProblem(42'u64, 7'u64, 7'u64) == ""
+    # A different stamp is not this check's: childVerdict calls that reused.
+    check unstampedProcessProblem(42'u64, 7'u64, 8'u64) == ""
+
+  test "a record whose VM process id no kernel here hands out binds " &
+      "nothing, whatever its stamp says":
+    # A pid above the platform's range has no stamp to read. It was judged
+    # gone before this check existed, and still is: this case pins that, it
+    # is not evidence for the stamp check.
+    let tooLarge = when defined(windows): uint64(high(uint32)) + 7'u64
+                   else: uint64(high(int32)) + 7'u64
+    let root = scratchRoot("pid-range")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-pid-range")
+      daemon.startLeaseFile()
+      let vm = daemon.startVm("vm", VmCid)
+      var lease = daemon.leases[vm]
+      require lease.childStartStamp != 0'u64
+      lease.childProcessId = tooLarge
+      daemon.commitFileSlot(lease)
+      daemon.leases[vm] = lease
+    var next = testDaemon(root, "rq-vm-pid-range")
+    next.startLeaseFile()
+    require next.leaseFileRecharged == 1
+    check next.virtualMachines.len == 0
+    check next.leases[next.theVm].vmEntryProblem == "the VM's process " &
+      $tooLarge & " is gone"
+    next.leaseFile.close()
+
+  test "a record whose VM process cannot be read NOW binds nothing, nor " &
+      "one whose process was replaced after it was judged alive " &
+      "(CONTROL: read as recorded, it binds)":
+    for reader in ["recorded", "unreadable", "later"]:
+      checkpoint "the stamp read at restore: " & reader
+      let root = scratchRoot("restore-read-" & reader)
+      defer: removeDir(root)
+      block first:
+        var daemon = testDaemon(root, "rq-vm-restore-read")
+        daemon.startLeaseFile()
+        discard daemon.startVm("vm", VmCid)
+      var next = testDaemon(root, "rq-vm-restore-read")
+      case reader
+      of "unreadable": next.vmProcessStampReader = unreadableStamp
+      of "later": next.vmProcessStampReader = laterStamp
+      else: discard
+      next.startLeaseFile()
+      require next.leaseFileRecharged == 1
+      let vm = next.theVm
+      let pid = $getCurrentProcessId()
+      case reader
+      of "unreadable":
+        check next.virtualMachines.len == 0
+        check next.leases[vm].vmEntryProblem == "the start stamp of the " &
+          "VM's process " & pid & " cannot be read, so it cannot be told " &
+          "from a later process of that id"
+      of "later":
+        check next.virtualMachines.len == 0
+        check next.leases[vm].vmEntryProblem == "the VM's process " & pid &
+          " was replaced by another process of that id"
+      else:
+        check next.virtualMachines.len == 1
+        check next.leases[vm].vmEntryProblem == ""
+      next.leaseFile.close()
+
+  test "VirtualMachineStarted refuses a process whose start stamp cannot " &
+      "be read, and the lease stays granted (CONTROL: readable, accepted)":
+    for readable in [true, false]:
+      checkpoint "the VM process's stamp can be read: " & $readable
+      let root = scratchRoot("start-read-" & $readable)
+      defer: removeDir(root)
+      var daemon = testDaemon(root, "rq-vm-start-read")
+      daemon.startLeaseFile()
+      defer: daemon.leaseFile.close()
+      if not readable:
+        daemon.vmProcessStampReader = unreadableStamp
+      let vm = daemon.registerVm("vm")
+      let pid = uint64(getCurrentProcessId())
+      let answer = daemon.startVirtualMachine(vm, pid, vmLinkVsock, VmCid)
+      if readable:
+        check answer == ""
+        check daemon.leases[vm].state == leaseStateRunning
+        check daemon.leases[vm].childStartStamp != 0'u64
+      else:
+        check answer == "the start stamp of the VM's process " & $pid &
+          " cannot be read, so it cannot be told from a later process of " &
+          "that id"
+        check daemon.leases[vm].state == leaseStateGranted
+        check daemon.leases[vm].childProcessId == 0'u64
+        check not daemon.virtualMachines[vm].started
+        check daemon.virtualMachines[vm].unreportedProcessId == pid
 
   test "VMs with no link share CID 0: every one of them binds":
     let root = scratchRoot("unlinked")

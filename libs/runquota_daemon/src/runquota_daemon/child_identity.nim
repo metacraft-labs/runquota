@@ -165,6 +165,25 @@ proc processStartStamp*(processId: uint64): uint64 =
   else:
     0'u64
 
+proc unstampedProcessProblem*(processId, recordedStartStamp,
+                              currentStartStamp: uint64): string =
+  ## Why the live process ``processId`` cannot be told from a later process
+  ## given the same id, or "" when both start stamps are known.
+  ## ``childVerdict`` judges a stamp of 0 by the pid alone; that is enough to
+  ## keep charging a lease, never to hand a process a VM's identity.
+  ## A recorded stamp is 0 when the record predates stamps, or when the
+  ## process could not be read when it was recorded (a `/proc` the daemon's
+  ## user may not read); the current one is 0 when the process cannot be
+  ## read now, for the same reason.
+  if recordedStartStamp == 0'u64:
+    return "the record has no start stamp for the VM's process " &
+      $processId & ", so it cannot be told from a later process of that id"
+  if currentStartStamp == 0'u64:
+    return "the start stamp of the VM's process " & $processId &
+      " cannot be read, so it cannot be told from a later process of " &
+      "that id"
+  ""
+
 proc childVerdict*(processId, recordedStartStamp: uint64): ChildVerdict =
   ## Is the child a lost lease recorded at ``LeaseRunning`` still running?
   ##

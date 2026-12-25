@@ -2137,6 +2137,11 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     originRunId: originRun,
     originLeaseId: originLease)
 
+proc vmProcessStamp(daemon: RunQuotaDaemon; processId: uint64): uint64 =
+  ## The start stamp of the VM process `processId` now, 0 when unreadable.
+  if daemon.vmProcessStampReader.isNil: processStartStamp(processId)
+  else: daemon.vmProcessStampReader(processId)
+
 proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
                            record: LeaseRecord) =
   ## A recharged lease whose record carries a VM's entry gets its VM row
@@ -2152,7 +2157,8 @@ proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
   ## direction. It binds when it decodes, its shape IS the record's CPU
   ## charge (a VM's record charges its full shape), the record names the
   ## VM's process and that process still runs (the same process: its start
-  ## stamp), and no VM restored before it has its CID, or its name under
+  ## stamp, which must be known both in the record and now), and no VM
+  ## restored before it has its CID, or its name under
   ## the same owner. `startLeaseFile` restores the latest-started process
   ## first, so of two records that claim one CID or name, the VM that
   ## started last binds. The binding uses no lease or run id: a reload
@@ -2176,7 +2182,20 @@ proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
   # from the VM that runs.
   case childVerdict(record.childPid, record.childStartStamp)
   of cvAlive:
-    discard
+    # Alive by its pid. With a start stamp missing on either side that is
+    # all it is: another process given the same id would pass too. The
+    # stamp is read ONCE here and must equal the record's, so a process
+    # replaced after childVerdict looked cannot pass either.
+    let current = daemon.vmProcessStamp(record.childPid)
+    let unstamped = unstampedProcessProblem(record.childPid,
+      record.childStartStamp, current)
+    if unstamped.len > 0:
+      row.vmEntryProblem = unstamped
+      return
+    if current != record.childStartStamp:
+      row.vmEntryProblem = "the VM's process " & $record.childPid &
+        " was replaced by another process of that id"
+      return
   of cvPidReused:
     row.vmEntryProblem = "the VM's process " & $record.childPid &
       " was replaced by another process of that id"
@@ -10035,13 +10054,22 @@ proc acceptVirtualMachineStart(daemon: var RunQuotaDaemon; id: uint64;
         return "vsock CID " & $vsockCid &
           " is already registered to another virtual machine (lease " &
           $other.leaseId & ")"
+  # THE VM PROCESS IS THE WATCHED CHILD: a holder that is lost leaves the
+  # reservation held exactly as long as this process lives. It must be
+  # told from a later process of its id, by its start stamp: a process the
+  # daemon cannot read (a /proc it may not read) is refused, or a reused id
+  # would keep the VM's CID and name once its holder is lost.
+  let watched = watchedChildProcessId(lease, processId)
+  let stamp = if watched == 0'u64: 0'u64 else: daemon.vmProcessStamp(watched)
+  if watched != 0'u64 and stamp == 0'u64:
+    return "the start stamp of the VM's process " & $watched &
+      " cannot be read, so it cannot be told from a later process of " &
+      "that id"
   if not restart:
     daemon.transitionLeaseState(lease, leaseStateRunning)
     lease.startedAtUnixMillis = unixMillisNow()
-  # THE VM PROCESS IS THE WATCHED CHILD: a holder that is lost leaves the
-  # reservation held exactly as long as this process lives.
-  lease.childProcessId = watchedChildProcessId(lease, processId)
-  lease.childStartStamp = processStartStamp(lease.childProcessId)
+  lease.childProcessId = watched
+  lease.childStartStamp = stamp
   daemon.leases[id] = lease
   var row = daemon.virtualMachines[id]
   if restart:

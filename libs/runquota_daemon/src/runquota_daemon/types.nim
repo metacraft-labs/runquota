@@ -1383,6 +1383,10 @@ type
     virtualMachines*: Table[uint64, VirtualMachineRow]
       ## Lease id to the registered VM it holds (`RegisterVirtualMachine`).
       ## Removed with the lease, however the lease ends.
+    vmProcessStampReader*: proc (processId: uint64): uint64 {.nimcall.}
+      ## Reads a VM process's start stamp for `VirtualMachineStarted` and
+      ## for restoring a VM: `processStartStamp` when nil. Tests set it to
+      ## stand for a process the daemon may not read (stamp 0).
     nextLinkId*: uint64
     vmLinksAccepted*: uint64
     vmLinksRefused*: uint64

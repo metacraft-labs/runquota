@@ -1067,7 +1067,17 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   and the guest links again by its CID. The entry is used only when it
   belongs to its lease: its shape is the record's charge, and the record
   names the VM's process, which still runs (the same process, by its start
-  stamp). Of two entries with one vsock CID, or one name under one owner,
+  stamp). A start stamp the record lacks, or one the daemon cannot read now,
+  means the process cannot be told from a later one given its id, so the
+  entry is not used. For the same reason `VirtualMachineStarted` refuses a
+  VM process whose start stamp the daemon cannot read. So on a host where
+  it may not read other users' processes (a `/proc` mounted with
+  `hidepid`, or a process Windows does not let it query), a VM is not
+  started under it and is never rebuilt after a restart. A VM that was not
+  rebuilt can be registered again at once: its name and CID are free. Its
+  old lease stays charged while its process id exists, and an
+  administrator can end it with `runquota leases release LEASE`. Of two
+  entries with one vsock CID, or one name under one owner,
   the one whose process started last is used. Otherwise the lease is
   charged as recorded, no guest can link to it, and
   `lease_file.entries_missing` says why. The entry never changes what a lease
