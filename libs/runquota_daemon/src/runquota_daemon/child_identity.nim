@@ -259,11 +259,15 @@ func cgroupOf*(procCgroup: string): string =
           (if i - start == 4: "" else: procCgroup[start + 3 ..< i])
       start = i + 1
 
-func witnessRefusal*(path, child, client, daemon: string;
+func witnessRefusal*(path, child, client, daemon, directory: string;
                      others: openArray[OtherWitness]): string =
   ## Why `path` cannot be the witness of a lease whose child, client and
-  ## daemon run in the given cgroups, or "". `others` are the witnesses of the
+  ## daemon run in the given cgroups, or "". `directory` is what
+  ## `directoryRefusal` said of it, and `others` are the witnesses of the
   ## other live leases.
+  ##
+  ## THE OTHER LEASES COME AFTER `directory`: only a client whose own cgroup
+  ## it is learns that another lease has to do with it.
   ##
   ## ANOTHER USER'S WITNESS BLOCKS ONLY ONE THAT WOULD HOLD IT. One that is
   ## above this lease's cgroup makes that user's lease wait longer, not this
@@ -272,6 +276,8 @@ func witnessRefusal*(path, child, client, daemon: string;
     return "it is not a directory below " & CgroupMount
   if not path.holds(child):
     return "the lease's child is not in it"
+  if directory.len > 0:
+    return directory
   for other in others:
     if path.holds(other.path) or
         (other.sameOwner and other.path.holds(path)):
@@ -383,11 +389,12 @@ proc registerWitness*(path: string; childPid, childStamp, clientPid,
     let client =
       if childVerdict(clientPid, 0) == cvExited: CgroupMount
       else: readCgroupOf($clientPid)
-    problem = witnessRefusal(path, child, client, readCgroupOf("self"), others)
-    if problem.len > 0:
-      return
     var inode = 0'u64
-    problem = directoryRefusal(path, clientUser, inode)
+    let directory =
+      if path.isWitnessPath: directoryRefusal(path, clientUser, inode)
+      else: ""
+    problem = witnessRefusal(path, child, client, readCgroupOf("self"),
+      directory, others)
     if problem.len == 0:
       result = LeaseWitness(path: path, inode: inode)
   else:

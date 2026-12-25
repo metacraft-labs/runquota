@@ -22,9 +22,9 @@ when defined(linux):
     Leaf = Root & "/group-1/cap-42-7"
 
   proc refusal(path = Leaf; child = Leaf; client = Root & "/client";
-               daemon = "/sys/fs/cgroup/daemon";
+               daemon = "/sys/fs/cgroup/daemon"; directory = "";
                others: seq[OtherWitness] = @[]): string =
-    witnessRefusal(path, child, client, daemon, others)
+    witnessRefusal(path, child, client, daemon, directory, others)
 
   proc inodeOf(dir: string): uint64 = uint64(getFileInfo(dir).id.file)
 
@@ -71,6 +71,13 @@ when defined(linux):
       for daemon in ["", Leaf, Leaf & "/sub"]:
         checkpoint daemon
         check "the daemon is in it" in refusal(daemon = daemon)
+
+    test "what is wrong with the cgroup itself is said before another lease":
+      let shared = @[OtherWitness(path: Leaf, sameOwner: false)]
+      let foreign = "it belongs to another user"
+      check refusal(directory = foreign) == foreign
+      check refusal(directory = foreign, others = shared) == foreign
+      check "shared with another lease" in refusal(others = shared)
 
     test "a cgroup that another lease's tree shares is refused":
       for other in [Leaf, Leaf & "/sub", Root & "/group-1"]:
