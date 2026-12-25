@@ -4556,6 +4556,10 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
         $estimate.unrepresentativeSkipped & "," &
       "\"partial_profiles_skipped\":" &
         $estimate.partialProfilesSkipped & "," &
+      # What each of the key's last finishes' profiles accounted for of the
+      # run's CPU, in thousandths: what the accepted share is judged by.
+      "\"profile_accounted_permille\":[" &
+        estimate.accountedShares().join(",") & "]," &
       "\"shape_milli_cpu\":" & (if estimate.hasShape: "[" & shapeText & "]"
         else: "null") & "," &
       "\"expected_duration_by_width\":[" & widthsText & "]}"

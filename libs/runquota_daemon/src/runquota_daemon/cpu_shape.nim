@@ -24,7 +24,11 @@
 ##   live descendants, so a process that left the tree is missing from the
 ##   profile, while the totals can cover it. Such a curve is too low, and
 ##   admission would lend CPU the command is using. The duration still
-##   counts: it does not depend on who used the CPU.
+##   counts: it does not depend on who used the CPU. A shape that is
+##   learned is SCALED UP to the totals (``scaledToTotals``), so the little
+##   it missed is in the curve's area. Scaling restores the amount, not the
+##   moment: CPU missing from one part of the run is spread over all of it,
+##   which is why the accepted share is high.
 ##
 ## Each figure is a conservative quantile (``ConservativeQuantile``,
 ## nearest rank) over the most recent ``ShapeHistory`` observations, so the
@@ -58,9 +62,11 @@ const
     ## The default ceiling on the share of the host's CPU that everything
     ## other than the execution may have used for its run to count as
     ## uncontended (`runquotad --profile-uncontended-pct`).
-  ShapeCoveragePct* = 90'u64
+  ShapeCoveragePct* = 95'u64
     ## The least share of a run's total CPU its shape must account for to
     ## be learned.
+  MaxAccountedPermille* = 10_000'u64
+    ## The most ``accountedPermille`` reports: ten times the totals.
   ShapeShortfallMicros* = 100_000'u64
     ## A shortfall up to this much CPU is always allowed: on a run of a few
     ## hundred milliseconds the profile and the totals, read by different
@@ -88,6 +94,10 @@ type
       ## Finishes that did not succeed, or ran on a reclaimed grant.
     partialProfilesSkipped*: uint32
       ## Profiles that did not account for their run's CPU.
+    accounted: seq[uint64]
+      ## Ring of the last ``ShapeHistory`` finishes' ``accountedPermille``,
+      ## from every finish with totals and a profile, learned from or not:
+      ## what the accepted share is judged by.
     cpuMillis: seq[uint64]
       ## Ring of the last ``ShapeHistory`` CPU totals.
     shapes: seq[CpuShape]
@@ -161,6 +171,40 @@ proc resample*(profile: CpuProfile; durationMillis: uint64): CpuShape =
         area += overlap * float64(profile.samples[i])
     result[k] = uint32(area / bin + 0.5)
 
+proc accountedCpuMicros(shape: CpuShape; totals: FinishTotals): float64 =
+  ## The CPU ``shape``, the run's own resampled profile, holds over the
+  ## run's real duration.
+  var pointSum = 0'u64
+  for value in shape:
+    pointSum += uint64(value)
+  # Milli-CPUs times milliseconds are microseconds of CPU.
+  float64(pointSum) * float64(totals.durationMillis) / float64(ShapePoints)
+
+proc accountedPermille*(shape: CpuShape; totals: FinishTotals): uint64 =
+  ## The share of the run's total CPU that ``shape`` holds, in thousandths:
+  ## 1000 when it holds all of it (or the run used none), more when late
+  ## readings made it hold too much, at most ``MaxAccountedPermille``.
+  let used = float64(totals.totalCpuMicros)
+  if used <= 0.0:
+    return 1000'u64
+  uint64(min(shape.accountedCpuMicros(totals) * 1000.0 / used + 0.5,
+    float64(MaxAccountedPermille)))
+
+proc scaledToTotals*(shape: CpuShape; totals: FinishTotals): CpuShape =
+  ## ``shape`` scaled up so that it holds the CPU its totals say the run
+  ## used. A shape that already holds as much is returned as it is, never
+  ## scaled down: too high a curve only lends less. So is an empty one,
+  ## which has nothing to scale (at most ``ShapeShortfallMicros`` of CPU
+  ## went unseen, or it would not have been accepted).
+  let held = shape.accountedCpuMicros(totals)
+  let used = float64(totals.totalCpuMicros)
+  if held <= 0.0 or held >= used:
+    return shape
+  let factor = used / held
+  for k in 0 ..< ShapePoints:
+    result[k] = uint32(min(float64(shape[k]) * factor + 0.5,
+      float64(high(uint32))))
+
 proc accountsForTotals*(shape: CpuShape; totals: FinishTotals): bool =
   ## Whether ``shape``, the run's own resampled profile, holds the CPU its
   ## totals say the run used: at least ``ShapeCoveragePct`` of it, or all
@@ -168,12 +212,7 @@ proc accountsForTotals*(shape: CpuShape; totals: FinishTotals): bool =
   ## area is over the run's real duration, not on
   ## ``cpu_profile.profileCpuMicros``, which counts a partial last sample
   ## as a full interval and so can hide what is missing.
-  var pointSum = 0'u64
-  for value in shape:
-    pointSum += uint64(value)
-  # Milli-CPUs times milliseconds are microseconds of CPU.
-  let held = float64(pointSum) * float64(totals.durationMillis) /
-    float64(ShapePoints)
+  let held = shape.accountedCpuMicros(totals)
   let used = float64(totals.totalCpuMicros)
   held + float64(ShapeShortfallMicros) >= used or
     held * 100.0 >= used * float64(ShapeCoveragePct)
@@ -184,11 +223,16 @@ proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
   ## Fold one finish in. Totals always; duration and shape only when the
   ## run was uncontended and ``representative`` (it succeeded, on a grant
   ## that was not reclaimed); the shape only when it accounts for the
-  ## totals.
+  ## totals, and scaled up to them. What share a profile accounted for is
+  ## kept for every finish that brought one.
   if not totals.known:
     return
   inc estimate.totalsSeen
   estimate.cpuMillis.pushRing(totals.totalCpuMicros div 1000'u64)
+  var shape: CpuShape
+  if profile.present:
+    shape = resample(profile, totals.durationMillis)
+    estimate.accounted.pushRing(shape.accountedPermille(totals))
   if not representative:
     inc estimate.unrepresentativeSkipped
     return
@@ -205,11 +249,10 @@ proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
   ring.pushRing(totals.durationMillis)
   estimate.durations[grantedMilli] = ring
   if profile.present:
-    let shape = resample(profile, totals.durationMillis)
     if not shape.accountsForTotals(totals):
       inc estimate.partialProfilesSkipped
       return
-    estimate.shapes.pushRing(shape)
+    estimate.shapes.pushRing(shape.scaledToTotals(totals))
     inc estimate.profilesFolded
 
 proc resampleIo*(series: IoProfile; durationMillis: uint64): IoShape =
@@ -309,6 +352,11 @@ proc shape*(estimate: CpuShapeEstimate): CpuShape =
       column.add(uint64(s[k]))
     if column.len > 0:
       result[k] = uint32(conservative(column))
+
+proc accountedShares*(estimate: CpuShapeEstimate): seq[uint64] =
+  ## ``accountedPermille`` of the last ``ShapeHistory`` finishes that
+  ## brought a profile, oldest first.
+  estimate.accounted
 
 proc conservativeCpuMillis*(estimate: CpuShapeEstimate): uint64 =
   ## Conservative CPU time per run, from totals. 0 when none were seen.

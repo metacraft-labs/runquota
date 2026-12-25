@@ -418,13 +418,13 @@ suite "learned CPU shape":
 
   test "a whole profile still teaches":
     # THE CONTROL: a whole profile, one short of its totals by less than a
-    # tenth, and a short run off by under 100 ms all teach. Mutation:
+    # twentieth, and a short run off by under 100 ms all teach. Mutation:
     # dropping every profile, or the 100 ms allowance.
     var estimate: CpuShapeEstimate
     estimate.fold(steppedTotals(), steppedProfile(), 8000, cvUncontended)
     check estimate.profilesFolded == 1
     var slightly = steppedTotals()
-    slightly.cpuUserMicros = 130_000_000 # 92% accounted for
+    slightly.cpuUserMicros = 125_000_000 # 96% accounted for
     estimate.fold(slightly, steppedProfile(), 8000, cvUncontended)
     check estimate.profilesFolded == 2
     let short = CpuProfile(intervalMillis: 1000, samples: @[1000'u16])
@@ -432,6 +432,59 @@ suite "learned CPU shape":
       durationMillis: 200), short, 8000, cvUncontended)
     check estimate.profilesFolded == 3
     check estimate.partialProfilesSkipped == 0
+
+  test "a profile that misses a tenth of the CPU teaches no shape":
+    # Mutation: an accepted share of 90%.
+    var totals = steppedTotals()
+    totals.cpuUserMicros = 130_000_000 # 92% accounted for
+    var estimate: CpuShapeEstimate
+    estimate.fold(totals, steppedProfile(), 8000, cvUncontended)
+    check not estimate.hasShape
+    check estimate.partialProfilesSkipped == 1
+
+  test "an accepted shape is scaled up to the totals, never down":
+    # 120 s of CPU in the profile, 125 s in the totals: every point rises
+    # by 125/120, so the learned curve holds the CPU the run used.
+    # Mutations: folding the shape unscaled; scaling down as well.
+    let whole = resample(steppedProfile(), 30_000)
+    var totals = steppedTotals()
+    totals.cpuUserMicros = 125_000_000
+    totals.cpuSysMicros = 0
+    var estimate: CpuShapeEstimate
+    estimate.fold(totals, steppedProfile(), 8000, cvUncontended)
+    check estimate.hasShape
+    let learned = estimate.shape()
+    for k in 0 ..< ShapePoints:
+      check learned[k] == uint32(float64(whole[k]) * 125.0 / 120.0 + 0.5)
+    check learned.accountedPermille(totals) == 1000'u64
+    # A profile that holds more than the totals stays as it is.
+    totals.cpuUserMicros = 100_000_000
+    var over: CpuShapeEstimate
+    over.fold(totals, steppedProfile(), 8000, cvUncontended)
+    check over.shape() == whole
+    # Nothing seen, nothing to scale: no division by zero.
+    let unseen = FinishTotals(known: true, cpuUserMicros: 50_000,
+      durationMillis: 200)
+    var empty: CpuShape
+    check empty.scaledToTotals(unseen) == empty
+
+  test "every finish with a profile leaves the share it accounted for":
+    # Also the finishes nothing is learned from. Mutation: recording the
+    # share only of a shape that is learned.
+    var estimate: CpuShapeEstimate
+    var totals = steppedTotals()
+    totals.cpuUserMicros = 240_000_000
+    totals.cpuSysMicros = 0
+    estimate.fold(totals, steppedProfile(), 8000, cvUncontended) # partial
+    totals.cpuUserMicros = 120_000_000
+    estimate.fold(totals, steppedProfile(), 8000, cvContended)
+    estimate.fold(totals, steppedProfile(), 8000, cvUncontended,
+      representative = false)
+    estimate.fold(totals, noCpuProfile(), 8000, cvUncontended) # no profile
+    check estimate.accountedShares() == @[500'u64, 1000'u64, 1000'u64]
+    for i in 1 .. 2 * ShapeHistory:
+      estimate.fold(totals, steppedProfile(), 8000, cvUncontended)
+    check estimate.accountedShares().len == ShapeHistory
 
 suite "learned I/O class":
   # The learned I/O class, per command stats key: the conservative I/O
