@@ -387,10 +387,14 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    (`LeaseFinishedMessage.partialTree`): it enters the window only when
   ##    the row has a P and the peak is above it, so it can raise the figure
   ##    and never lower it or found one. It is not the recent peak either.
+  ##    Such a finish is no success for these rules, whatever it reports: as
+  ##    one it would push an old memory kill out of the recent finishes, and
+  ##    recompute an old row's figure from a window it did not fill.
   let capBlock = finish.memoryCap
   let breach = finishBreachesCap(finish)
-  let measuredSuccess = finish.finish.kind == lfSucceeded and
-    capBlock.present and not breach
+  let succeededRun = finish.finish.kind == lfSucceeded and
+    not finish.partialTree
+  let measuredSuccess = succeededRun and capBlock.present and not breach
   # AN OOM KILL ALWAYS TEACHES: it counts toward the two-kill rule, and
   # its figure is max(peak, the lease's memory), which a launcher that
   # measured nothing (peak 0) still leaves meaningful.
@@ -416,7 +420,6 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     row.lastBreachUnixMillis = nowMillis
   elif observedPeakBytes > 0'u64 and not finish.partialTree:
     row.recentPeakMemoryBytes = observedPeakBytes
-  let succeededRun = finish.finish.kind == lfSucceeded
   let figureBefore = row.conservativeMemoryBytes
   let kind = memoryFinishKind(finish)
   case kind

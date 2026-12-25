@@ -189,6 +189,44 @@ suite "a peak of part of the tree is a lower bound":
     row.learn(success(2'u64 * GiB), 15'u64)
     check row.conservativeMemoryBytes == quarter(2'u64 * GiB)
 
+  test "it is no success, even when it reports one":
+    # Mutation: taking the reported success at its word.
+    var claimed = partial(17'u64 * MiB)
+    claimed.finish = succeeded()
+    # An old row's figure has no window behind it.
+    var old = LearnedEstimateRow(sampleCount: 4'u32,
+      conservativeMemoryBytes: 5'u64 * GiB)
+    old.learn(claimed, 1'u64)
+    check old.conservativeMemoryBytes == 5'u64 * GiB
+    # Two memory kills keep their say, however many such finishes follow.
+    var killed: LearnedEstimateRow
+    for i in 1 .. 2:
+      killed.learn(oomKill(3'u64 * GiB), uint64(i))
+    let figure = killed.conservativeMemoryBytes
+    check figure > 0'u64
+    for i in 3 .. 14:
+      killed.learn(claimed, uint64(i))
+    check killed.conservativeMemoryBytes == figure
+    # It never raises M, and the row still names the outcome reported.
+    claimed.memoryCap = FinishMemoryCap(present: true, basis: mcbBudget,
+      capBytes: 16'u64 * GiB, treePeakBytes: 17'u64 * MiB,
+      peakSource: mpsPoll)
+    killed.learn(claimed, 15'u64)
+    check killed.maxObservedPeakBytes == 0'u64
+    check killed.lastOutcome == uint32(ord(lfSucceeded))
+
+  test "a partly counted memory kill is still a memory kill":
+    # Mutation: leaving every partly counted finish out of the two-kill rule.
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      row.learn(success(4'u64 * GiB), uint64(i))
+    row.learn(oomKill(4'u64 * GiB), 4'u64)
+    check row.conservativeMemoryBytes == 5'u64 * GiB
+    var kill = oomKill(4'u64 * GiB)
+    kill.partialTree = true
+    row.learn(kill, 5'u64)
+    check row.conservativeMemoryBytes == 8'u64 * GiB
+
   test "control: the same finishes with the whole tree counted do count":
     var row: LearnedEstimateRow
     for i in 1 .. 3:
