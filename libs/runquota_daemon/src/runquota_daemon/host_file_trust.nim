@@ -402,6 +402,12 @@ when defined(posix):
       if n == 0: break
       result.text.add(buffer[0 ..< n])
 
+const
+  sharingRetries* = 20
+  sharingRetryMs* = 250
+    ## How long a reader tries again to open a host file that another
+    ## program holds without sharing it: 20 times 250 ms, 5 s.
+
 when defined(windows):
   import std/winlean
 
@@ -424,16 +430,30 @@ when defined(windows):
     # walks them by name, so a folder exchanged in between could be reached
     # only by one who held a right to change it at the first judgement.
     let before = windowsJudged("", folders, readPathSecurity, selfSid)
-    let handle = createFileW(newWideCString(path),
-      GENERIC_READ or readControl, FILE_SHARE_READ, nil, OPEN_EXISTING,
-      FILE_FLAG_OPEN_REPARSE_POINT, Handle(0))
+    # Another program may have the file open without sharing it for a
+    # moment (an editor, a scanner); the open is tried again for a while
+    # before it is an error.
+    var handle = INVALID_HANDLE_VALUE
+    var code = 0'i32
+    for attempt in 0 ..< sharingRetries:
+      if attempt > 0:
+        sleep(sharingRetryMs)
+      handle = createFileW(newWideCString(path),
+        GENERIC_READ or readControl, FILE_SHARE_READ, nil, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, Handle(0))
+      if handle != INVALID_HANDLE_VALUE:
+        break
+      code = osLastError().int32
+      if code != sharingViolation:
+        break
     if handle == INVALID_HANDLE_VALUE:
-      let code = osLastError().int32
       if code in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]:
         return HostFileRead(absent: true)
       if code == sharingViolation:
         return HostFileRead(error: path &
-          " is open in another program that does not share it for reading")
+          " is open in another program that does not share it for " &
+          "reading, for " & $(sharingRetries * sharingRetryMs div 1000) &
+          " s; close that program, or find it with the Resource Monitor")
       return HostFileRead(error: path & " cannot be opened (error " &
         $code & ")")
     defer: discard closeHandle(handle)
