@@ -5525,18 +5525,6 @@ proc lastErrorOrEmpty(store: ObservationStore): string =
 proc foldAnswerHandle(daemon: var RunQuotaDaemon; handle: ObservationStore;
                       captureOn: bool; lastErrorBefore: string)
 
-proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
-                  msg: QuerySizingMessage; refusal: var string;
-                  notReady: var string): string =
-  ## The same answer for a caller that already holds the daemon
-  ## (`handleRequest`): the snapshot, the answer and the fold in one step.
-  ## The shared daemon answers through `handleSizingQuery`, off the lock,
-  ## with the same three procs.
-  let snap = daemon.sizingSnapshot()
-  let lastErrorBefore = snap.store.lastErrorOrEmpty()
-  result = answerSizing(snap, context, msg, refusal, notReady)
-  daemon.foldAnswerHandle(snap.store, snap.captureOn, lastErrorBefore)
-
 type StatsSnapshot = object
   ## What a stats answer needs from the daemon, copied under the lock, so the
   ## read and the fold can run without it (`handleStatsQuery`).
@@ -11310,26 +11298,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "PressureAnswer is the daemon's answer, not a request"))
   of rqQuerySizing:
-    # Read-only and answered on any connection, as `stats` is; the rows are
-    # scoped to the caller's owner id unless the query asks for every user.
-    var msg: QuerySizingMessage
-    if not decodeQuerySizing(frame.payload, msg):
-      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
-          "invalid QuerySizing payload"))
-      return
-    var refusal = ""
-    var notReady = ""
-    let json = daemon.sizingAnswer(context, msg, refusal, notReady)
-    if notReady.len > 0:
-      connection.sendError(frame.header.requestId, diagnostic(
-        diagUnavailable, notReady))
-      return
-    if refusal.len > 0:
-      connection.sendError(frame.header.requestId, diagnostic(
-        diagInvalidArgument, refusal))
-      return
-    connection.sendResponse(rqSizingAnswer, frame.header.requestId,
-      encodeSizingAnswer(SizingAnswerMessage(json: json)))
+    # NEVER ANSWERED HERE. The shared frame loop sends every QuerySizing to
+    # `handleSizingQuery`, off the daemon lock, before it takes the lock for
+    # this proc: a sizing answer reads and replays up to its bounds, and
+    # every client's admission would wait behind it here
+    # (t_sizing_answer_does_not_hold_admission). A frame that reaches this
+    # arm was misrouted, and is told so rather than answered under the lock.
+    connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+      "a sizing query reached the daemon's locked handler; it is answered " &
+      "off the lock only"))
   of rqSizingAnswer:
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "SizingAnswer is the daemon's answer, not a request"))
@@ -11655,7 +11632,7 @@ proc drainBeforeAnswering(frame: RqspFrame) =
   ## contract admits that wait only for "a reader who is already waiting for
   ## an answer".
   ##
-  ## WHAT WAS WRONG. `statsAnswer` and `sizingAnswer` drained inside
+  ## WHAT WAS WRONG. The stats and sizing answers drained inside
   ## `handleRequest`, which the connection worker runs under
   ## `sharedDaemon.lock`. The reader's wait on the prune was therefore EVERY
   ## client's wait: no lease was granted, released or recorded until the

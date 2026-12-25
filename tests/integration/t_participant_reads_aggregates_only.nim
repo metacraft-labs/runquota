@@ -60,7 +60,7 @@
 ##     drop `request.subject != statsSubjectRanking` from the downgrade --
 ##     the ranking narrows to B and loses A's key.
 ## Z1. B's sizing export header says `query.scope` `owner` and no execution
-##     line carries A's key. Mutation: in `sizingAnswer` pass `msg.allUsers`
+##     line carries A's key. Mutation: in `answerSizing` pass `msg.allUsers`
 ##     straight through (drop the `swExport`/administrator clause) -- the
 ##     header says `host` and A's execution is exported to B.
 ## Z2. B's own execution IS in that export. Control, as S3.

@@ -26,8 +26,10 @@
 ## The case fails its prerequisite, named, if it does not.
 ##
 ## FALSIFYING MUTATIONS (each applied by hand and seen to fail):
-## * routing `rqQuerySizing` back through `handleRequest` (the daemon lock):
-##   B is answered after A, and both cases fail;
+## * routing `rqQuerySizing` back to `handleRequest` (the daemon lock): that
+##   handler refuses the query as misrouted, and the case stops at A's
+##   answer (it also stops t_sizing_end_to_end and
+##   t_sizing_while_verifying_says_not_ready);
 ## * taking the sizing slot while holding `sharedDaemon.lock`: the waiting
 ##   third holds the lock, B waits, and the second case fails;
 ## * no slot limit: `sizing_answers_running` reaches 3, and the second case
