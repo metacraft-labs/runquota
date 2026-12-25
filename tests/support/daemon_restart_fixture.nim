@@ -339,8 +339,15 @@ when defined(posix):
     not processAlive(pid)
 
   proc finishedWithin*(process: Process; budgetMillis: int): bool =
-    discard process.waitForExit(budgetMillis)
-    not process.running
+    ## Whether it ended BY ITSELF in that time. `waitForExit` with a time
+    ## limit is no such question: it kills the process when the time is over,
+    ## so that afterwards nothing is running in either case.
+    var waited = 0
+    while process.running:
+      if waited >= budgetMillis: return false
+      sleep(25)
+      waited += 25
+    true
 
   proc killAndClose*(process: Process) =
     if process.isNil: return

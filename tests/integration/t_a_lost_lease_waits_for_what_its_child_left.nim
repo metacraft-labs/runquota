@@ -355,6 +355,7 @@ when defined(linux):
         let request = scene.second()
         defer: killAndClose(request)
         check request.finishedWithin(GrantBudgetMillis)
+        check request.peekExitCode() == 0
         check processAlive(holder.descendant)
 
     test "an administrator can end it while the cgroup holds a process":
@@ -402,6 +403,7 @@ when defined(linux):
         check answer.code == 0
         check "released; it waited for \"witness\"" in answer.output
         check request.finishedWithin(GrantBudgetMillis)
+        check request.peekExitCode() == 0
         check processAlive(holder.descendant)
         answer = scene.release()
         check answer.code == 1
@@ -444,6 +446,7 @@ when defined(linux):
         check endProcess(holder.descendant)
         # THE CLAUSE: nobody has to do anything.
         check request.finishedWithin(GrantBudgetMillis)
+        check request.peekExitCode() == 0
 
     test "a cgroup that is not the tree's alone is refused, and shown":
       var scene = newScene("rqwide")
