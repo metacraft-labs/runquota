@@ -69,11 +69,10 @@ when defined(posix):
 #include <signal.h>
 static int runquotaInheritedIgnored[65];
 __attribute__((constructor)) static void runquotaRecordInheritedSignals(void) {
-  int sigs[4] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
-  for (int i = 0; i < 4; i++) {
+  for (int sig = 1; sig < 65; sig++) {
     struct sigaction old;
-    if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_IGN)
-      runquotaInheritedIgnored[sigs[i]] = 1;
+    if (sigaction(sig, NULL, &old) == 0 && old.sa_handler == SIG_IGN)
+      runquotaInheritedIgnored[sig] = 1;
   }
 }
 static int runquotaSignalInheritedIgnored(int sig) {
@@ -84,10 +83,9 @@ static int runquotaSignalInheritedIgnored(int sig) {
     importc: "runquotaSignalInheritedIgnored", nodecl.}
 
   proc inheritedIgnored*(sig: cint): bool =
-    ## Whether this process inherited `sig` ignored. Known for SIGINT,
-    ## SIGQUIT, SIGTERM and SIGHUP (recorded before the Nim runtime changes
-    ## SIGINT, and before a launcher replaces SIGTERM and SIGHUP with its
-    ## forwarding handlers); false for any other signal.
+    ## Whether this process inherited `sig` ignored, for every signal
+    ## (recorded before the Nim runtime changes SIGINT, and before a
+    ## launcher replaces any with a handler of its own).
     signalInheritedIgnoredC(sig) != 0
 const DefaultOutputLimit* = 1_048_576
 
@@ -125,12 +123,17 @@ when defined(posix):
   # ignores now, is left ignored for the command: the exec keeps an ignored
   # disposition, as it would without a launcher.
   #
-  # NOT BLOCKED HERE: the other signals a launcher may handle. The jobserver
+  # THE OTHER SIGNALS A LAUNCHER HANDLES, the same way. The jobserver
   # bridge's client handles SIGQUIT, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU and
-  # SIGXFSZ; one of those that reaches the child before its exec still runs
-  # that handler in the child and is lost to the command. SIGTSTP, SIGTTIN
-  # and SIGTTOU stop the child at their default; a stopped child is
-  # continued.
+  # SIGXFSZ, so one of them in the window ran its handler in the child and
+  # was lost to the command. Each signal of `otherHandledSignals` that has a
+  # handler at the launch is blocked with the stop signals and set to its
+  # default in the child, or to ignored when this process inherited it
+  # ignored. One that is only ignored, or at its default, is left as it is:
+  # the exec keeps it so. SIGTSTP, SIGTTIN and SIGTTOU stop the child at
+  # their default, as long as no launcher has a handler for them when it
+  # launches (the jobserver verb installs its job-control handlers only once
+  # its command exists); a stopped child is continued.
   # SIGKILL and SIGSTOP cannot be blocked or caught. The process group is
   # the caller's choice (`createProcessGroup`) and unchanged: a signal sent
   # to the group reaches the pre-exec child too, and is held by the same
@@ -145,14 +148,33 @@ when defined(posix):
     sigactionQuery(sig, nil, addr current) == 0 and
       current.sa_handler == SIG_IGN
 
-  proc blockStopSignals(saved: var Sigset) =
-    ## Blocks SIGTERM, SIGHUP and SIGINT in the calling thread; `saved` gets
-    ## the mask before. Right before the child is created.
+  const otherHandledCount = 8
+  let otherHandledSignals: array[otherHandledCount, cint] = [SIGQUIT,
+      SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF]
+    ## Beside SIGTERM, SIGHUP and SIGINT, the signals a launcher may handle
+    ## (module notes above). A `let`: on some targets the signal numbers are
+    ## C values, not compile-time constants. The child after the fork only
+    ## reads it.
+
+  proc currentlyHandled(sig: cint): bool =
+    ## A handler of this process's own, neither ignored nor the default.
+    var current: Sigaction
+    sigactionQuery(sig, nil, addr current) == 0 and
+      current.sa_handler != SIG_IGN and current.sa_handler != SIG_DFL
+
+  proc blockStopSignals(saved: var Sigset;
+                        others: array[otherHandledCount, bool]) =
+    ## Blocks SIGTERM, SIGHUP, SIGINT and each of `otherHandledSignals`
+    ## `others` marks in the calling thread; `saved` gets the mask before.
+    ## Right before the child is created.
     var stops: Sigset
     discard sigemptyset(stops)
     discard sigaddset(stops, SIGTERM)
     discard sigaddset(stops, SIGHUP)
     discard sigaddset(stops, SIGINT)
+    for i, sig in otherHandledSignals:
+      if others[i]:
+        discard sigaddset(stops, sig)
     discard pthread_sigmask(SIG_BLOCK, stops, saved)
 
   proc restoreSignalMask(saved: var Sigset) =
@@ -2374,6 +2396,12 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # (`blockStopSignals`, module notes above).
     let ignoreTerm = inheritedIgnored(SIGTERM) or currentlyIgnored(SIGTERM)
     let ignoreHup = inheritedIgnored(SIGHUP) or currentlyIgnored(SIGHUP)
+    # The other signals this launcher handles now, and which of them it
+    # inherited ignored (module notes above `blockStopSignals`).
+    var handledOthers, ignoredOthers: array[otherHandledCount, bool]
+    for i, sig in otherHandledSignals:
+      handledOthers[i] = currentlyHandled(sig)
+      ignoredOthers[i] = inheritedIgnored(sig)
     var savedMask: Sigset
     when runquotaHoldBeforeExec:
       let heldPath = getEnv("RUNQUOTA_TEST_HOLD_DIR") / "held"
@@ -2598,7 +2626,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         var cloneTries = 0
         while true:
           inc cloneTries
-          blockStopSignals(savedMask)
+          blockStopSignals(savedMask, handledOthers)
           pid = clone3IntoCgroup(leafFd)
           if pid != 0:
             restoreSignalMask(savedMask)
@@ -2639,7 +2667,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       if spawnedByClone3:
         inCgroup = true
     if not spawnedByClone3:
-      blockStopSignals(savedMask)
+      blockStopSignals(savedMask, handledOthers)
       pid = fork()
       if pid != 0:
         restoreSignalMask(savedMask)
@@ -2666,10 +2694,15 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       # STOP SIGNALS AT THEIR DEFAULT, still blocked: the launcher's handlers
       # must not run here (module notes above `blockStopSignals`). They are
       # unblocked just before the exec. SIGINT is among them: the launcher's
-      # runtime has its own handler for it.
+      # runtime has its own handler for it. So is every other signal the
+      # launcher handles (`otherHandledSignals`), or ignored when it was
+      # inherited ignored.
       signal(SIGTERM, if ignoreTerm: SIG_IGN else: SIG_DFL)
       signal(SIGHUP, if ignoreHup: SIG_IGN else: SIG_DFL)
       signal(SIGINT, if ignoreInterrupt: SIG_IGN else: SIG_DFL)
+      for i, sig in otherHandledSignals:
+        if handledOthers[i]:
+          signal(sig, if ignoredOthers[i]: SIG_IGN else: SIG_DFL)
       if spec.stdio == captureStdio:
         discard close(stdoutPipe[0])
         discard close(stderrPipe[0])
