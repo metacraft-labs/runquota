@@ -33,7 +33,7 @@
 ## `startLeaseFile`.
 ##
 ## No mocks: the daemon's own procedures on a daemon built by `initDaemon`,
-## with the CPU pressure read from a scratch file.
+## with the CPU pressure and the free memory read from scratch files.
 
 import std/[os, strutils, tables, unittest]
 
@@ -70,6 +70,14 @@ proc testDaemon(root, stateDirectory, name: string): RunQuotaDaemon =
   config.resolveBudget(readHostConfig(config.hostConfigPath))
   config.cpuPressureFile = root / "cpu"
   config.loadFile = root / "load"
+  # Memory of its own too: the host's free memory must not decide whether a
+  # lease is granted here. 128 GiB, all of it available.
+  createDir(root / "proc")
+  writeFile(root / "proc" / "meminfo",
+    "MemTotal:       " & $(128'u64 * 1024 * 1024) & " kB\n" &
+    "MemFree:        " & $(128'u64 * 1024 * 1024) & " kB\n" &
+    "MemAvailable:   " & $(128'u64 * 1024 * 1024) & " kB\n")
+  config.procRoot = root / "proc"
   result = initDaemon(config)
   result.sessions[1'u64] = SessionRow(id: sessionId(1'u64), name: "s",
     peer: PeerIdentity(kind: peerIdentityUser, processId: 4242'u64,
