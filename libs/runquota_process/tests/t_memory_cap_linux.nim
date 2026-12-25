@@ -48,15 +48,16 @@
 ##   executes. Mutation: clone into the group directory instead of the leaf
 ##   (the kernel refuses a directory with controllers enabled for its
 ##   children, the launch falls back to the fork, and the test sees no
-##   `clone3`). An UNCAPPED placed tree is created in its group's shared
-##   leaf by `clone3` too (fork only with `LD_PRELOAD`), so no placed launch
-##   pays the migration's threadgroup lock. Mutation: keeping the fork for
-##   uncapped trees.
+##   `clone3`). An UNCAPPED placed tree is created in its leaf by
+##   `clone3` too (fork only with `LD_PRELOAD`), so no placed launch pays the
+##   migration's threadgroup lock. Mutation: keeping the fork for uncapped
+##   trees.
 ## * The gate's stages (`RUNQUOTA_MEMORY_CAP_STAGE`) apply cumulatively:
 ##   `controller-root` enables the memory controller in the root only, so
 ##   the group directory has it and the shared leaf does not;
 ##   `controller` enables the memory controller and leaves the tree in the
-##   shared leaf; `leaf` adds a leaf of its own with no limit; `limits` adds
+##   shared leaf (where the trees lie inside the launcher's own unit, as in
+##   that case); `leaf` adds a leaf of its own with no limit; `limits` adds
 ##   the limits; `classify` adds the measurement. Every stage spawns by
 ##   `clone3`, as every placed tree does. Mutation: ignoring the stage
 ##   (every stage then looks like `classify`).
@@ -792,69 +793,74 @@ when defined(linux):
         echo "SKIPPED: " & reason
         skip()
       else:
-        proc staged(stage: string; info: var LaunchResult;
-                    leafMax: var string; group = "stages"): ProcessCompletion =
-          putEnv(MemoryCapStageEnvVar, stage)
+        withSharedLeaves(trees):
+          proc staged(stage: string; info: var LaunchResult;
+                      leafMax: var string; group = "stages"):
+                        ProcessCompletion =
+            putEnv(MemoryCapStageEnvVar, stage)
+            clearLauncherPreload()
+            defer:
+              delEnv(MemoryCapStageEnvVar)
+              restoreLauncherPreload()
+            let spec = cappedSpec(["/bin/sh", "-c",
+              "cat /sys/fs/cgroup$(sed -n 's/^0:://p' " &
+              "/proc/self/cgroup)/memory.max"],
+              trees, group, 64 * MiB)
+            result = runToEnd(spec, info)
+            leafMax = result.stdout.strip()
+          var info: LaunchResult
+          var leafMax = ""
+          # `controller-root`, in a group of its own: the group directory has
+          # the memory files and does not pass the controller on, so the
+          # shared leaf has none and the tree is charged to the group.
+          # Read from inside the tree: the group directory goes with its last
+          # tree.
+          putEnv(MemoryCapStageEnvVar, "controller-root")
           clearLauncherPreload()
-          defer:
-            delEnv(MemoryCapStageEnvVar)
-            restoreLauncherPreload()
-          let spec = cappedSpec(["/bin/sh", "-c",
-            "cat /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max"],
-            testRoot, group, 64 * MiB)
-          result = runToEnd(spec, info)
-          leafMax = result.stdout.strip()
-        var info: LaunchResult
-        var leafMax = ""
-        # `controller-root`, in a group of its own: the group directory has
-        # the memory files and does not pass the controller on, so the
-        # shared leaf has none and the tree is charged to the group.
-        # Read from inside the tree: the group directory goes with its last
-        # tree.
-        putEnv(MemoryCapStageEnvVar, "controller-root")
-        clearLauncherPreload()
-        let rootOnlySpec = cappedSpec(["/bin/sh", "-c",
-          "d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); " &
-          "[ -e \"$d/memory.max\" ] && echo leaf=1 || echo leaf=0; " &
-          "[ -e \"${d%/*}/memory.max\" ] && echo group=1 || echo group=0; " &
-          "echo \"below=$(cat \"${d%/*}/cgroup.subtree_control\")\""],
-          testRoot, "rootonly", 64 * MiB)
-        let rootOnly =
-          try: runToEnd(rootOnlySpec, info)
-          finally:
-            delEnv(MemoryCapStageEnvVar)
-            restoreLauncherPreload()
-        checkpoint "controller-root: " & rootOnly.stdout
-        check info.cgroupPath.extractFilename == SharedLeafName
-        check "leaf=0" in rootOnly.stdout # no memory files in the leaf
-        check "group=1" in rootOnly.stdout # the group directory has them
-        check "below=" in rootOnly.stdout
-        check "memory" notin rootOnly.stdout.split("below=")[^1]
-        check not info.memoryCapApplied
-        check not rootOnly.memoryCapMeasured
-        let controller = staged("controller", info, leafMax)
-        check info.cgroupPath.extractFilename == SharedLeafName
-        check leafMax == "max" # the memory files exist: controller on
-        # Every stage spawns by `clone3`, as every placed tree does, so the
-        # stages differ only by the cap's own steps.
-        check info.spawnedByClone3 == not hostPreload and
-            not info.memoryCapApplied
-        check not controller.memoryCapMeasured
-        let leaf = staged("leaf", info, leafMax)
-        check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
-        check leafMax == "max"
-        check info.spawnedByClone3 == not hostPreload and
-            not info.memoryCapApplied
-        check not leaf.memoryCapMeasured
-        let limits = staged("limits", info, leafMax)
-        check leafMax == $(64 * MiB)
-        check info.spawnedByClone3 == not hostPreload and info.memoryCapApplied
-        check not limits.memoryCapMeasured
-        let classify = staged("classify", info, leafMax)
-        check leafMax == $(64 * MiB)
-        check info.spawnedByClone3 == not hostPreload and info.memoryCapApplied
-        check classify.memoryCapMeasured
-        check classify.memoryPeakBytes > 0
+          let rootOnlySpec = cappedSpec(["/bin/sh", "-c",
+            "d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); " &
+            "[ -e \"$d/memory.max\" ] && echo leaf=1 || echo leaf=0; " &
+            "[ -e \"${d%/*}/memory.max\" ] && echo group=1 || echo group=0; " &
+            "echo \"below=$(cat \"${d%/*}/cgroup.subtree_control\")\""],
+            trees, "rootonly", 64 * MiB)
+          let rootOnly =
+            try: runToEnd(rootOnlySpec, info)
+            finally:
+              delEnv(MemoryCapStageEnvVar)
+              restoreLauncherPreload()
+          checkpoint "controller-root: " & rootOnly.stdout
+          check info.cgroupPath.extractFilename == SharedLeafName
+          check "leaf=0" in rootOnly.stdout # no memory files in the leaf
+          check "group=1" in rootOnly.stdout # the group directory has them
+          check "below=" in rootOnly.stdout
+          check "memory" notin rootOnly.stdout.split("below=")[^1]
+          check not info.memoryCapApplied
+          check not rootOnly.memoryCapMeasured
+          let controller = staged("controller", info, leafMax)
+          check info.cgroupPath.extractFilename == SharedLeafName
+          check leafMax == "max" # the memory files exist: controller on
+          # Every stage spawns by `clone3`, as every placed tree does, so the
+          # stages differ only by the cap's own steps.
+          check info.spawnedByClone3 == not hostPreload and
+              not info.memoryCapApplied
+          check not controller.memoryCapMeasured
+          let leaf = staged("leaf", info, leafMax)
+          check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
+          check leafMax == "max"
+          check info.spawnedByClone3 == not hostPreload and
+              not info.memoryCapApplied
+          check not leaf.memoryCapMeasured
+          let limits = staged("limits", info, leafMax)
+          check leafMax == $(64 * MiB)
+          check info.spawnedByClone3 == not hostPreload and
+              info.memoryCapApplied
+          check not limits.memoryCapMeasured
+          let classify = staged("classify", info, leafMax)
+          check leafMax == $(64 * MiB)
+          check info.spawnedByClone3 == not hostPreload and
+              info.memoryCapApplied
+          check classify.memoryCapMeasured
+          check classify.memoryPeakBytes > 0
 
     test "a measured-only tree (cap lifted) gets max and its peak":
       if testRoot.len == 0:

@@ -36,6 +36,21 @@ when defined(linux):
     parts.len == 2 and parts[0].len > 0 and parts[1].len > 0 and
       parts[0].allCharsInSet(Digits) and parts[1].allCharsInSet(Digits)
 
+  proc sharesLeaves*(root: string): bool =
+    ## Whether a tree that THIS process (or a launcher it starts) places
+    ## below `root` with the memory-cap mode off and no CPU cap joins its
+    ## directory's `shared` leaf: only when `root` lies inside this process's
+    ## own unit, as in a delegated unit with a limit. Anywhere else each tree
+    ## has a leaf of its own (`ownLeafTarget`). The launcher's own rule, which
+    ## `t_own_leaf` checks against real cgroups.
+    leafWithinCaller(root, callerUnitDir(readFile("/proc/self/cgroup")))
+
+  proc isUnmeasuredLeafOf*(cgroup, dir, root: string): bool =
+    ## Whether `cgroup` is the leaf in `dir` (both below the cgroup mount, or
+    ## both relative to it) that such a tree gets under the test root `root`.
+    if sharesLeaves(root): cgroup == dir & "/" & SharedLeafName
+    else: cgroup.isTreeLeafOf(dir)
+
   var rootSequence = 0
 
   proc noCgroupLimits(path: string): string {.nimcall, gcsafe, raises: [].} =
@@ -171,3 +186,52 @@ when defined(linux):
       if not removeEmptyCgroup(dir):
         return "cannot remove cgroup " & dir
     ""
+
+  proc moveSelfTo(cgroup: string) =
+    ## Moves this process into `cgroup`, or raises. Read back, because
+    ## `writeFile` does not report a write that the kernel refuses: the text
+    ## is written when the file is closed, and that error is ignored.
+    writeFile(cgroup / "cgroup.procs", $getCurrentProcessId())
+    let now = CgroupMountPoint & cgroupOfPid(getCurrentProcessId())
+    doAssert now == cgroup, "this process is in " & now & ", not in " & cgroup
+
+  proc enableBelow(dir, controller: string) =
+    ## Enables `controller` for the directories below `dir`, or raises; read
+    ## back for the same reason.
+    writeFile(dir / "cgroup.subtree_control", "+" & controller)
+    let enabled = readFile(dir / "cgroup.subtree_control").splitWhitespace()
+    doAssert controller in enabled, controller & " is not enabled below " & dir
+
+  template withSharedLeaves*(trees, body: untyped) =
+    ## Runs `body` with `trees`, a fresh root whose trees join the `shared`
+    ## leaf of their directory (`sharesLeaves`), wherever the suite runs: for
+    ## a case about that leaf. Where a test root lies outside this process's
+    ## unit, this process moves into a cgroup named like a unit that contains
+    ## `trees`, and back afterwards. A failure to set this up is raised, and
+    ## fails the case; use it only where `delegatedMemoryTestRoot` found a
+    ## root. The way back needs the cgroup this process came from: a scope
+    ## that held nothing else is gone by then, and the case fails.
+    block:
+      var why = ""
+      let outer = delegatedMemoryTestRoot(why)
+      doAssert outer.len > 0, why
+      let inside = sharesLeaves(outer)
+      let home = CgroupMountPoint & cgroupOfPid(getCurrentProcessId())
+      let unit = outer / "caller-" & $getCurrentProcessId() & ".scope"
+      let trees = if inside: outer else: unit / "trees"
+      try:
+        if not inside:
+          createDir(unit / "caller")
+          createDir(trees)
+          # The trees' root needs the controllers from both directories above.
+          for dir in [outer, unit]:
+            for controller in ["cpu", "memory"]:
+              enableBelow(dir, controller)
+          moveSelfTo(unit / "caller")
+          doAssert sharesLeaves(trees)
+        body
+      finally:
+        if not inside:
+          moveSelfTo(home)
+        let left = removeTestRoot(outer)
+        doAssert left.len == 0, left

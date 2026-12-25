@@ -599,46 +599,49 @@ when defined(linux):
         echo "SKIPPED: " & reason
         skip()
       else:
-        # A leaf that enables a DOMAIN controller (memory; cpu is threaded
-        # and exempt) for children of its own refuses processes (cgroup v2's
-        # no-internal-process rule: EBUSY), so the child's write into it
-        # fails after the parent opened it. Only this test root's own
-        # directories are changed. A placed tree's leaf is its own and made
-        # by the launch, so the gate-only stage `controller` (the memory
-        # controller, the tree left in the group's shared leaf) puts it in
-        # the leaf this test can prepare to refuse it.
-        let target = targetFor(CgroupRoot(state: crsExplicit, path: testRoot),
-          "refuses", sessionPriorityLow, reclaimed = false)
-        var problem = ""
-        check prepareTarget(target, problem)
-        writeFile(testRoot / "cgroup.subtree_control", "+memory")
-        writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
-        writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
-        putEnv(MemoryCapStageEnvVar, "controller")
-        let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
-        delEnv(MemoryCapStageEnvVar)
-        check parts[0] == ""
-        check "the child could not join " & target.leafPath in parts[1]
-        checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
-        check parts[2].splitWhitespace()[1] !=
-          target.leafPath[CgroupMountPoint.len .. ^1]
-        # The failed attempt's empty directories were taken away.
-        check cgroupDirsBelow(testRoot).len == 0
-        # Required, the same refusal runs nothing (the fork path's join).
-        check prepareTarget(target, problem)
-        writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
-        writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
-        # The stage variable is this case's alone: it is removed whatever the
-        # launch does, so a later case never runs with it.
-        putEnv(MemoryCapStageEnvVar, "controller")
-        let (leaf, why, output, status) =
-          try: launchRequired(target)
-          finally: delEnv(MemoryCapStageEnvVar)
-        check leaf == ""
-        check "the child could not join " & target.leafPath in why
-        check output == ""
-        check status == PlacementRequiredExitCode
-        check cgroupDirsBelow(testRoot).len == 0
+        withSharedLeaves(trees):
+          # A leaf that enables a DOMAIN controller (memory; cpu is threaded
+          # and exempt) for children of its own refuses processes (cgroup v2's
+          # no-internal-process rule: EBUSY), so the child's write into it
+          # fails after the parent opened it. Only this test root's own
+          # directories are changed. A leaf of a tree's own is made by the
+          # launch, so this needs the shared one, which the test can prepare
+          # to refuse the child: a tree inside its caller's unit
+          # (`withSharedLeaves`), at the stage `controller` (the memory
+          # controller, no leaf of its own for it).
+          let target = targetFor(CgroupRoot(state: crsExplicit, path: trees),
+            "refuses", sessionPriorityLow, reclaimed = false)
+          var problem = ""
+          check prepareTarget(target, problem)
+          writeFile(trees / "cgroup.subtree_control", "+memory")
+          writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
+          writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
+          putEnv(MemoryCapStageEnvVar, "controller")
+          let parts = launchAndReport(target,
+            LowPriorityNiceIncrement).split('|')
+          delEnv(MemoryCapStageEnvVar)
+          check parts[0] == ""
+          check "the child could not join " & target.leafPath in parts[1]
+          checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
+          check parts[2].splitWhitespace()[1] !=
+            target.leafPath[CgroupMountPoint.len .. ^1]
+          # The failed attempt's empty directories were taken away.
+          check cgroupDirsBelow(trees).len == 0
+          # Required, the same refusal runs nothing (the fork path's join).
+          check prepareTarget(target, problem)
+          writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
+          writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
+          # The stage variable is this case's alone: it is removed whatever the
+          # launch does, so a later case never runs with it.
+          putEnv(MemoryCapStageEnvVar, "controller")
+          let (leaf, why, output, status) =
+            try: launchRequired(target)
+            finally: delEnv(MemoryCapStageEnvVar)
+          check leaf == ""
+          check "the child could not join " & target.leafPath in why
+          check output == ""
+          check status == PlacementRequiredExitCode
+          check cgroupDirsBelow(trees).len == 0
 
     if testRoot.len > 0:
       let problem = removeTestRoot(testRoot)

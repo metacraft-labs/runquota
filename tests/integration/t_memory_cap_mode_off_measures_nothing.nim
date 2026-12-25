@@ -17,7 +17,7 @@
 ## tree was measured.
 ##
 ## Falsifying mutations: `launchProcess` measuring every placed tree whatever
-## the mode (the off rows then have a leaf of their own); `applyMemoryCap` not
+## the mode (the off rows then have memory files); `applyMemoryCap` not
 ## passing `modeOff` on (the same); `modeOff` set whenever no cap applies (the
 ## "granted none" row is then unmeasured); `modeOff` left out for the host
 ## file's mode (the host-file rows are then measured); reading the CPU of
@@ -128,8 +128,12 @@ when defined(linux):
           check info.witnessPath == info.cgroupPath
           check done.memoryPeakBytes > 0'u64
         else:
-          check info.cgroupPath.extractFilename == SharedLeafName
-          check info.witnessPath == ""
+          # Unmeasured, and still in a leaf of its own when its root lies
+          # outside this process's unit: so that a stop can end it alone.
+          check info.cgroupPath.isUnmeasuredLeafOf(info.cgroupPath.parentDir,
+            root)
+          check info.witnessPath ==
+            (if sharesLeaves(root): "" else: info.cgroupPath)
           check done.memoryPeakBytes == 0'u64
           check done.memoryPeakSource == mpsNone
         # Its CPU and its largest process's peak are known either way: the

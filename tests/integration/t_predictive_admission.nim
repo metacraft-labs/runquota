@@ -519,13 +519,13 @@ when defined(linux) or defined(macosx):
         if cgroupRoot.len > 0:
           let relativeRoot = cgroupRoot[CgroupMountPoint.len .. ^1]
           # `privateEnv` turns the memory-cap mode off, so these trees are not
-          # measured and join their directory's shared leaf.
-          check run.second.cgroup == relativeRoot & "/" & ReclaimedDirName &
-            "/" & SharedLeafName
+          # measured.
+          check run.second.cgroup.isUnmeasuredLeafOf(relativeRoot & "/" &
+            ReclaimedDirName, cgroupRoot)
           # In its group's directory, not in the reclaimed subtree. The
           # session names no group.
-          check run.first.cgroup == relativeRoot & "/" & GroupDirPrefix &
-            InteractiveSessionGroup & "/" & SharedLeafName
+          check run.first.cgroup.isUnmeasuredLeafOf(relativeRoot & "/" &
+            GroupDirPrefix & InteractiveSessionGroup, cgroupRoot)
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:

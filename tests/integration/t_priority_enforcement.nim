@@ -10,14 +10,14 @@
 ##    process per logical CPU of the host gets LESS CPU time than a
 ##    high-priority group's build (width 2, two processes) running beside
 ##    it over the same window. Each tree is in its group's cgroup
-##    (`group-<name>/shared`, weights 25 and 400), so the split follows the
+##    (below `group-<name>/`, weights 25 and 400), so the split follows the
 ##    groups' weights, not the process counts (32 against 2). Mutation:
 ##    placing the trees in the launcher's own cgroup instead of the group's
 ##    (`treePlacement` returning no target) -- the 34 processes then share
 ##    one cgroup and the tool takes most of the CPU.
 ## 2. A reclaimed CPU burner (four processes) beside a granted build slows
 ##    the build by under 10% against the build alone. The burner runs in
-##    `reclaimed/shared` at weight 1, and as an idle entity (`cpu.idle` 1)
+##    `reclaimed/` at weight 1, and as an idle entity (`cpu.idle` 1)
 ##    where the kernel offers it: weight 1 alone let a burner take 9.6-12.6%
 ##    of the two CPUs on a Linux arm64 runner and slow the build 10.5%. The
 ##    case checks both settings while each burner runs; without the
@@ -142,8 +142,8 @@
 ## minutes.
 
 when defined(linux):
-  import std/[json, monotimes, options, os, osproc, posix, strtabs,
-              streams, strutils, unittest]
+  import std/[json, monotimes, options, os, osproc, posix, sequtils,
+              streams, strtabs, strutils, unittest]
 
   import runquota_client
   import runquota_core
@@ -456,15 +456,12 @@ when defined(linux):
           " CPU-s, high build (2 processes) " &
           formatFloat(seconds(highCpu), ffDecimal, 2) & " CPU-s"
         # `privateEnv` turns the memory-cap mode off, so a client's tree is not
-        # measured and is whole in its group's shared leaf.
-        let lowLeaf = relativeCgroup(testRoot / groupDirName(lowGroup) /
-          SharedLeafName)
-        let highLeaf = relativeCgroup(testRoot / groupDirName(highGroup) /
-          SharedLeafName)
-        for record in lows:
-          check record.cgroup == lowLeaf
-        for record in highs:
-          check record.cgroup == highLeaf
+        # measured. It is whole in one leaf of its group.
+        for (group, tree) in [(lowGroup, lows), (highGroup, highs)]:
+          for record in tree:
+            check record.cgroup.isUnmeasuredLeafOf(relativeCgroup(testRoot /
+              groupDirName(group)), testRoot)
+            check record.cgroup == tree[0].cgroup
         check lowCpu < highCpu
         if lowCpu >= highCpu or lowCode != 0 or highCode != 0:
           echo lowText
@@ -530,8 +527,9 @@ when defined(linux):
           check ends.len == 2
           for record in ends:
             endNs = max(endNs, record.value)
-            check record.cgroup == relativeCgroup(testRoot /
-              groupDirName(buildGroup) / SharedLeafName)
+            check record.cgroup.isUnmeasuredLeafOf(relativeCgroup(testRoot /
+              groupDirName(buildGroup)), testRoot)
+            check record.cgroup == ends[0].cgroup
           # WHEN THE WORK REALLY BEGAN. The arm is timed from `t0`, so a
           # build process that was not yet running at `t0` would count its
           # late start as slowdown. That is start-up, not priority, so it is
@@ -759,12 +757,22 @@ when defined(linux):
     test "a launcher inside a leased tree leaves its tree where its parent put it":
       if needRoot():
         let group = "rq-test-nest-" & groupTag
-        let (code, text) = startRun(clientEnv(socket, testRoot, group),
+        let outer = startRun(clientEnv(socket, testRoot, group),
           ["--width", "2", "--", cliPath(), "run", "--width", "1", "--verbose",
-           "--", self, "--print-cgroup"]).finish()
+           "--", self, "--print-cgroup"])
+        let outerPid = outer.processID
+        let (code, text) = outer.finish()
         check code == 0
-        check relativeCgroup(testRoot / groupDirName(group) / SharedLeafName) in
-          text
+        # The command's own line: the leaf of the tree that the OUTER launcher
+        # placed, which a leaf of its own names by that launcher's pid.
+        let dir = relativeCgroup(testRoot / groupDirName(group))
+        let reported = text.splitLines().filterIt(
+          it.strip().isUnmeasuredLeafOf(dir, testRoot))
+        check reported.len == 1
+        if not sharesLeaves(testRoot):
+          for line in reported:
+            check line.strip().startsWith(dir & "/" & CapLeafPrefix &
+              $outerPid & "-")
         check "which its own launcher placed" in text
 
     test "nothing is left behind":

@@ -303,20 +303,21 @@ when defined(linux):
 
     test "the same in a shared leaf: that leaf's CPU is not the tree's, nothing is marked":
       # The tree is left in its group's shared leaf, which can hold other
-      # trees, by a stage that only the overhead gate uses.
+      # trees: inside its caller's unit, at a stage without a leaf of its own.
       if testRoot.len == 0:
         echo "SKIPPED: " & reason
         skip()
       else:
-        putEnv(MemoryCapStageEnvVar, "controller")
-        defer: delEnv(MemoryCapStageEnvVar)
-        var problem = ""
-        let done = leaveBusyChild(testRoot, "left-busy-shared", problem,
-          leaf = SharedLeafName)
-        check problem == ""
-        check done.totals.cpuUserMicros < 750_000'u64
-        check not done.leafCpuBeyondTotals
-        check not done.figuresCoverPartOfTree()
+        withSharedLeaves(trees):
+          putEnv(MemoryCapStageEnvVar, "controller")
+          defer: delEnv(MemoryCapStageEnvVar)
+          var problem = ""
+          let done = leaveBusyChild(trees, "left-busy-shared", problem,
+            leaf = SharedLeafName)
+          check problem == ""
+          check done.totals.cpuUserMicros < 750_000'u64
+          check not done.leafCpuBeyondTotals
+          check not done.figuresCoverPartOfTree()
 
     test "how much more CPU in the leaf counts":
       const Second = 1_000_000'u64
