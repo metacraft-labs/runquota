@@ -32,6 +32,11 @@ type
       ## Measure the tree with the cap's own mechanism, cap or not
       ## (`CommandSpec.memoryCapMeasure`): true whenever the tree is capped,
       ## and for a run whose cap is lifted where the host file has it on.
+    modeOff*: bool
+      ## The mode is off for this launch, so nothing about its memory is
+      ## measured (`CommandSpec.memoryUnmeasured`). NOT the same as "no cap":
+      ## a launch whose mode is on but that has no cap to apply (a daemon
+      ## that granted none) is still measured where its tree is placed.
     basis*: MemoryCapBasis
       ## Where the applied cap came from: the grant's basis, or `run-size` /
       ## `run-lifted` from the variable. `mcbNone` when nothing is applied.
@@ -140,6 +145,7 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
     result.basis = mcbRunLifted
     result.capBytes = 0'u64
     result.measure = hostMode != mcmOff
+    result.modeOff = hostMode == mcmOff
     result.action = actionOf(hostMode)
     result.reason = "lifted for this run by " & MemoryCapEnvVar & "=off"
     return
@@ -150,6 +156,7 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
     result.action = if hostMode == mcmOff: mcaKill else: actionOf(hostMode)
     return
   if mode == mcmOff:
+    result.modeOff = true
     result.reason =
       if noneForRun: "memory cap off for this run (" & MemoryCapEnvVar &
         "=none)"
@@ -192,6 +199,7 @@ proc applyMemoryCap*(spec: var CommandSpec; resolution: MemoryCapResolution) =
   spec.memoryCapBytes = resolution.capBytes
   spec.memoryCapAction = resolution.action
   spec.memoryCapMeasure = resolution.measure
+  spec.memoryUnmeasured = resolution.modeOff
 
 proc platformMemoryCapGap(): string =
   ## Why this platform's launcher applies no memory cap at all yet, for a

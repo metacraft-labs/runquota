@@ -186,7 +186,8 @@ A process that leaves the cgroup, for example into a systemd unit or scope of
 its own, is not waited for: the cgroup is all the daemon looks at.
 
 Without a witness only the child itself is watched: placement off or refused,
-macOS, Windows, a client in another pid namespace, a sub-lease, and a client
+the memory cap mode off (`RUNQUOTA_MEMORY_CAP=none` or `memoryCap = "off"`)
+without `--cap`, macOS, Windows, a client in another pid namespace, a sub-lease, and a client
 or a daemon from before the witness, also when such a daemon ran in between.
 This concerns lost clients only: a client that is still there ends its lease
 when its command ends, whatever the command left behind.

@@ -518,10 +518,12 @@ when defined(linux) or defined(macosx):
       when defined(linux):
         if cgroupRoot.len > 0:
           let relativeRoot = cgroupRoot[CgroupMountPoint.len .. ^1]
-          check run.second.cgroup.isTreeLeafOf(relativeRoot & "/" &
-            ReclaimedDirName)
+          # `privateEnv` turns the memory-cap mode off, so these trees are not
+          # measured and join their directory's shared leaf.
+          check run.second.cgroup == relativeRoot & "/" & ReclaimedDirName &
+            "/" & SharedLeafName
           check run.first.cgroup.startsWith(relativeRoot & "/" & GroupDirPrefix)
-          check run.first.cgroup.isTreeLeafOf(run.first.cgroup.parentDir)
+          check run.first.cgroup.endsWith("/" & SharedLeafName)
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:

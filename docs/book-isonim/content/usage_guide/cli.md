@@ -616,9 +616,9 @@ competes for CPU at its group's priority:
 
 | Directory (below the root) | `cpu.weight` | What runs there |
 |---|---|---|
-| `group-<name>/shared` | low 25, normal 100, high 400, urgent 1600 | every tree of the group |
-| `group-<name>/cap-<pid>-<n>` | the group's | one `run --cap` tree, with `cpu.max` at its grant |
-| `reclaimed/shared` | 1 | trees of a reclaimed grant (also at nice +10) |
+| `group-<name>/cap-<pid>-<n>` | low 25, normal 100, high 400, urgent 1600 | one tree; `cpu.max` at its grant with `run --cap` |
+| `group-<name>/shared` | the same | the group's trees whose [memory cap mode is off](#memory-caps), together |
+| `reclaimed/cap-<pid>-<n>`, `reclaimed/shared` | 1 | the same for a reclaimed grant (also at nice +10) |
 | `memory-capped/cap-<pid>-<n>` | not written (the kernel's default) | one memory-capped tree of a launcher that places its trees for memory only, such as a build tool whose own CPU policy must not change; it gets no `cpu.max` either |
 
 **Placement is on by default on Linux** wherever the host can place trees
@@ -913,6 +913,15 @@ memoryCapFactor = 2      # at least 1.5
 its new peak), `none` runs without the cap at all (nothing is measured, as
 with `memoryCap = "off"`), a size such as `8G` is that run's cap, and
 `advisory` or `kill` sets the mode.
+
+On Linux, a placed run without the cap at all (`none` for the run, or
+`memoryCap = "off"` in the host file) also gives up three things: an
+out-of-memory kill ends only the process the kernel picks, not the whole
+process tree, and the run is not reported as ended by it; a run whose command
+ends before its children do, because it was killed for example, records only
+the memory and CPU of what the command had already waited for; and, unless the
+run has `--cap`, the lease of a lost launcher is held only until the command
+itself ends, not until everything it started has ended.
 
 **How each platform enforces it.** On **Linux** the tree gets a cgroup of its
 own (with [placement](#priority-below-admission) on) whose `memory.max` is the

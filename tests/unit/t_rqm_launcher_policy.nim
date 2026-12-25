@@ -68,11 +68,13 @@ suite "resolveMemoryCap":
     let off = resolveMemoryCap(learnedGrant, mcmOff, "", nested = false)
     check off.error.len == 0
     check off.capBytes == 0'u64 and not off.measure and not off.applies
+    check off.modeOff
     check off.basis == mcbNone
     check "off" in off.reason
     let advisory = resolveMemoryCap(learnedGrant, mcmAdvisory, "", false)
     check advisory.capBytes == 2'u64 * GiB and advisory.measure
     check advisory.action == mcaAdvisory and advisory.basis == mcbLearned
+    check not advisory.modeOff
     # Kill mode: the learned cap warns, and the kill is at the budget (this
     # grant carries no kill figure: an older daemon's, so the machine's).
     let kill = resolveMemoryCap(learnedGrant, mcmKill, "", false)
@@ -86,6 +88,8 @@ suite "resolveMemoryCap":
       let r = resolveMemoryCap(noGrant, mode, "", false)
       check r.error.len == 0 and not r.applies
       check r.reason == "the daemon granted no memory cap"
+      # No cap, but the mode is on: a placed tree is still measured.
+      check not r.modeOff
     for value in ["advisory", "kill"]:
       let r = resolveMemoryCap(noGrant, mcmOff, value, false)
       check not r.applies
@@ -104,6 +108,7 @@ suite "resolveMemoryCap":
         check r.capBytes == 0'u64
         check r.basis == mcbRunLifted
         check r.measure == measured
+        check r.modeOff != measured
         check r.action == action
         check "lifted" in r.reason
 
@@ -117,6 +122,7 @@ suite "resolveMemoryCap":
         check r.capBytes == 3'u64 * GiB
         check r.basis == mcbRunSize
         check r.measure and r.action == action
+        check not r.modeOff
     check resolveMemoryCap(learnedGrant, mcmKill, " 512M ", false).capBytes ==
       512'u64 * MiB
     check resolveMemoryCap(learnedGrant, mcmKill, "1048576", false).capBytes ==
@@ -147,6 +153,7 @@ suite "resolveMemoryCap":
         let r = resolveMemoryCap(grant, mode, "none", false)
         check r.error.len == 0
         check r.capBytes == 0'u64 and not r.measure and not r.applies
+        check r.modeOff
         check r.basis == mcbNone
         check r.reason == "memory cap off for this run (" & MemoryCapEnvVar &
           "=none)"

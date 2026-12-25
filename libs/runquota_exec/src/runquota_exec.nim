@@ -487,7 +487,9 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
   ## the caller (this library reads no host file), and `memoryCapEnv` the
   ## per-run override: together with the grant they decide the tree's memory
   ## cap (`resolveMemoryCap`). A value of the variable that is not one raises
-  ## before anything is launched, and the lease is released.
+  ## before anything is launched, and the lease is released. Its default is
+  ## OFF, which measures nothing: a caller that places trees and wants their
+  ## whole memory and CPU passes the host's mode.
   ## `memoryCapModeReason` says why the mode is what it is when the caller
   ## narrowed a default (`MemoryCapModeChoice.reason`).
   var lease =

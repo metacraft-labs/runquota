@@ -2311,7 +2311,9 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # of it can fail the launch: what could not be done is reported in
     # `memoryCapProblem`, and the tree runs without it.
     #
-    # EVERY PLACED TREE IS MEASURED, capped or not, so that a finish's
+    # EVERY PLACED TREE IS MEASURED, capped or not, unless the mode is off
+    # (`memoryUnmeasured`: the user or the host ruled the mechanism out, and
+    # the overhead gate compares against exactly that), so that a finish's
     # figures cover the whole tree, on every end. The root's `wait4`
     # rusage holds only the descendants reaped before it: a root killed by a
     # signal while a descendant holds the memory (a `git commit` whose hook
@@ -2320,7 +2322,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # every process that ran in it, reaped or not; the group's `shared/`
     # leaf would count every tree of the group.
     let memoryWanted = spec.memoryCapBytes > 0'u64 or spec.memoryCapMeasure or
-      spec.cgroup.placed
+      (spec.cgroup.placed and not spec.memoryUnmeasured)
     var memoryStage = mcsClassify
     var memoryPrep: MemoryPreparation
     var memoryCapApplied = false
@@ -2356,7 +2358,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           else: "no cgroup root"
       if memoryWanted and target.placed:
         # The gate-only stage, read once per launch from the LAUNCHER's own
-        # environment, for every measured tree (every placed one).
+        # environment, for every measured tree.
         let stageText = getEnv(MemoryCapStageEnvVar)
         if not parseMemoryCapStage(stageText, memoryStage):
           memoryStageProblem = MemoryCapStageEnvVar & "='" & stageText &

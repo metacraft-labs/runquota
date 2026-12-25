@@ -431,13 +431,12 @@ when defined(linux):
               2) &
           " CPU-s, high build (2 processes) " &
           formatFloat(seconds(highCpu), ffDecimal, 2) & " CPU-s"
-        # Each tree is whole in one leaf of its own, in its group.
-        let lowLeaf = lows[0].cgroup
-        let highLeaf = highs[0].cgroup
-        check lowLeaf.isTreeLeafOf(relativeCgroup(testRoot /
-          groupDirName(lowGroup)))
-        check highLeaf.isTreeLeafOf(relativeCgroup(testRoot /
-          groupDirName(highGroup)))
+        # `privateEnv` turns the memory-cap mode off, so a client's tree is not
+        # measured and is whole in its group's shared leaf.
+        let lowLeaf = relativeCgroup(testRoot / groupDirName(lowGroup) /
+          SharedLeafName)
+        let highLeaf = relativeCgroup(testRoot / groupDirName(highGroup) /
+          SharedLeafName)
         for record in lows:
           check record.cgroup == lowLeaf
         for record in highs:
@@ -496,9 +495,8 @@ when defined(linux):
           check ends.len == 2
           for record in ends:
             endNs = max(endNs, record.value)
-            check record.cgroup == ends[0].cgroup
-            check record.cgroup.isTreeLeafOf(relativeCgroup(testRoot /
-              groupDirName(buildGroup)))
+            check record.cgroup == relativeCgroup(testRoot /
+              groupDirName(buildGroup) / SharedLeafName)
           # WHEN THE WORK REALLY BEGAN. The arm is timed from `t0`, so a
           # build process that was not yet running at `t0` would count its
           # late start as slowdown. That is start-up, not priority, so it is
@@ -723,7 +721,7 @@ when defined(linux):
           ["--width", "2", "--", cliPath(), "run", "--width", "1", "--verbose",
            "--", self, "--print-cgroup"]).finish()
         check code == 0
-        check relativeCgroup(testRoot / groupDirName(group) / CapLeafPrefix) in
+        check relativeCgroup(testRoot / groupDirName(group) / SharedLeafName) in
           text
         check "which its own launcher placed" in text
 
