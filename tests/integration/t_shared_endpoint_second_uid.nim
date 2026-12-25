@@ -161,7 +161,11 @@ else:
     # rendezvous socket. A Linux Nix sandbox has a private /tmp and cannot
     # reach that socket or the fixture binaries. This per-invocation option
     # leaves Nix's build-user separation and the kernel permission checks intact.
-    @["--no-out-link", "--option", "sandbox", "false", expression]
+    # `substitute false`: no build here may wait on a binary cache (see
+    # `nonceDerivation`, whose attribute a host with
+    # `always-allow-substitutes` ignores; this client setting it does not).
+    @["--no-out-link", "--option", "sandbox", "false",
+      "--option", "substitute", "false", expression]
 
   # ---------------------------------------------------------------------------
   # Bounded Nix calls.
@@ -264,6 +268,29 @@ else:
       what & " did not finish within " & $(limitMs div 1000) & " s and Nix " &
         "printed no garbage-collector wait. Output:\n" & output
 
+  proc nonceDerivation(name, builder, extraAttributes: string;
+                       args: openArray[string]): string =
+    ## A derivation for this file's builds. Every one carries a nonce in its
+    ## NAME, so its output was never built before and no binary cache can
+    ## hold it. `allowSubstitutes = false` says so to Nix: it builds the
+    ## derivation without first asking each configured substituter for the
+    ## output (https://nix.dev/manual/nix/latest/language/advanced-attributes
+    ## "allowSubstitutes"). Without it, a host whose configured cache is
+    ## unreachable spent the build's whole bound waiting on a network
+    ## connection the test never needed, and failed a property that has
+    ## nothing to do with the network. The inputs are `builtins.storePath`s
+    ## of tools already in this host's store, so nothing else is fetched.
+    ## A host with `always-allow-substitutes = true` ignores the attribute,
+    ## so `buildArgs` also turns substitution off for the build.
+    "derivation {\n" &
+      "  name = \"" & name & "\";\n" &
+      "  system = builtins.currentSystem;\n" &
+      "  builder = builtins.storePath \"" & builder & "\";\n" &
+      "  allowSubstitutes = false;\n" &
+      extraAttributes &
+      "  args = [ " & args.mapIt("\"" & it & "\"").join(" ") & " ];\n" &
+      "}\n"
+
   proc nixHealthProblem(): string =
     ## "" when this host's Nix can run a build now; otherwise why not. A
     ## cheap probe run BEFORE the fixture's builds, so a host whose every
@@ -286,14 +313,10 @@ else:
     defer: removeDir(workDir)
     let expression = workDir / "probe.nix"
     # A name with a nonce: a real build, never a cached answer.
-    writeFile(expression,
-      "derivation {\n" &
-      "  name = \"rq-m13d-nix-probe-" & $getCurrentProcessId() & "-" &
-        $int(epochTime() * 1000.0) & "\";\n" &
-      "  system = builtins.currentSystem;\n" &
-      "  builder = builtins.storePath \"" & fixtureTools["bash"] & "\";\n" &
-      "  args = [ \"-c\" \"echo ok > $out\" ];\n" &
-      "}\n")
+    writeFile(expression, nonceDerivation(
+      "rq-m13d-nix-probe-" & $getCurrentProcessId() & "-" &
+        $int(epochTime() * 1000.0),
+      fixtureTools["bash"], "", ["-c", "echo ok > $out"]))
     let built = runBounded(nixBuild, buildArgs(expression), nixProbeLimitMs)
     if built.timedOut:
       return boundMessage("a trivial `nix-build`", nixProbeLimitMs,
@@ -314,15 +337,11 @@ else:
 
   proc writeExpression(workDir, nonce, scriptPath: string): string =
     result = workDir / "probe.nix"
-    writeFile(result,
-      "derivation {\n" &
-      "  name = \"rq-m13d-" & nonce & "\";\n" &
-      "  system = builtins.currentSystem;\n" &
-      "  builder = builtins.storePath \"" & fixtureTools["bash"] & "\";\n" &
+    writeFile(result, nonceDerivation("rq-m13d-" & nonce,
+      fixtureTools["bash"],
       "  runtimeToolRoots = [ " & fixtureToolRoots().mapIt(
-        "(builtins.storePath \"" & it & "\")").join(" ") & " ];\n" &
-      "  args = [ \"" & scriptPath & "\" ];\n" &
-      "}\n")
+        "(builtins.storePath \"" & it & "\")").join(" ") & " ];\n",
+      [scriptPath]))
 
   proc prepareBuild(label, body: string): tuple[workDir, expression: string] =
     ## The derivation NAME carries a nonce, so two invocations in one run are
@@ -483,6 +502,19 @@ else:
     test "a real second uid is available, in a group THIS uid is not in":
       check nixBuildExe().len > 0
       check probeBinary.len > 0
+      # Every build of this file is a fresh one, so none may wait on a
+      # binary cache (`nonceDerivation`); checked on the text, so it holds
+      # on a host whose cache is reachable too.
+      let sample = nonceDerivation("rq-m13d-sample",
+        "/nix/store/x-bash/bin/bash",
+        "", ["-c", "true"])
+      checkpoint sample
+      check "\n  allowSubstitutes = false;\n" in sample
+      let args = buildArgs("probe.nix")
+      checkpoint $args
+      check args.find("substitute") > 0 and
+        args[args.find("substitute") - 1] == "--option" and
+        args[args.find("substitute") + 1] == "false"
       # Before any fixture build: can this host's Nix build at all, now?
       let nixProblem = if nixBuildExe().len > 0: nixHealthProblem() else: ""
       if nixProblem.len > 0:

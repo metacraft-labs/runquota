@@ -36,6 +36,24 @@
 ##   and the one after gets a fresh lease. Mutation that fails it: claiming
 ##   without the holder's confirmation.
 ##
+## A STARVED HOST. Every answer is timed by this process, and a process the
+## host's scheduler does not run sees an answer late even when the hook was
+## prompt. So the wait records evidence, not only elapsed time: a `poll`
+## slice of `WaitSliceMillis` that times out proves the answer was absent
+## at the slice's start plus its length (its timeout cannot fire early,
+## whenever the process gets to return), and so does a read that empties
+## the pipe without it (`HookWait`). An answer seen within
+## `ReplyBoundMillis` is in bound; one known absent past the bound is late,
+## however loaded the host; only one seen late but last known absent inside
+## the bound has its bound skipped, with both moments printed. That excuses
+## the observer's delay and nothing else. The wait runs until the answer is
+## known to be twice the bound late (near 3 s on an idle host), never past
+## `StarvedWaitLimitMillis`. An answer must come, and be the right one, on
+## every host. The suite "waiting for the hook on a starved host" checks
+## these rules deterministically. Mutations that fail it: judging no answer
+## as starvation; taking a slice's return as evidence of absence; skipping
+## a bound the evidence shows was missed.
+##
 ## NO MOCKS but one. The hook, its holders and the daemon are the shipped
 ## binaries; the worker is this process, writing exactly what Nix's
 ## `HookInstance` and `DerivationBuildingGoal::tryBuildHook` write.
@@ -666,6 +684,11 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       hook: HookRun
       hookEnv: StringTableRef ## Exactly what the hook was started with.
       lockFds: seq[cint]
+      findings: seq[string]
+        ## What the helpers below found wrong, collected for `finish`, which
+        ## checks it in the test case itself. std/unittest's `check` fails a
+        ## case only when it runs in the case's own scope: in a proc it
+        ## prints "Check failed" while the case still reports [OK].
 
   proc startDaemon(fixture: var Fixture; cpus: int) =
     fixture.root = scratchDir("rqhook")
@@ -745,6 +768,21 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
     fixture.rqStarted = false
     if fixture.root.len > 0: removeDir(fixture.root)
 
+  proc noteUnless(fixture: var Fixture; ok: bool; finding: string) =
+    ## Records `finding` unless `ok`, for `finish` to check in the case.
+    if not ok: fixture.findings.add(finding)
+
+  template finish(fixture: untyped) =
+    ## `stop`, then the findings of every helper the case called
+    ## (`Fixture.findings`), checked here, in the case's own scope, so a
+    ## finding fails the case that made it. Used where `stop` was, in the
+    ## case's `defer`.
+    fixture.stop()
+    if fixture.findings.len > 0:
+      checkpoint "what the fixture's helpers found: " &
+        fixture.findings.join("; ")
+    check fixture.findings.len == 0
+
   proc send(fixture: var Fixture; data: string) =
     fixture.hook.process.inputStream.write(data)
     fixture.hook.process.inputStream.flush()
@@ -768,42 +806,181 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
     wireString("try") & wireU64(if willing: 1 else: 0) &
       wireString(platform) & wireString(drvPath) & wireStrings(features)
 
-  proc nextReply(fixture: var Fixture; elapsed: var int): string =
-    ## The hook's next `# ` reply, with how long it took; every other line
-    ## goes to the transcript. "" when none came within twice the bound.
+  const
+    WaitSliceMillis = 50
+      ## The longest single `poll` while waiting for the hook. A slice that
+      ## times out is evidence: its timeout cannot fire early, so when it
+      ## reports nothing to read, the answer was not there `WaitSliceMillis`
+      ## after the slice began (`HookWait`).
+    StarvedWaitLimitMillis = 30_000
+      ## However long the host keeps this process from running, the hook's
+      ## answer is awaited no longer than this. Far beyond the hook's own
+      ## bound, so a hook that hangs still fails, only later.
+
+  type HookWait = object
+    ## What a wait for the hook has proved about when its answer came, in
+    ## ms after the wait began.
+    notYetAt: int
+      ## The latest moment the answer is known NOT to have been there. A
+      ## process the scheduler stopped sees the answer late; this moment is
+      ## not moved by that delay, only by what the process observed.
+
+  proc sliceTimedOut(wait: var HookWait; startedAt, sliceMillis,
+                     returnedAt: int) =
+    ## A `poll` slice begun at `startedAt` returned at `returnedAt` with
+    ## nothing to read. Its readiness check ran no earlier than its timeout,
+    ## so the answer was not there at `startedAt + sliceMillis`. Not at
+    ## `returnedAt`: the process may have been stopped between that check
+    ## and its return, and the answer may have come meanwhile.
+    discard returnedAt # Kept so the rule is explicit and a mutant can break it.
+    wait.notYetAt = max(wait.notYetAt, startedAt + sliceMillis)
+
+  proc readWithoutAnswer(wait: var HookWait; readStartedAt: int;
+                         drained: bool) =
+    ## A read begun at `readStartedAt` emptied the pipe (`drained`) without
+    ## completing the answer, so the answer was not there when it began.
+    ## A read that may have left bytes behind proves nothing.
+    if drained:
+      wait.notYetAt = max(wait.notYetAt, readStartedAt)
+
+  proc sliceFor(startedAt: int): int =
+    ## The timeout of a slice begun at `startedAt`: `WaitSliceMillis`, but
+    ## the slice that would cross the bound ends just past it instead. On a
+    ## host that runs this process, a slice then always ends at
+    ## `ReplyBoundMillis + 1` with nothing to read when the answer is late,
+    ## so a late answer is known late and fails; it is never left inside the
+    ## slice that straddled the bound and skipped.
+    if startedAt <= ReplyBoundMillis and
+        startedAt + WaitSliceMillis > ReplyBoundMillis:
+      ReplyBoundMillis + 1 - startedAt
+    else:
+      WaitSliceMillis
+
+  proc keepWaiting(wait: HookWait; waitedMillis: int): bool =
+    ## Whether to go on waiting: until the answer is known to be more than
+    ## twice the bound late, never past `StarvedWaitLimitMillis`. On a host
+    ## that starves nothing the evidence keeps pace with the clock, so this
+    ## ends near 3 s, as the fixed wait did.
+    wait.notYetAt <= 2 * ReplyBoundMillis and
+      waitedMillis < StarvedWaitLimitMillis
+
+  type ReplyVerdict = object
+    ## The verdict on one answer from the hook.
+    answered: bool
+      ## An answer came at all. Judged on every host: no starvation explains
+      ## a hook that does not answer.
+    inBound: bool
+      ## It was seen within `ReplyBoundMillis`.
+    boundSkipped: string
+      ## Why the bound is not judged, or "" when it is.
+
+  proc judgeReply(reply: string; elapsedMillis, notYetAt: int): ReplyVerdict =
+    ## The answer came somewhere in `(notYetAt, elapsedMillis]`. Seen within
+    ## the bound: in bound. Known absent past the bound: late, whatever the
+    ## host did. Otherwise this process saw it late without being able to
+    ## tell whether it was: the bound is skipped, naming both moments. This
+    ## excuses only the observer's own delay. A hook that the host starved
+    ## and answered late is still late.
+    result.answered = reply.len > 0
+    result.inBound = elapsedMillis <= ReplyBoundMillis
+    if result.answered and not result.inBound and
+        notYetAt <= ReplyBoundMillis:
+      result.boundSkipped = "this test saw the answer at " &
+        $elapsedMillis & " ms but last saw it absent at " & $notYetAt &
+        " ms, inside the " & $ReplyBoundMillis & " ms bound; the host " &
+        "did not run this process in between, so when it came is not known"
+
+  proc replyFindings(reply: string; elapsed, notYetAt: int):
+      tuple[failures: seq[string]; skipped: string] =
+    ## What is wrong with one answer, and why its bound was skipped ("" when
+    ## it was judged). An answer must come on every host; it must come
+    ## within the bound unless this process could not see when it came
+    ## (`judgeReply`).
+    let verdict = judgeReply(reply, elapsed, notYetAt)
+    result.skipped = verdict.boundSkipped
+    if not verdict.answered:
+      result.failures.add("no answer in " & $elapsed &
+        " ms (last seen absent at " & $notYetAt & " ms)")
+    elif result.skipped.len == 0 and not verdict.inBound:
+      result.failures.add("'" & reply & "' seen at " & $elapsed &
+        " ms (last seen absent at " & $notYetAt & " ms)")
+
+  proc waitHookLine(fixture: var Fixture; replyOnly: bool;
+                    elapsed, notYetAt: var int): string =
+    ## The hook's next line (`replyOnly`: its next `# ` reply; every other
+    ## line goes to the transcript), with when it was seen and the last
+    ## moment it is known to have been absent (`HookWait`). "" at the end
+    ## of its output or once `keepWaiting` says stop.
     let started = getMonoTime()
+    proc sinceStart(): int = int((getMonoTime() - started).inMilliseconds)
     let fd = cint(fixture.hook.process.outputHandle)
+    var wait: HookWait
+    elapsed = 0
+    notYetAt = 0
     while true:
       let nl = fixture.hook.buffer.find('\n')
       if nl >= 0:
         let line = fixture.hook.buffer[0 ..< nl]
         fixture.hook.buffer = fixture.hook.buffer[nl + 1 .. ^1]
         fixture.hook.transcript.add(line)
-        if line.startsWith("# "):
-          elapsed = int((getMonoTime() - started).inMilliseconds)
-          return line[2 .. ^1]
+        if not replyOnly or line.startsWith("# "):
+          elapsed = sinceStart()
+          notYetAt = wait.notYetAt
+          return (if replyOnly: line[2 .. ^1] else: line)
         continue
-      let left = 2 * ReplyBoundMillis -
-        int((getMonoTime() - started).inMilliseconds)
-      if left <= 0: return ""
+      elapsed = sinceStart()
+      notYetAt = wait.notYetAt
+      if not keepWaiting(wait, elapsed): return ""
       var fds = [TPollfd(fd: fd, events: POLLIN)]
-      if poll(addr fds[0], Tnfds(1), cint(left)) <= 0: continue
+      let sliceStarted = sinceStart()
+      let slice = sliceFor(sliceStarted)
+      let ready = poll(addr fds[0], Tnfds(1), cint(slice))
+      if ready == 0:
+        wait.sliceTimedOut(sliceStarted, slice, sinceStart())
+      if ready <= 0: continue
       var chunk = newString(4096)
+      let readStarted = sinceStart()
       let got = posix.read(fd, addr chunk[0], chunk.len)
       if got <= 0: return ""
       fixture.hook.buffer.add(chunk[0 ..< got])
+      # Whether what was read holds the answer, or might: for a reply, any
+      # line beginning `# `, even one not yet ended. Only an under-claim:
+      # the answer is the completed line, so a partial one is not yet it.
+      let mightHoldIt =
+        if replyOnly: "\n# " in "\n" & fixture.hook.buffer
+        else: fixture.hook.buffer.find('\n') >= 0
+      if not mightHoldIt:
+        wait.readWithoutAnswer(readStarted, drained = got < chunk.len)
+
+  proc nextReply(fixture: var Fixture; elapsed, notYetAt: var int): string =
+    ## The hook's next `# ` reply (`waitHookLine`).
+    fixture.waitHookLine(replyOnly = true, elapsed, notYetAt)
+
+  proc nextReply(fixture: var Fixture; elapsed: var int): string =
+    var notYetAt = 0
+    fixture.nextReply(elapsed, notYetAt)
+
+  proc noteReply(fixture: var Fixture; reply: string; elapsed,
+      notYetAt: int) =
+    ## `replyFindings`, recorded in `Fixture.findings` for `finish` to check
+    ## in the case (a `check` here would not fail it).
+    let findings = replyFindings(reply, elapsed, notYetAt)
+    if findings.skipped.len > 0:
+      echo "SKIPPED the reply-time bound for '", reply, "': ",
+        findings.skipped
+    for failure in findings.failures:
+      fixture.findings.add("the hook's answer '" & reply & "': " & failure)
 
   proc ask(fixture: var Fixture; drvPath: string; willing: bool;
            platform = "x86_64-linux";
            features: openArray[string] = []): string =
-    ## One `try`, answered within the bound.
+    ## One `try`, answered within the bound (`noteReply`; the case's
+    ## `finish` checks it).
     fixture.send(tryRequest(drvPath, willing, platform, features))
     var elapsed = 0
-    result = fixture.nextReply(elapsed)
-    check result.len > 0
-    check elapsed <= ReplyBoundMillis
-    if elapsed > ReplyBoundMillis:
-      checkpoint("reply '" & result & "' took " & $elapsed & " ms")
+    var notYetAt = 0
+    result = fixture.nextReply(elapsed, notYetAt)
+    fixture.noteReply(result, elapsed, notYetAt)
 
   proc transcriptHas(fixture: Fixture; text: string): bool =
     for line in fixture.hook.transcript:
@@ -949,10 +1126,113 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
     SettingSecret notin text and EnvSecret notin text and
       "rqtest-setting-secret" notin text
 
+  suite "waiting for the hook on a starved host":
+    test "only the reply-time bound gives way, and only to the observer's delay":
+      # Evidence of absence. A slice that timed out proves the answer was
+      # absent at its start plus its length, not at its return: a process
+      # stopped after the check returns late.
+      var wait: HookWait
+      wait.sliceTimedOut(100, WaitSliceMillis, 150)
+      check wait.notYetAt == 150
+      wait.sliceTimedOut(150, WaitSliceMillis, 1400)
+      check wait.notYetAt == 200
+      # A read that emptied the pipe without the answer proves its absence
+      # at the read's start; one that may have left bytes proves nothing.
+      wait.readWithoutAnswer(900, drained = false)
+      check wait.notYetAt == 200
+      wait.readWithoutAnswer(900, drained = true)
+      check wait.notYetAt == 900
+      # Evidence never moves backwards.
+      wait.sliceTimedOut(300, WaitSliceMillis, 350)
+      check wait.notYetAt == 900
+      # The wait: until the answer is known twice the bound late, never past
+      # the hard limit.
+      check keepWaiting(HookWait(notYetAt: 2 * ReplyBoundMillis), 2500)
+      check not keepWaiting(HookWait(notYetAt: 2 * ReplyBoundMillis + 1),
+        2600)
+      check keepWaiting(HookWait(notYetAt: 0), 2 * ReplyBoundMillis + 5000)
+      check not keepWaiting(HookWait(notYetAt: 0), StarvedWaitLimitMillis)
+      # The slice that would cross the bound ends just past it.
+      check sliceFor(0) == WaitSliceMillis
+      check sliceFor(ReplyBoundMillis - WaitSliceMillis) == WaitSliceMillis
+      check sliceFor(ReplyBoundMillis - 20) == 21
+      check sliceFor(ReplyBoundMillis) == 1
+      check sliceFor(ReplyBoundMillis + 1) == WaitSliceMillis
+      # Seen within the bound, the bound included: in bound.
+      check replyFindings("decline", 1200, 1150) ==
+        (failures: newSeq[string](), skipped: "")
+      check replyFindings("decline", ReplyBoundMillis, 1450) ==
+        (failures: newSeq[string](), skipped: "")
+      # A slow hook on a host that starved nothing: the evidence keeps pace,
+      # so it is known absent past the bound, and it fails.
+      check replyFindings("decline", 2400, 2350) ==
+        (failures: @["'decline' seen at 2400 ms (last seen absent at " &
+          "2350 ms)"], skipped: "")
+      # The same slow hook while this process was stopped from 200 to
+      # 1150 ms: it ran again before the answer came, so the evidence is
+      # past the bound, and it still fails.
+      check replyFindings("decline", 2407, 2357).failures.len == 1
+      check replyFindings("decline", 2407, 2357).skipped == ""
+      # A prompt hook (answer at 1000 ms) while this process was stopped
+      # from 900 to 2100 ms: last known absent at 880 ms, inside the bound.
+      # When it came is not known, so the bound is skipped, naming both.
+      check replyFindings("decline", 2118, 880) ==
+        (failures: newSeq[string](), skipped: "this test saw the answer " &
+          "at 2118 ms but last saw it absent at 880 ms, inside the 1500 " &
+          "ms bound; the host did not run this process in between, so " &
+          "when it came is not known")
+      # The edge: absent at exactly the bound is not yet late; one ms past
+      # it is.
+      check replyFindings("decline", 2000, ReplyBoundMillis).skipped.len > 0
+      check replyFindings("decline", 2000, ReplyBoundMillis + 1).failures ==
+        @["'decline' seen at 2000 ms (last seen absent at 1501 ms)"]
+      # No answer at all is a failure however long the host stopped this
+      # process, and its bound is never reported as skipped.
+      check replyFindings("", StarvedWaitLimitMillis, 100) ==
+        (failures: @["no answer in 30000 ms (last seen absent at 100 ms)"],
+          skipped: "")
+      check replyFindings("", 3050, 3001).failures ==
+        @["no answer in 3050 ms (last seen absent at 3001 ms)"]
+
+    test "the wait itself gathers the evidence, on a real pipe":
+      # The rules above are only as good as the evidence the wait feeds
+      # them, so this drives `waitHookLine` itself, on a shell that answers
+      # like the hook. A late answer: on a host that runs this process the
+      # evidence reaches past the bound and it fails. If the host stopped
+      # this process across the bound it may be skipped instead, but some
+      # evidence is always gathered first.
+      var late: Fixture
+      late.hook.process = startProcess("/bin/sh",
+        args = ["-c", "sleep 1.8; echo '# decline'"])
+      defer: late.hook.process.close()
+      var elapsed, notYetAt = 0
+      let lateReply = late.nextReply(elapsed, notYetAt)
+      let lateFindings = replyFindings(lateReply, elapsed, notYetAt)
+      checkpoint "late: seen at " & $elapsed & " ms, absent at " &
+        $notYetAt & " ms, " & $lateFindings
+      check lateReply == "decline"
+      check notYetAt > 0
+      if lateFindings.skipped.len > 0:
+        echo "SKIPPED the late-answer check: ", lateFindings.skipped
+      else:
+        check lateFindings.failures.len == 1
+      discard late.hook.process.waitForExit(5000)
+      # A prompt answer, after a line that is not one: it passes (or, on a
+      # host that stopped this process, is skipped; it never fails).
+      var prompt: Fixture
+      prompt.hook.process = startProcess("/bin/sh",
+        args = ["-c", "echo '@nix log'; sleep 0.3; echo '# postpone'"])
+      defer: prompt.hook.process.close()
+      let promptReply = prompt.nextReply(elapsed, notYetAt)
+      check promptReply == "postpone"
+      check replyFindings(promptReply, elapsed, notYetAt).failures.len == 0
+      check prompt.hook.transcript == @["@nix log", "# postpone"]
+      discard prompt.hook.process.waitForExit(5000)
+
   suite "the build hook's protocol":
     test "secrets_never_leave_the_hook":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 4)
       fixture.startHook()
       let store = "local?real=" & fixture.root / "store"
@@ -1019,7 +1299,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # and every grant below is that width.
       let width = min(4, hostCpuCount())
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = width)
       fixture.startHook()
       let store = "local?real=" & fixture.root / "store"
@@ -1055,8 +1335,10 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       fixture.send(wireString("try") & wireU64(1) & wireString("s") &
         wireString(second) & wireU64(1'u64 shl 40))
       var elapsed = 0
-      check fixture.nextReply(elapsed) == "decline-permanently"
-      check elapsed <= ReplyBoundMillis
+      var notYetAt = 0
+      let last = fixture.nextReply(elapsed, notYetAt)
+      check last == "decline-permanently"
+      fixture.noteReply(last, elapsed, notYetAt)
       check fixture.hook.process.waitForExit(5000) == 0
       # Its queued holder stopped with it, and its request left the queue
       # (the hook killed the watcher's group, and the lease holder saw
@@ -1074,7 +1356,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "max_jobs_zero_is_declined_not_postponed":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 4)
       fixture.startHook()
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1085,7 +1367,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_grant_given_back_is_not_built_on":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook()
       let store = "local?real=" & fixture.root / "store"
@@ -1124,7 +1406,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_queued_holder_dies_with_a_killed_hook":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook()
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1170,7 +1452,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # SENDS TO A PROCESS IT DID NOT START: SIGSTOP to a holder of its own
       # hook, as the requester could; the hook then SIGKILLs it.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook()
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1229,14 +1511,17 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
           answer = fixture.ask(drv, willing = true)
           if answer != "postpone": break
           sleep(200)
-        check answer == "decline"
-        check fixture.granted() == 2000
+        fixture.noteUnless(answer == "decline", "claimOne(" & tag &
+          "): answered '" & answer & "', not 'decline'")
+        let granted = fixture.granted()
+        fixture.noteUnless(granted == 2000, "claimOne(" & tag & "): " &
+          $granted & " granted, not 2000")
 
       test "a_holder_that_cannot_see_the_locks_warns_then_gives_the_lease_back":
         var fixture: Fixture
         defer:
           setDumpable(true)
-          fixture.stop()
+          fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook(unknownBoundMillis = 2000)
         fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1273,7 +1558,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         var fixture: Fixture
         defer:
           setDumpable(true)
-          fixture.stop()
+          fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook(unknownBoundMillis = 2000)
         fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1288,7 +1573,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     template lateClaims(delayMillis, tries: int; killDelay = 0) =
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(claimDelayMillis = delayMillis,
         killDelayMillis = killDelay)
@@ -1360,7 +1645,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         var fixture: Fixture
         defer:
           setDumpable(true)
-          fixture.stop()
+          fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook()
         fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1461,7 +1746,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         defer:
           setDumpable(true)
           if holder > 0: discard kill(Pid(holder), SIGKILL)
-          fixture.stop()
+          fixture.finish()
         fixture.claimedButNotMarked()
         fixture.crashAndRestartDaemon()
         holder = fixture.rechargedHolder()
@@ -1481,7 +1766,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         var fixture: Fixture
         defer:
           setDumpable(true)
-          fixture.stop()
+          fixture.finish()
         fixture.claimedButNotMarked()
         # The hook (and with it its watcher and holder) goes first.
         if fixture.hook.process.running:
@@ -1508,7 +1793,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       var stopped = false
       defer:
         if stopped: discard kill(Pid(fixture.rqDaemon.processID), SIGCONT)
-        fixture.stop()
+        fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook()
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1544,7 +1829,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_hook_with_a_bad_test_knob_still_admits":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(unknownBoundText = "two seconds")
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1563,7 +1848,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_holder_releases_within_its_probes_of_the_lock_going_free":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook()
       fixture.send(preamble("local?real=" & fixture.root / "store",
@@ -1694,25 +1979,11 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
     ""
 
   proc nextLine(fixture: var Fixture): string =
-    ## The hook's next line of any kind ("" at the end or after the bound).
-    let started = getMonoTime()
-    let fd = cint(fixture.hook.process.outputHandle)
-    while true:
-      let nl = fixture.hook.buffer.find('\n')
-      if nl >= 0:
-        result = fixture.hook.buffer[0 ..< nl]
-        fixture.hook.buffer = fixture.hook.buffer[nl + 1 .. ^1]
-        fixture.hook.transcript.add(result)
-        return
-      let left = 2 * ReplyBoundMillis -
-        int((getMonoTime() - started).inMilliseconds)
-      if left <= 0: return ""
-      var fds = [TPollfd(fd: fd, events: POLLIN)]
-      if poll(addr fds[0], Tnfds(1), cint(left)) <= 0: continue
-      var chunk = newString(4096)
-      let got = posix.read(fd, addr chunk[0], chunk.len)
-      if got <= 0: return ""
-      fixture.hook.buffer.add(chunk[0 ..< got])
+    ## The hook's next line of any kind ("" at the end or after the wait
+    ## `waitHookLine` allows).
+    var elapsed = 0
+    var notYetAt = 0
+    fixture.waitHookLine(replyOnly = false, elapsed, notYetAt)
 
   proc drainToEnd(fixture: var Fixture) =
     ## Everything the hook writes until it closes its output.
@@ -1744,7 +2015,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
   suite "the remote-builder chain":
     test "a_foreign_derivation_is_built_by_the_remote_builder_without_a_lease":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept"),
         builderLog = fixture.root / "builder.log")
@@ -1824,7 +2095,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # Nix's own default hook is `$NIX_BIN_DIR/nix` when the daemon's
       # environment sets it (`getNixBin`).
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       createDir(fixture.root / "bin")
       createSymlink(getAppFilename(), fixture.root / "bin" / "nix")
@@ -1841,7 +2112,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_local_derivation_takes_a_lease_and_the_remote_builder_is_not_started":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -1879,7 +2150,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # then `# decline` (the worker reports that it cannot build it).
       for builders in ["", "@" & "MISSING", "@" & "EMPTY"]:
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 8)
         writeFile(fixture.root / "empty-machines",
           "# no machines\n\n ; \n# ssh-ng://commented-out x86_64-linux\n")
@@ -1902,7 +2173,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "the_remote_builders_answers_are_relayed_but_decline_permanently_is_not":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv(
         "postpone,plain-decline,decline-permanently"))
@@ -1933,7 +2204,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_remote_builder_that_dies_or_misbehaves_is_declined_and_replaced":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv(
         "die;bad;decline-exit;decline"))
@@ -1968,7 +2239,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
 
     test "a_failed_remote_build_fails_the_hook_with_its_status":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept-fail"),
         builderLog = fixture.root / "builder.log")
@@ -2039,8 +2310,12 @@ int main(int argc, char **argv) {
   proc acceptForeign(fixture: var Fixture): string =
     ## A foreign derivation relayed and accepted; its path.
     let (f, _) = fixture.writeDrv("f")
-    check fixture.ask(f, willing = true, platform = ForeignSystem) == "accept"
-    check fixture.nextLine() == FakeMachine
+    let answer = fixture.ask(f, willing = true, platform = ForeignSystem)
+    fixture.noteUnless(answer == "accept", "acceptForeign: answered '" &
+      answer & "', not 'accept'")
+    let machine = fixture.nextLine()
+    fixture.noteUnless(machine == FakeMachine, "acceptForeign: the machine " &
+      "line was '" & machine & "', not '" & FakeMachine & "'")
     f
 
   suite "the remote-builder chain, review round 1":
@@ -2052,7 +2327,7 @@ int main(int argc, char **argv) {
       # `# decline` without a lease: it takes the local path (`decide`).
       for plan in ["decline", "decline-permanently", "die", "bad"]:
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 8)
         fixture.startHook(extraEnv = fixture.fakeEnv(plan))
         fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2068,7 +2343,7 @@ int main(int argc, char **argv) {
 
     test "a_line_over_the_bound_is_misbehaviour":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv("longline"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2085,7 +2360,7 @@ int main(int argc, char **argv) {
 
     test "a_child_killed_after_accept_kills_the_hook_with_the_same_signal":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept-killed"),
         builderLog = fixture.root / "builder.log")
@@ -2104,7 +2379,7 @@ int main(int argc, char **argv) {
 
     test "a_child_that_closes_its_output_but_lingers_is_not_waited_for":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept-linger"),
         builderLog = fixture.root / "builder.log")
@@ -2123,7 +2398,7 @@ int main(int argc, char **argv) {
     test "no_program_and_an_exec_failure_take_the_local_path":
       for broken in ["missing", "not-a-program"]:
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 8)
         createDir(fixture.root / "bin")
         if broken == "not-a-program":
@@ -2155,7 +2430,7 @@ int main(int argc, char **argv) {
 
     test "an_oversize_preamble_starts_no_child_and_takes_the_local_path":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
       # The usual preamble plus one setting that takes it over the bound.
@@ -2180,7 +2455,7 @@ int main(int argc, char **argv) {
       let cc = findExe("cc")
       prerequisite cc.len > 0, "cc is not on PATH (a prerequisite)"
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       writeFile(fixture.root / "probe.c", SignalProbeSource)
       let (built, code) = execCmdEx(quoteShell(cc) & " -o " &
@@ -2218,7 +2493,7 @@ int main(int argc, char **argv) {
       # Here the "worker" is a shell that starts the hook and exits; the
       # child must then be `nix` on PATH, not the shell.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 8)
       createDir(fixture.root / "pathbin")
       createSymlink(getAppFilename(), fixture.root / "pathbin" / "nix")
@@ -2254,7 +2529,7 @@ int main(int argc, char **argv) {
       # (2 x build-poll-interval + 1 s = 3 s). The hook keeps the grant
       # alive while it waits on the child, so the next try claims it.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("slow-postpone") &
         @[("RQTEST_FAKE_SLOW_MILLIS", "5000")])
@@ -2300,7 +2575,7 @@ int main(int argc, char **argv) {
       # remote builder logs every 500 ms while it takes 5 s: a keep-alive
       # sent only when a read times out would never be sent.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("chatty-slow-postpone") &
         @[("RQTEST_FAKE_SLOW_MILLIS", "5000")])
@@ -2339,7 +2614,7 @@ int main(int argc, char **argv) {
       # local path). The postpone wins: the lease is given back at once and
       # `# postpone` passed on (a local build of it would fail).
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("die;postpone"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2382,7 +2657,7 @@ int main(int argc, char **argv) {
       # derivation this host could build (`canBuildLocally = amWilling &&
       # couldBuildLocally`). The worker is merely busy: the lease stays.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("die;postpone"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2417,7 +2692,7 @@ int main(int argc, char **argv) {
       # writes 30 000 `extend`s (over 200 KiB, three times a pipe's room on
       # both platforms) without blocking for more than 10 s.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       var env = newStringTable(modeCaseSensitive)
       env["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
@@ -2455,7 +2730,7 @@ int main(int argc, char **argv) {
 
     test "output_written_with_the_machine_line_is_relayed":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("accept-burst"),
         builderLog = fixture.root / "builder.log")
@@ -2473,7 +2748,7 @@ int main(int argc, char **argv) {
       # At the end of the build operation the hook closes the idle child's
       # input, passes on what it still says, and reaps it.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.fakeEnv("bye"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2561,8 +2836,12 @@ int main(int argc, char **argv) {
     ## A foreign derivation accepted by the fake, the worker's conversation
     ## sent and its end closed, as the worker does; the hook relays on.
     let (f, _) = fixture.writeDrv("f")
-    check fixture.ask(f, willing = true, platform = ForeignSystem) == "accept"
-    check fixture.nextLine() == FakeMachine
+    let answer = fixture.ask(f, willing = true, platform = ForeignSystem)
+    fixture.noteUnless(answer == "accept", "acceptRemote: answered '" &
+      answer & "', not 'accept'")
+    let machine = fixture.nextLine()
+    fixture.noteUnless(machine == FakeMachine, "acceptRemote: the machine " &
+      "line was '" & machine & "', not '" & FakeMachine & "'")
     fixture.send(wireStrings([]) & wireStrings(["out"]))
     fixture.hook.process.inputStream.close()
     f
@@ -2573,20 +2852,28 @@ int main(int argc, char **argv) {
     ## behind it. Their lease ids.
     let (a, lockOfA) = fixture.writeDrv("a")
     result.aFd = fixture.takeLock(lockOfA)
-    check fixture.settle(a) == "decline"
+    let settled = fixture.settle(a)
+    fixture.noteUnless(settled == "decline", "queueBehind: a was answered '" &
+      settled & "', not 'decline'")
     for tag in tags:
       let (drv, lock) = fixture.writeDrv(tag)
       discard fixture.takeLock(lock)
-      check fixture.ask(drv, willing = true) == "postpone"
+      let answer = fixture.ask(drv, willing = true)
+      fixture.noteUnless(answer == "postpone", "queueBehind: " & tag &
+        " was answered '" & answer & "', not 'postpone'")
     for _ in 0 ..< 20:
       if fixture.queued() == tags.len: break
       sleep(100)
-    check fixture.queued() == tags.len
+    let queued = fixture.queued()
+    fixture.noteUnless(queued == tags.len, "queueBehind: " & $queued &
+      " queued, not " & $tags.len)
     for tag in tags:
       let ids = fixture.leaseIds(tag)
-      check ids.len == 1
+      fixture.noteUnless(ids.len == 1, "queueBehind: " & tag & " has " &
+        $ids.len & " leases, not 1")
       if ids.len == 1:
-        check ids[0][1] == "queued"
+        fixture.noteUnless(ids[0][1] == "queued", "queueBehind: " & tag &
+          "'s lease is '" & ids[0][1] & "', not 'queued'")
         result.ids.add(ids[0][0])
 
   proc readAvailable(run: var HookRun; millis: int): int =
@@ -2630,7 +2917,7 @@ int main(int argc, char **argv) {
   suite "the holder handoff":
     test "a_queued_holder_survives_an_accept_with_its_lease":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
         builderLog = fixture.root / "builder.log")
@@ -2665,7 +2952,7 @@ int main(int argc, char **argv) {
       # user cannot reach the socket at all: `no_other_user_can_connect_or_
       # bind`; a wrong uid's refusal is unit-tested, `handoffPeerProblem`.)
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
         builderLog = fixture.root / "builder.log")
@@ -2708,7 +2995,7 @@ int main(int argc, char **argv) {
       # make such a listener on the abstract name then used: the hook and
       # its worker hung for good.)
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let squatter = fixture.startDetached(["handoff-squat-full",
         fixture.testHandoffName()], fixture.root / "squatter.out")
@@ -2765,7 +3052,7 @@ int main(int argc, char **argv) {
         setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
           fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         var env = fixture.handoffEnv("accept-hold")
         for i, entry in env:
@@ -2803,7 +3090,7 @@ int main(int argc, char **argv) {
 
     test "with_no_next_hook_the_holders_are_ended":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
         holdMillis = 1500), builderLog = fixture.root / "builder.log")
@@ -2827,7 +3114,7 @@ int main(int argc, char **argv) {
       # nothing: the next hook adopts neither, both requests leave the
       # queue, and the next try asks afresh.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
         @[(TestHandoffDieAfterEnvVar, "1")],
@@ -2857,7 +3144,7 @@ int main(int argc, char **argv) {
 
     test "a_handoff_directory_open_to_others_disables_the_handoff":
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
       createDir(dir)
@@ -2899,7 +3186,7 @@ int main(int argc, char **argv) {
       # (8 s) still runs and listens: the first must remove only its own
       # socket file, never the second's, so the third hook still adopts.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv(
         "accept-hold:2000;accept-hold:8000"),
@@ -2939,7 +3226,7 @@ int main(int argc, char **argv) {
       # hook, as a real worker blocked in that hook's first try does: the
       # previous hook must buffer it and keep serving the handoff.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-chatty-hold"),
         builderLog = fixture.root / "builder.log")
@@ -2965,7 +3252,7 @@ int main(int argc, char **argv) {
       # SIGKILL to the process group of an adopted holder (its watcher, the
       # previous hook's child), as an operator or a crash could end it.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
         builderLog = fixture.root / "builder.log")
@@ -3009,7 +3296,7 @@ int main(int argc, char **argv) {
       # the next hook owns the holder, and it survives the previous hook's
       # end with its lease row.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
         holdMillis = 2000) & @[(TestHandoffIgnoreOkEnvVar, "1")],
@@ -3037,7 +3324,7 @@ int main(int argc, char **argv) {
       # A hook killed while listening leaves its socket behind. Files of a
       # worker that no longer exists are removed when a hook next listens.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
       createDir(dir)
@@ -3081,7 +3368,7 @@ int main(int argc, char **argv) {
         discard setrlimit(RLIMIT_NOFILE, limit)
       for variant in ["sockets", "sixfds", "duplicate", "endfds", "many"]:
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         let name = fixture.testHandoffName()
         var server = startProcess(getAppFilename(),
@@ -3131,7 +3418,7 @@ int main(int argc, char **argv) {
       # at once, so no duplicate request is left and the next hook can
       # listen and hand on at its own accept.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv(
         "accept-hold:20000;accept-hold:20000"),
@@ -3190,7 +3477,7 @@ int main(int argc, char **argv) {
       # it does not listen (it says so) and ends its own queued holder at
       # once. The older one's socket is left in place.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv(
         "accept-hold:20000;accept-hold:20000"),
@@ -3259,7 +3546,7 @@ int main(int argc, char **argv) {
       # reached the handoff. The knob gives the hook an 8-CPU host, so the
       # case fills the buffer on every runner.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
         holdMillis = 3000) & @[(TestHandoffSndbufEnvVar,
@@ -3313,7 +3600,7 @@ int main(int argc, char **argv) {
         # darwin reports no pid once the peer has closed, so the same as
         # exited.
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         # TEST-ONLY KNOB, JUSTIFIED (the `_by_its_pidfd_alone` variant):
         # `RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK` (the daemon's
@@ -3386,7 +3673,7 @@ int main(int argc, char **argv) {
       # queued holder, rather than leaving it queued for the previous
       # hook's whole remote build.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
         builderLog = fixture.root / "builder.log")
@@ -3410,7 +3697,7 @@ int main(int argc, char **argv) {
       # (The reviewer's case, review of 307414d..058f28e.) A knob value past
       # a C int is ignored and warned about; it does not raise mid-relay.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
         @[(TestHandoffSndbufEnvVar, "99999999999")],
@@ -3443,7 +3730,7 @@ int main(int argc, char **argv) {
         # answers kill(pid, 0) and still shows its parent; it has exited
         # all the same, and is taken as the next hook that gave up.
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
           builderLog = fixture.root / "builder.log")
@@ -3508,7 +3795,7 @@ int main(int argc, char **argv) {
       # operation names no machine) connects, is refused (ECONNREFUSED),
       # and goes on at once without a word.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let name = fixture.testHandoffName()
       createDir(parentDir(name))
@@ -3546,7 +3833,7 @@ int main(int argc, char **argv) {
           # listener kept, so the real next hook still adopts. A reused pid cannot be
           # arranged from a test; the message shows the pid was not consulted.
           var fixture: Fixture
-          defer: fixture.stop()
+          defer: fixture.finish()
           fixture.startDaemon(cpus = 2)
           # `_without_a_pidfd` (TEST-ONLY KNOB, `RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD`):
           # the same through the pid-based path, where the connector's pid no
@@ -3610,7 +3897,7 @@ int main(int argc, char **argv) {
       # is open: "... the connection it opened is still held by another
       # process"), nothing reaches R, and the real next hook still adopts.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
         builderLog = fixture.root / "builder.log")
@@ -3695,7 +3982,7 @@ int main(int argc, char **argv) {
         # (darwin then reports the child as the peer). Refused as not a
         # child of the worker, and the real next hook adopts.
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
           (if noPidfd: @[(TestNoPidfdEnvVar, "1")] else: @[]),
@@ -3765,7 +4052,7 @@ int main(int argc, char **argv) {
       # holds the connection; on darwin R, which used it last, is not a
       # child of the worker), says no `ok`, and adopts nothing.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let name = fixture.testHandoffName()
       var server = startProcess(getAppFilename(),
@@ -3811,7 +4098,7 @@ int main(int argc, char **argv) {
           # previous hook refuses it and keeps listening, and the queued
           # holder is not handed on.
           var fixture: Fixture
-          defer: fixture.stop()
+          defer: fixture.finish()
           fixture.startDaemon(cpus = 2)
           fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
             @[(TestNoUnixDiagEnvVar, "1")] &
@@ -3847,7 +4134,7 @@ int main(int argc, char **argv) {
         # previous hook spends its attempt and ends its queued holder, and R
         # receives nothing.
         var fixture: Fixture
-        defer: fixture.stop()
+        defer: fixture.finish()
         fixture.startDaemon(cpus = 2)
         fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
           @[(TestNoUnixDiagEnvVar, "1")],
@@ -3900,7 +4187,7 @@ int main(int argc, char **argv) {
       # then shuts down its writing and stays. The next hook says no `ok`
       # to a previous hook that has hung up, and adopts nothing.
       var fixture: Fixture
-      defer: fixture.stop()
+      defer: fixture.finish()
       fixture.startDaemon(cpus = 2)
       let name = fixture.testHandoffName()
       var server = startProcess(getAppFilename(),
@@ -3946,7 +4233,7 @@ int main(int argc, char **argv) {
           prerequisite probeCode == 0,
             "cannot make a user and network namespace: " & probeOut
           var fixture: Fixture
-          defer: fixture.stop()
+          defer: fixture.finish()
           fixture.startDaemon(cpus = 2)
           # `_even_when_the_probe_fails` (TEST-ONLY KNOB,
           # `RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS`): the hook's
