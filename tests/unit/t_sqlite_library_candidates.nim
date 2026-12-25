@@ -21,11 +21,16 @@
 ## The loader itself (`LoadLibraryExW` with search flags) is exercised on a
 ## Windows host by `t_sqlite_library_search_windows`.
 ##
-## NO MOCKS: the function under test is pure, and the source scan reads the
-## repository's real files.
+## ONE FAKE, AND WHY. `bundledSqliteRefusal` takes the reader of a file's
+## owner and access list as a parameter, and its cases pass a table instead of
+## `readDirectorySecurity`, which exists only on Windows. What is under test is
+## which files and directories are judged; `t_directory_trust` covers the rule
+## and, on a Windows host, the real reader. Everything else here is real: the
+## plan is a pure function, and the source scan reads the repository's files.
 
-import std/[os, strutils, unittest]
+import std/[os, strutils, tables, unittest]
 
+import runquota_core/directory_trust
 import runquota_core/sqlite_inproc
 import runquota_core/library_search
 
@@ -51,6 +56,57 @@ const overrideSamples = ["", "sqlite3.dll", "winsqlite3.dll",
 const builtSamples = ["", "sqlite3.dll", r"C:\nix\libsqlite3.dll",
   "relative/libsqlite3.dll"]
 const directorySamples = ["", systemDir, "relative", r"\\host\share"]
+
+const bundledPath = [r"D:\", r"D:\RunQuota", r"D:\RunQuota\bin",
+  r"D:\RunQuota\bin\sqlite3.dll"]
+  ## The library beside the executable and every directory above it, on a
+  ## volume whose root ordinary users cannot change.
+
+var securities: Table[string, DirectorySecurity]
+  ## What ``fromTable`` answers.
+
+proc fromTable(path: string): DirectorySecurity {.gcsafe, raises: [].} =
+  {.cast(gcsafe).}:
+    securities.getOrDefault(path, DirectorySecurity(readable: false,
+      error: "nothing at that path"))
+
+proc systemOnly(): DirectorySecurity =
+  ## Changed only by the system; read by ordinary users.
+  DirectorySecurity(readable: true, ownerSid: SidAdministrators, hasDacl: true,
+    aces: @[AceEntry(kind: akAllow, sid: SidLocalSystem, mask: 0x001F01FF'u32),
+            AceEntry(kind: akAllow, sid: "S-1-5-32-545",
+              mask: 0x001200A9'u32)])
+
+suite "the sqlite3.dll beside the executable":
+  setup:
+    securities.clear()
+    for path in bundledPath:
+      securities[path] = systemOnly()
+
+  test "one that only the system can change is accepted":
+    check bundledSqliteRefusal(r"D:\RunQuota\bin", fromTable) == ""
+
+  test "a link anywhere on its path is refused, the file included":
+    # Each link is the system's own, so being a link is the only reason.
+    for path in bundledPath:
+      checkpoint path
+      securities[path].reparsePoint = true
+      let refusal = bundledSqliteRefusal(r"D:\RunQuota\bin", fromTable)
+      check refusal.startsWith(path & ": ")
+      check "reparse point" in refusal
+      securities[path].reparsePoint = false
+
+  test "a file that an ordinary user can change is refused":
+    securities[bundledPath[^1]].aces.add(AceEntry(kind: akAllow,
+      sid: "S-1-5-32-545", mask: 0x001301BF'u32))
+    check bundledSqliteRefusal(r"D:\RunQuota\bin", fromTable).startsWith(
+      bundledPath[^1] & ": it lets S-1-5-32-545 change it")
+
+  test "a directory that fails is named also where there is no file":
+    securities.del(bundledPath[^1])
+    securities[r"D:\"].ownerSid = "S-1-5-21-1-2-3-1001"
+    check bundledSqliteRefusal(r"D:\RunQuota\bin", fromTable).startsWith(
+      r"D:\: it is owned by")
 
 suite "sqlite library candidates":
   test "every Windows candidate is an absolute path, in every context":

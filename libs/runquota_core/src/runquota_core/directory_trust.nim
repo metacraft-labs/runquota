@@ -6,15 +6,19 @@
 ## an ordinary user CREATE a file, even one that does not let them modify the
 ## executables already in it, lets that user add a library beside them. So
 ## a directory is TRUSTED here only when it and every parent up to and
-## including the volume root satisfy both rules:
+## including the volume root satisfy these rules:
 ##
+## * it is a directory itself, not a reparse point (a junction or a symbolic
+##   link). A link's own owner and DACL say nothing about the directory it
+##   leads to, nor about that directory's parents, which are not in the chain;
 ## * its owner is LocalSystem, BUILTIN\Administrators or TrustedInstaller;
 ## * no Allow entry in its DACL grants a right that changes what the
 ##   directory holds or who may change it -- create a file
 ##   (``FILE_ADD_FILE``), create a subdirectory (``FILE_ADD_SUBDIRECTORY``),
-##   delete a child (``FILE_DELETE_CHILD``), ``DELETE``, ``WRITE_DAC``,
-##   ``WRITE_OWNER``, or the generic rights that include them -- to any
-##   other principal. The one exception is an inherit-only entry for
+##   delete a child (``FILE_DELETE_CHILD``), change its attributes
+##   (``FILE_WRITE_ATTRIBUTES``, ``FILE_WRITE_EA``), ``DELETE``,
+##   ``WRITE_DAC``, ``WRITE_OWNER``, or the generic rights that include them
+##   -- to any other principal. The one exception is an inherit-only entry for
 ##   CREATOR OWNER: it never applies to the directory itself, only to what
 ##   its (trusted) creators make below it.
 ##
@@ -31,10 +35,11 @@
 ##
 ## ``directoryTrustRefusal`` is the rule as a pure function of a directory's
 ## security information, so it is checked on every host;
-## ``readDirectorySecurity`` reads that information on Windows
-## (``GetNamedSecurityInfoW``).
+## ``readDirectorySecurity`` reads that information on Windows, from the
+## object at the path itself: it opens a link instead of following it.
 ##
-## https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getnamedsecurityinfow
+## https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo
+## https://learn.microsoft.com/windows/win32/fileio/reparse-points-and-file-operations
 ## https://learn.microsoft.com/windows/win32/fileio/file-access-rights-constants
 ## https://learn.microsoft.com/windows/win32/secauthz/well-known-sids
 
@@ -66,6 +71,9 @@ type
     readable*: bool
       ## False when the information could not be read; ``error`` says why.
     error*: string
+    reparsePoint*: bool
+      ## A junction, a symbolic link or another reparse point: the owner and
+      ## the entries are the link's own, not those of what it leads to.
     ownerSid*: string
     hasDacl*: bool
       ## False for a NULL DACL, which grants everything to everyone.
@@ -89,7 +97,9 @@ const
 
   FileAddFile = 0x0002'u32 ## also FILE_WRITE_DATA
   FileAddSubdirectory = 0x0004'u32 ## also FILE_APPEND_DATA
+  FileWriteEa = 0x0010'u32
   FileDeleteChild = 0x0040'u32
+  FileWriteAttributes = 0x0100'u32
   DeleteRight = 0x0001_0000'u32
   WriteDac = 0x0004_0000'u32
   WriteOwner = 0x0008_0000'u32
@@ -98,7 +108,8 @@ const
   GenericWrite = 0x4000_0000'u32
   directoryChangeRights* = FileAddFile or FileAddSubdirectory or
     FileDeleteChild or DeleteRight or WriteDac or WriteOwner or
-    MaximumAllowed or GenericAll or GenericWrite
+    MaximumAllowed or GenericAll or GenericWrite or FileWriteEa or
+    FileWriteAttributes
     ## The rights that let a principal change what a directory holds, or who
     ## may change it.
 
@@ -107,6 +118,8 @@ proc directoryTrustRefusal*(security: DirectorySecurity): string =
   ## not, in one phrase.
   if not security.readable:
     return "its security cannot be read (" & security.error & ")"
+  if security.reparsePoint:
+    return "it is a reparse point (a junction or symbolic link)"
   if security.ownerSid notin trustedPrincipals:
     return "it is owned by " & security.ownerSid
   if not security.hasDacl:
@@ -163,8 +176,18 @@ proc directoryChainRefusal*(directory: string;
   ""
 
 when defined(windows):
+  from std/winlean import BY_HANDLE_FILE_INFORMATION, DWORD, Handle,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_HANDLE_VALUE, OPEN_EXISTING, closeHandle,
+    createFileW, getFileInformationByHandle, getLastError
+
   const
+    READ_CONTROL = 0x0002_0000'i32
+    FILE_READ_ATTRIBUTES = 0x0080'i32
     SE_FILE_OBJECT = 1'i32
+    ErrorFileNotFound = 2'i32
+    ErrorPathNotFound = 3'i32
     OWNER_SECURITY_INFORMATION = 0x1'u32
     DACL_SECURITY_INFORMATION = 0x4'u32
 
@@ -187,11 +210,11 @@ when defined(windows):
       sidStart: uint32
 
   # advapi32 and kernel32 are KnownDLLs.
-  proc getNamedSecurityInfoW(name: WideCString; kind: int32; info: uint32;
-                             owner: ptr pointer; group: ptr pointer;
-                             dacl: ptr pointer; sacl: ptr pointer;
-                             descriptor: ptr pointer): uint32 {.
-    stdcall, dynlib: "advapi32", importc: "GetNamedSecurityInfoW".}
+  proc getSecurityInfo(handle: Handle; kind: int32; info: uint32;
+                       owner: ptr pointer; group: ptr pointer;
+                       dacl: ptr pointer; sacl: ptr pointer;
+                       descriptor: ptr pointer): uint32 {.
+    stdcall, dynlib: "advapi32", importc: "GetSecurityInfo".}
   proc convertSidToStringSidW(sid: pointer; text: ptr WideCString): int32 {.
     stdcall, dynlib: "advapi32", importc: "ConvertSidToStringSidW".}
   proc getAce(acl: pointer; index: uint32; ace: ptr pointer): int32 {.
@@ -208,14 +231,39 @@ when defined(windows):
 
   proc readDirectorySecurity*(path: string): DirectorySecurity {.
       gcsafe, raises: [].} =
-    ## The owner and DACL of ``path``.
+    ## The owner and DACL of ``path`` itself. ``GetNamedSecurityInfoW``, which
+    ## takes a path, would follow a link and answer for its target.
+    ## ``FILE_FLAG_OPEN_REPARSE_POINT`` opens the link, and one handle gives
+    ## the attributes and the security, so both describe the same object.
+    ## ``FILE_FLAG_BACKUP_SEMANTICS`` is what lets ``CreateFileW`` open a
+    ## directory at all. The access asked for is what the two questions need:
+    ## ``READ_CONTROL`` for the owner and the DACL, ``FILE_READ_ATTRIBUTES``
+    ## for the attributes.
+    let handle = createFileW(newWideCString(path),
+      READ_CONTROL or FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS or FILE_FLAG_OPEN_REPARSE_POINT,
+      Handle(0))
+    if handle == INVALID_HANDLE_VALUE:
+      let code = getLastError()
+      return DirectorySecurity(readable: false, error:
+        (if code in [ErrorFileNotFound, ErrorPathNotFound]: "it does not exist"
+        else: "CreateFileW error " & $code))
+    defer:
+      discard closeHandle(handle)
+    var info: BY_HANDLE_FILE_INFORMATION
+    if getFileInformationByHandle(handle, addr info) == 0:
+      return DirectorySecurity(readable: false,
+        error: "GetFileInformationByHandle error " & $getLastError())
+    result.reparsePoint =
+      (info.dwFileAttributes and FILE_ATTRIBUTE_REPARSE_POINT) != 0
     var owner, dacl, descriptor: pointer
-    let status = getNamedSecurityInfoW(newWideCString(path), SE_FILE_OBJECT,
+    let status = getSecurityInfo(handle, SE_FILE_OBJECT,
       OWNER_SECURITY_INFORMATION or DACL_SECURITY_INFORMATION,
       addr owner, nil, addr dacl, nil, addr descriptor)
     if status != 0:
       return DirectorySecurity(readable: false,
-        error: "GetNamedSecurityInfoW error " & $status)
+        error: "GetSecurityInfo error " & $status)
     defer:
       discard localFree(descriptor)
     result.ownerSid = sidText(owner)

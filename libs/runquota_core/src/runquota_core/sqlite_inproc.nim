@@ -59,11 +59,11 @@
 ## * the system's ``winsqlite3.dll`` in the system directory, FIRST;
 ## * ``sqlite3.dll`` in the executable's own directory, as a fallback for a
 ##   system whose ``winsqlite3.dll`` is missing or unusable, and only when
-##   that directory and every parent up to and including the volume root
-##   can be changed by the system's own principals alone
-##   (``directory_trust``). An installation directory that lets a user
-##   create a file would otherwise let them add a library beside an
-##   executable they cannot replace. On a stock installation the root of
+##   that file, its directory and every parent up to and including the volume
+##   root can be changed by the system's own principals alone, and none of
+##   them is a link (``directory_trust``). An installation directory that
+##   lets a user create a file would otherwise let them add a library beside
+##   an executable they cannot replace. On a stock installation the root of
 ##   ``C:`` lets any signed-in user create a directory, so under ``C:`` this
 ##   fallback is never used; the library report names the directory that
 ##   failed;
@@ -180,11 +180,13 @@ type
     applicationDirectory*: string
       ## Windows: the executable's directory; "" when unknown.
     applicationDirectoryTrusted*: bool
-      ## Windows: the executable's directory and every parent up to the
-      ## volume root can be changed only by the system's own principals
-      ## (``directory_trust``). False unless checked.
+      ## Windows: the ``sqlite3.dll`` in the executable's directory, that
+      ## directory and every parent up to the volume root can be changed only
+      ## by the system's own principals (``bundledSqliteRefusal``). False
+      ## unless checked.
     applicationDirectoryRefusal*: string
-      ## Windows: why the executable's directory is not trusted.
+      ## Windows: why the executable's directory, or the ``sqlite3.dll`` in
+      ## it, is not trusted.
     windows32Bit*: bool
       ## A 32-bit Windows build. See ``sqliteCandidatePlan``.
 
@@ -271,6 +273,20 @@ proc sqliteCandidatePlan*(context: SqliteLoadContext): SqliteCandidatePlan =
     for name in names:
       result.addOnce(name)
 
+proc bundledSqliteRefusal*(applicationDirectory: string;
+                           read: DirectorySecurityReader): string =
+  ## "" when the ``sqlite3.dll`` in ``applicationDirectory`` may be loaded:
+  ## the directory, every parent and the file itself pass the rule of
+  ## ``directory_trust``. Otherwise the first that does not, and why. The
+  ## directories come first, so that the report names the directory that
+  ## failed also where there is no such file.
+  result = directoryChainRefusal(applicationDirectory, read)
+  if result.len == 0:
+    let library = windowsJoin(applicationDirectory, windowsBundledSqlite)
+    let refusal = directoryTrustRefusal(read(library))
+    if refusal.len > 0:
+      result = library & ": " & refusal
+
 proc currentSqliteLoadContext*(): SqliteLoadContext =
   ## This process's context: its environment, its build, and on Windows its
   ## token and directories.
@@ -283,7 +299,7 @@ proc currentSqliteLoadContext*(): SqliteLoadContext =
     result.applicationDirectory = applicationDirectory()
     result.windows32Bit = defined(i386)
     if result.applicationDirectory.len > 0:
-      result.applicationDirectoryRefusal = directoryChainRefusal(
+      result.applicationDirectoryRefusal = bundledSqliteRefusal(
         result.applicationDirectory, readDirectorySecurity)
       result.applicationDirectoryTrusted =
         result.applicationDirectoryRefusal.len == 0

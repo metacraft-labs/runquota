@@ -13,11 +13,12 @@
 ## `readDirectorySecurity`, which reads real ACLs and exists only on
 ## Windows. What is under test is the walk and the rule, not the Win32
 ## call; `t_sqlite_library_search_windows` covers the real reader on a
-## Windows host, and so does the owner case below.
+## Windows host, and so do the cases below that exist only there.
 
 import std/[strutils, tables, unittest]
 when defined(windows):
-  import std/os
+  import std/[os, osproc, tempfiles]
+  import ../support/reasoned_skip
 
 import runquota_core/directory_trust
 
@@ -77,6 +78,58 @@ suite "well-known principals":
       check security.readable
       check security.ownerSid == SidTrustedInstaller
 
+    test "the system directory and a library in it pass the rule":
+      let system = getEnv("SystemRoot") / "System32"
+      for path in [system, system / "kernel32.dll"]:
+        checkpoint path
+        check directoryTrustRefusal(readDirectorySecurity(path)) == ""
+
+    test "a junction is read as one, not as the directory it leads to":
+      let work = createTempDir("rq-directory-trust-", "")
+      let target = work / "target"
+      let link = work / "link"
+      createDir(target)
+      let made = execCmdEx("cmd.exe /d /c mklink /J " & quoteShell(link) &
+        " " & quoteShell(target))
+      checkpoint made.output
+      require made.exitCode == 0
+      let linkSecurity = readDirectorySecurity(link)
+      let targetSecurity = readDirectorySecurity(target)
+      # `rmdir` first: it removes the junction and leaves its target alone.
+      let removed = execCmdEx("cmd.exe /d /c rmdir " & quoteShell(link))
+      checkpoint removed.output
+      require removed.exitCode == 0
+      removeDir(work)
+      checkpoint linkSecurity.error & targetSecurity.error
+      check linkSecurity.readable
+      check linkSecurity.reparsePoint
+      check "reparse point" in directoryTrustRefusal(linkSecurity)
+      check targetSecurity.readable
+      check not targetSecurity.reparsePoint
+
+    test "a symbolic link to a file is read as one, not as the file":
+      let work = createTempDir("rq-directory-trust-", "")
+      let target = work / "target.dll"
+      let link = work / "link.dll"
+      writeFile(target, "")
+      let made = execCmdEx("cmd.exe /d /c mklink " & quoteShell(link) & " " &
+        quoteShell(target))
+      if made.exitCode != 0:
+        removeDir(work)
+        skipBecause("this account may not create symbolic links: " &
+          made.output.strip())
+      else:
+        let linkSecurity = readDirectorySecurity(link)
+        let targetSecurity = readDirectorySecurity(target)
+        # Deletes the link, not the file it leads to.
+        removeFile(link)
+        removeDir(work)
+        checkpoint linkSecurity.error & targetSecurity.error
+        check linkSecurity.readable
+        check "reparse point" in directoryTrustRefusal(linkSecurity)
+        check targetSecurity.readable
+        check not targetSecurity.reparsePoint
+
 suite "directory trust rule":
   test "a directory only the system can change is trusted":
     check directoryTrustRefusal(protectedDir()) == ""
@@ -87,9 +140,15 @@ suite "directory trust rule":
     let refusal = directoryTrustRefusal(protectedDir(SidSomeUser))
     check ("owned by " & SidSomeUser) in refusal
 
+  test "a reparse point fails, whoever owns it":
+    for owner in trustedPrincipals:
+      var link = protectedDir(owner)
+      link.reparsePoint = true
+      check "reparse point" in directoryTrustRefusal(link)
+
   test "each right that changes a directory, granted to a user, fails it":
-    for right in [0x2'u32, 0x4, 0x40, 0x10000, 0x40000, 0x80000, 0x2000000,
-                  0x10000000, 0x40000000]:
+    for right in [0x2'u32, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000,
+                  0x80000, 0x2000000, 0x10000000, 0x40000000]:
       checkpoint $right
       check directoryTrustRefusal(protectedDir(
         extra = @[allow(SidUsers, right)])).len > 0
@@ -159,3 +218,13 @@ suite "directory chain":
             r"D:\": protectedDir()}.toTable
     let refusal = directoryChainRefusal(r"D:\Tools\bin", fromTable)
     check refusal.startsWith(r"D:\Tools: ")
+
+  test "a reparse point in the middle names that directory":
+    # Each entry is the system's own: only the link itself is the reason.
+    var link = protectedDir()
+    link.reparsePoint = true
+    acls = {r"D:\Tools\bin": protectedDir(), r"D:\Tools": link,
+            r"D:\": protectedDir()}.toTable
+    let refusal = directoryChainRefusal(r"D:\Tools\bin", fromTable)
+    check refusal.startsWith(r"D:\Tools: ")
+    check "reparse point" in refusal
