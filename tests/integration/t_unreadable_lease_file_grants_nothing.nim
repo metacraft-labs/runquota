@@ -70,6 +70,8 @@
 ##   there after two more daemons, each of which wrote its own file;
 ## * a record with an entry too long for the slots this daemon writes:
 ##   charged as without it, and status names the lease, the kind and why;
+## * a record whose class is longer than a slot of the earliest releases
+##   holds: refused, for the daemon could not copy it into its own file;
 ## * a record whose witness entry names no cgroup: charged, judged by its
 ##   child, and `runquota leases` says why it has no witness;
 ## * a record whose entry list is broken: charged in full all the same, and
@@ -108,6 +110,7 @@ when defined(posix):
     leaseId, sessionId, childPid, childStamp, memory, ownerId: uint64
     cpuMilli: uint32
     label: string
+    class: string
     entries: string ## the list as it is on disk; given, the record is version 2
 
   proc putU16(buf: var string; off: int; v: uint16) =
@@ -155,7 +158,7 @@ when defined(posix):
       result[s + 83] = char(0) # priorityNormal
       result.putU32(s + 84, 1'u32)
       var v = s + fixedSize
-      for text in ["local", "", record.label]:
+      for text in ["local", record.class, record.label]:
         result.putU16(v, uint16(text.len))
         v += 2
         for ch in text:
@@ -420,6 +423,38 @@ when defined(posix):
       check scene.requestGranted(8000)
       check scene.leaseFileStatus(){"entries_missing", "affected"}.getInt(-1) ==
         0
+
+    test "a class or machine id longer than any release writes is refused":
+      # In a file with larger slots, as only a crafted or damaged one can
+      # hold it. Copied into the daemon's own slot it would run over the
+      # next one. Two records, so that there is a next one.
+      let child = startProcess("sleep", args = ["120"], options = {poUsePath})
+      defer: killAndClose(child)
+      # What a 512-byte slot has room for beside "local", per version.
+      for (entries, longest) in [("", 403), ("\x40\x9C\x04\x00kept", 371)]:
+        for extra in [0, 1, 900]:
+          checkpoint "class of " & $(longest + extra) & " bytes, entries: " &
+            $(entries.len > 0)
+          var scene = newScene("rqlfm")
+          defer: scene.cleanup()
+          var long = liveRecord(child.processID)
+          long.class = repeat('c', longest + extra)
+          long.entries = entries
+          long.cpuMilli = 4000
+          var other = liveRecord(child.processID)
+          other.leaseId = 8
+          other.cpuMilli = 4000
+          scene.installLeaseFile(leaseFileBytes(FormatVersion, bootId(),
+            [long, other], slotSize = 2048))
+          scene.startDaemon()
+          let status = scene.leaseFileStatus()
+          checkpoint "lease_file: " & $status
+          if extra == 0:
+            check status{"state"}.getStr() == "open"
+            check status{"recharged"}.getInt() == 2
+          else:
+            check status{"state"}.getStr() == "refused"
+            check "machine id and class" in status{"reason"}.getStr()
 
     test "a witness entry that names no cgroup is shown and not used":
       var scene = newScene("rqlfn")

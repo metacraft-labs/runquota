@@ -351,12 +351,20 @@ proc takeString(buf: string; at: var int; last: int;
   at += n
   true
 
+func stringRoomTaken(record: LeaseRecord): int =
+  ## The bytes of a record's strings that are never shortened or left out:
+  ## the machine id and class, with the lengths of all three strings and the
+  ## pool count.
+  2 + record.machineId.len + 2 + record.className.len + 2 + 2
+
 proc takeEntries(buf: string; first, last: int; record: var LeaseRecord) =
   ## The entries in `[first, last)`, the rest of a slot after its strings.
   ## ALL OR NONE: after one that cannot be right, where the next one starts
   ## is a guess. The record is still charged, because its fixed fields and
   ## strings passed their own checks.
   var at = first
+  # A set, not a search: a crafted file's slot can hold very many entries.
+  var known: set[uint16]
   while at + 2 <= last:
     let kind = buf.getU16(at)
     if kind == 0'u16: break
@@ -365,11 +373,11 @@ proc takeEntries(buf: string; first, last: int; record: var LeaseRecord) =
       record.entries.setLen(0)
       record.entryProblem = "entry kind " & $kind & " has no valid length"
       return
-    for known in record.entries:
-      if known.kind == kind:
-        record.entries.setLen(0)
-        record.entryProblem = "entry kind " & $kind & " is there twice"
-        return
+    if kind in known:
+      record.entries.setLen(0)
+      record.entryProblem = "entry kind " & $kind & " is there twice"
+      return
+    known.incl(kind)
     record.entries.add(LeaseEntry(kind: kind,
       bytes: buf[at + 4 ..< at + 4 + length]))
     at += 4 + length
@@ -437,6 +445,13 @@ proc parseRecord(buf: string; s, slotSize: int; index: int;
     problem = "slot " & $index & ": a machine id, class or label runs past " &
       "the record"
     return false
+  # WHAT THIS BUILD COULD NOT WRITE AGAIN is not read. Both are copied whole
+  # into its own file, whatever the size of the slots they came from, and no
+  # release writes more than its oldest slot holds.
+  if stringRoomTaken(record) > OldestSlotSize - minimum:
+    problem = "slot " & $index & ": its machine id and class are longer " &
+      "than any release writes"
+    return false
   if at + 2 > last:
     problem = "slot " & $index & ": the pool count runs past the record"
     return false
@@ -467,13 +482,12 @@ type RecordLayout = object
 func layoutOf(record: LeaseRecord): RecordLayout =
   ## Who gets the room, in this order: the machine id and class, which
   ## decide where the charge lands and always fit (`fitsRecord` is checked
-  ## first); the named pools, all or none, because they are charged too; the
+  ## before a grant, and the same limit when a record is read); the named pools, all or none, because they are charged too; the
   ## entries, each whole or not at all; and the label, which only a person
   ## reads, gets what is left.
   let version1 = record.recordVersion == 1'u32
   let fixedSize = if version1: RecordFixedSizeV1 else: RecordFixedSizeV2
-  var left = SlotSize - fixedSize -
-    (2 + record.machineId.len + 2 + record.className.len + 2 + 2)
+  var left = SlotSize - fixedSize - record.stringRoomTaken
   var poolBytes = 0
   for pool in record.pools:
     poolBytes += 2 + pool.name.len + 4
@@ -796,10 +810,10 @@ proc fitsRecord*(record: LeaseRecord): bool =
   ## Whether the record's machine id and class fit a slot, which is what
   ## the record cannot do without: a machine that is not named exactly would
   ## charge nothing on reload. Judged by the OLDEST slot size, so that an
-  ## earlier release started on this file can copy the record too. Every machine id and class the daemon accepts
-  ## is far shorter; a false here is reported, not truncated.
-  2 + record.machineId.len + 2 + record.className.len + 2 + 2 <=
-    OldestSlotSize - RecordFixedSizeV2
+  ## earlier release started on this file can copy the record too. Every
+  ## machine id and class the daemon accepts is far shorter; a false here is
+  ## reported, not truncated.
+  record.stringRoomTaken <= OldestSlotSize - RecordFixedSizeV2
 
 proc leaseFileSegmentSize*(slotCount: int): int =
   let raw = HeaderSize + slotCount * SlotSize
