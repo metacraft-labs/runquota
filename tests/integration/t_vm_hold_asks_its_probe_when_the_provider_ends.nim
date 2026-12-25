@@ -26,7 +26,7 @@
 ## depend on how much memory the host running the test has free.
 
 when defined(linux):
-  import std/[os, osproc, streams, strtabs, strutils, times, unittest]
+  import std/[os, osproc, posix, streams, strtabs, strutils, times, unittest]
 
   import daemon_binary
   import private_daemon_fixture
@@ -124,6 +124,47 @@ when defined(linux):
       discard vm.waitForExit()
       check p.endsWithin(10_000) == 0
       check not vmLeaseHeld("vmrun")
+
+    test "the provider gone with the holder's stderr reader: it still " &
+        "asks the probe and holds the running VM":
+      # A provider that dies takes the read end of the holder's stderr pipe
+      # with it. The holder then writes to a pipe nobody reads (EPIPE); that
+      # must not end it before it asks the probe.
+      let vm = startProcess("sleep", args = ["60"], options = {poUsePath})
+      defer: vm.close()
+      let answer = root / "noreader-answer"
+      writeFile(answer, $vm.processID & "\n")
+      # This probe also records the signals it was started with ignored.
+      let ignored = root / "noreader-sigign"
+      let p = startHold("vmnoreader", @["--restart-grace", $GraceSec, "--",
+        "/bin/sh", "-c", "grep '^SigIgn:' /proc/$$/status > \"$2\"; " &
+        "cat \"$1\"", "sh", answer, ignored])
+      defer: p.close()
+      require p.granted
+      p.errorStream.close()
+      p.inputStream.close()
+      var watched = false
+      for _ in 0 ..< 100:
+        if ("\"process_id\":" & $vm.processID) in statusText():
+          watched = true
+          break
+        sleep(50)
+      check watched
+      check p.endsWithin(GraceSec * 1000 + 1000) == -1
+      check vmLeaseHeld("vmnoreader")
+      # The holder ignores SIGPIPE; the probe it starts does not.
+      let sigIgn =
+        if fileExists(ignored): readFile(ignored).splitWhitespace() else: @[]
+      checkpoint("the probe's SigIgn: " & $sigIgn)
+      check sigIgn.len == 2
+      if sigIgn.len == 2:
+        check (fromHex[uint64](sigIgn[1]) and (1'u64 shl (SIGPIPE - 1))) ==
+          0'u64
+      writeFile(answer, "")
+      vm.terminate()
+      discard vm.waitForExit()
+      check p.endsWithin(10_000) == 0
+      check not vmLeaseHeld("vmnoreader")
 
     test "the probe reports the VM gone: it releases":
       let answer = root / "gone-answer"

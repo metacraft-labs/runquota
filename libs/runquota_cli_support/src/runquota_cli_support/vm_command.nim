@@ -154,13 +154,29 @@ when defined(linux):
   type ProbeAnswer = enum
     probeFailed, probeGone, probeNotRunning, probeRunning
 
+  proc say(f: File; line: string) =
+    ## One line to the provider. ONCE THE LEASE IS GRANTED THE PROVIDER MAY
+    ## BE GONE, and with it the reader of these pipes: a write that fails
+    ## (EPIPE; SIGPIPE is ignored, `runVmHold`) is dropped, and never ends
+    ## the holder while a VM may run.
+    try:
+      f.writeLine(line)
+      flushFile(f)
+    except IOError:
+      discard
+
   proc runProbe(probe: seq[string]; pid: var uint64;
                 cid: var uint32): ProbeAnswer =
-    ## One run of the provider's probe, bounded to 10 s.
+    ## One run of the provider's probe, bounded to 10 s. It starts with
+    ## SIGPIPE at its default, not ignored as in this process.
     var p: Process
     try:
-      p = startProcess(probe[0], args = probe[1 .. ^1],
-        options = {poUsePath, poStdErrToStdOut})
+      signal(SIGPIPE, SIG_DFL)
+      try:
+        p = startProcess(probe[0], args = probe[1 .. ^1],
+          options = {poUsePath, poStdErrToStdOut})
+      finally:
+        signal(SIGPIPE, SIG_IGN)
     except CatchableError:
       return probeFailed
     defer: p.close()
@@ -231,6 +247,10 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
       "implemented on Linux only")
     return 2
   else:
+    # SIGPIPE IGNORED FOR THE WHOLE HOLD: the provider may die at any point
+    # after the grant, and a write to its pipes must fail (`say`), not end
+    # the holder. A probe starts with it at its default (`runProbe`).
+    signal(SIGPIPE, SIG_IGN)
     var options = VmHoldOptions()
     let problem = parseVmHold(args, options)
     if problem.len > 0:
@@ -263,8 +283,7 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
         (if client.lastDiagnostic.detail.len > 0:
           " (" & client.lastDiagnostic.detail & ")" else: ""))
       return 1
-    echo "granted " & $lease.id.value
-    flushFile(stdout)
+    say(stdout, "granted " & $lease.id.value)
     var pid = options.pid
     var cid = options.vsockCid
     if options.fromStdin:
@@ -276,14 +295,14 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
         # running process is held (at the full shape; a link only if the
         # probe names a CID), and gone or not running releases.
         if options.restartGraceSec > 0:
-          stderr.writeLine("runquota vm hold: the provider ended before " &
+          say(stderr, "runquota vm hold: the provider ended before " &
             "reporting the VM; asking the probe")
           detachStreams()
           pid = followRestart(options, 0'u64, cid)
         if pid == 0'u64:
           lease.release()
           if options.restartGraceSec == 0:
-            stderr.writeLine("runquota vm hold: no VM was started; released")
+            say(stderr, "runquota vm hold: no VM was started; released")
           return 0
       else:
         let fields = line.splitWhitespace()
@@ -295,7 +314,7 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
             cid = uint32(parseUInt(fields[1]))
         except ValueError, RangeDefect:
           lease.release()
-          stderr.writeLine("runquota vm hold: could not read '" & line &
+          say(stderr, "runquota vm hold: could not read '" & line &
             "' as '<pid> [<vsock-cid>]'; released")
           return 2
     let kind = if cid != 0'u32: vmLinkVsock else: vmLinkNone
@@ -310,32 +329,31 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
       lease.markVirtualMachineStarted(pid, kind, cid)
     except RunQuotaClientError:
       if kind == vmLinkNone:
-        stderr.writeLine("runquota vm hold: " & client.lastDiagnostic.message)
+        say(stderr, "runquota vm hold: " & client.lastDiagnostic.message)
         refused = true
       else:
         # THE LINK ADDRESS WAS REFUSED (another registration holds the CID):
         # the VM still runs, so it is held WITHOUT a link, at its full shape,
         # and said so.
-        stderr.writeLine("runquota vm hold: " &
+        say(stderr, "runquota vm hold: " &
           client.lastDiagnostic.message &
           "; holding the VM without a link, counted at its full shape")
         linkKind = vmLinkNone
         try:
           lease.markVirtualMachineStarted(pid, vmLinkNone, 0'u32)
         except RunQuotaClientError:
-          stderr.writeLine("runquota vm hold: " &
+          say(stderr, "runquota vm hold: " &
             client.lastDiagnostic.message)
           refused = true
     if refused:
       # No `started`: the provider learns the report failed. The lease stays
       # until the process it named has exited.
-      stderr.writeLine("runquota vm hold: the VM's process " & $pid &
+      say(stderr, "runquota vm hold: the VM's process " & $pid &
         " could not be reported; the lease is kept, at its full shape, " &
         "until that process has exited")
       linkKind = vmLinkNone
     else:
-      echo "started"
-      flushFile(stdout)
+      say(stdout, "started")
     detachStreams()
     let daemonFd = cint(client.connection.socket.getFd())
     var watched = pid
