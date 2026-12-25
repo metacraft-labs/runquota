@@ -19,7 +19,8 @@
 import runquota_core/memory_cap
 import runquota_persistence/types
 import runquota_protocol/types as protocolTypes
-from runquota_protocol import WarnFirstMinor, CorroboratedPeakMinor
+from runquota_protocol import WarnFirstMinor, CorroboratedPeakMinor,
+  PeakOriginMinor
 
 const DeclarationScope* = "declared:"
   ## The estimate-table scope that holds GROWTH DECLARATIONS
@@ -202,11 +203,14 @@ proc capForClientMinor*(cap: GrantMemoryCap; clientMinor: uint16):
   ## only where a current client would, never warns, and its measured
   ## successes still raise M (the learned figures do not depend on the
   ## basis of a clean finish). A client below `CorroboratedPeakMinor`
-  ## would refuse the bytes of P after the block, so it is sent none.
+  ## would refuse the bytes of P after the block, so it is sent none; one
+  ## below `PeakOriginMinor` likewise the origin after P.
   ## Every other block goes as it is.
   result = cap
   if clientMinor < CorroboratedPeakMinor:
     result.corroboratedPeakBytes = 0'u64
+  if clientMinor < PeakOriginMinor:
+    result.corroboratedPeakOrigin = PeakOrigin()
   if clientMinor < WarnFirstMinor and cap.known and cap.killBytes > 0'u64:
     result.capBytes = cap.killBytes
     result.basis = mcbBudget
@@ -243,6 +247,20 @@ proc corroboratedPeakBytes*(window: openArray[uint64]): uint64 =
 proc corroboratedPeakBytes*(row: LearnedEstimateRow): uint64 =
   ## The row's P (`corroboratedPeakBytes` over its `peakWindow`).
   corroboratedPeakBytes(row.peakWindow)
+
+proc corroboratedPeakOrigin*(row: LearnedEstimateRow): PeakOrigin =
+  ## The run the row's P is the peak of: the newest of its `peakRuns` with
+  ## exactly that peak. Not recorded when the row has no P, or when P comes
+  ## from a peak recorded before origins were.
+  let p = corroboratedPeakBytes(row.peakWindow)
+  if p == 0'u64:
+    return
+  for i in countdown(row.peakRuns.high, 0):
+    if row.peakRuns[i].peakBytes == p:
+      return PeakOrigin(ending: row.peakRuns[i].ending,
+        endingCode: row.peakRuns[i].endingCode,
+        unixMillis: row.peakRuns[i].unixMillis,
+        windowPeaks: uint32(row.peakWindow.len))
 
 proc memoryKillFigure(finishes: openArray[MemoryFinish]): uint64 =
   ## What a command's memory kills raise its admission figure to: 2 × max(the
@@ -306,6 +324,20 @@ proc keepNewest[T](items: var seq[T]; item: T) =
   items.add(item)
   while items.len > PeakWindowSize:
     items.delete(0)
+
+proc peakRun(finish: LeaseFinish; peakBytes, nowMillis: uint64): PeakRun =
+  ## The run a window peak came from. Only a finish that ran to its own end
+  ## has one (`mfRanToEnd`): it succeeded, failed or crashed.
+  result = PeakRun(peakBytes: peakBytes, unixMillis: nowMillis)
+  case finish.kind
+  of lfFailed:
+    result.ending = reFailed
+    result.endingCode = finish.exitCode
+  of lfCrashed:
+    result.ending = reCrashed
+    result.endingCode = finish.crashSignal
+  else:
+    result.ending = reSucceeded
 
 proc keepMemoryKill(finishes: var seq[MemoryFinish]; kill: MemoryFinish) =
   ## Append a memory kill, keeping at most `PeakWindowSize` finishes: the
@@ -448,6 +480,7 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
         treePeak > 0'u64 and (succeededRun or treePeak > corroborated)
     if entersWindow:
       row.peakWindow.keepNewest(treePeak)
+      row.peakRuns.keepNewest(peakRun(finish.finish, treePeak, nowMillis))
     if succeededRun:
       row.recentFinishes.keepNewest(MemoryFinish(kind: mfRanToEnd))
   of mfMemoryKill:

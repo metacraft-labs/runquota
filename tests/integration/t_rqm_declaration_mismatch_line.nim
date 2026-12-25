@@ -14,6 +14,8 @@
 ##   1 GiB, D = 8 GiB) each print their line, the first before the command
 ##   runs and the second after it. Mutations: the launcher not printing it;
 ##   printing it at the other time.
+## * The line names how the run P came from ended, a failed one included.
+##   Mutation: the daemon not carrying the row's origin into the grant.
 ## * A key with two runs (no P) and a key whose runs agree with D print
 ##   nothing. Mutation: the daemon sending a P from fewer than three runs.
 ##
@@ -38,10 +40,10 @@ import runquota_protocol
 import rqm_daemon
 
 proc teach(session: var RunQuotaSession; key: string; peak: uint64;
-           runs: int) =
+           runs: int; finish = succeeded()) =
   for _ in 1 .. runs:
     var lease = session.requestLease(request(key, 1'u64 * GiB))
-    lease.finishWith(succeeded(), peakBytes = peak,
+    lease.finishWith(finish, peakBytes = peak,
       capBlock = measured(lease.memoryCap.capBytes, peak,
         lease.memoryCap.basis))
 
@@ -65,6 +67,8 @@ suite "a declaration that disagrees with the corroborated peak":
     session.teach("mm-under", 4'u64 * GiB, 3)
     session.teach("mm-over", 1'u64 * GiB, 3)
     session.teach("mm-fresh", 4'u64 * GiB, 2)
+    session.teach("mm-failed", 1'u64 * GiB, 1)
+    session.teach("mm-failed", 4'u64 * GiB, 2, failed(3'u32))
 
     let under = daemon.runWith("mm-under", "1G")
     checkpoint under.output
@@ -73,6 +77,16 @@ suite "a declaration that disagrees with the corroborated peak":
     check under.output.find("under-declared") <
       under.output.find("COMMAND-RAN")
     check under.output.count("declared:") == 1
+    check "the second-largest of its last 3 runs, from a run that " &
+      "succeeded at 20" in under.output
+
+    # The daemon learned this figure from runs that failed, and says so.
+    let fromFailed = daemon.runWith("mm-failed", "1G")
+    checkpoint fromFailed.output
+    check fromFailed.code == 0
+    check "under-declared" in fromFailed.output
+    check "from a run that failed with exit status 3 at 20" in
+      fromFailed.output
 
     let over = daemon.runWith("mm-over", "8G")
     checkpoint over.output

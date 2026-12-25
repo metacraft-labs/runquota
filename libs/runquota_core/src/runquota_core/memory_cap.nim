@@ -99,6 +99,31 @@ type
     mcmAdvisory = "advisory"
     mcmKill = "kill"
 
+  RunEnding* = enum
+    ## How the run a figure came from ended. Only runs that ended by
+    ## themselves have a peak, so there are no others. The numbers are the
+    ## stored and the wire form.
+    reNotRecorded = 0
+    reSucceeded = 1
+    reFailed = 2
+    reCrashed = 3
+
+  PeakOrigin* = object
+    ## WHERE A CORROBORATED PEAK CAME FROM (protocol minor
+    ## `PeakOriginMinor`), so a caller told that a declaration disagrees
+    ## with it can judge the evidence. It names neither the run's session
+    ## nor its user: those are the business of whoever ran it.
+    ending*: RunEnding
+      ## `reNotRecorded` when the origin is not known; the other fields
+      ## then mean nothing.
+    endingCode*: uint32
+      ## The exit status of a run that failed, the signal of one that
+      ## crashed, 0 of one that succeeded.
+    unixMillis*: uint64
+      ## When its finish was recorded.
+    windowPeaks*: uint32
+      ## How many run peaks the corroborated peak is the second-largest of.
+
   GrantMemoryCap* = object
     ## The cap a grant carries (protocol minor `MemoryCapMinor`).
     known*: bool
@@ -139,6 +164,10 @@ type
       ## from; a launcher compares it with an expected peak the request
       ## declared and says when they disagree. 0 when the command has no P,
       ## toward a client below the minor, and from a daemon below it.
+    corroboratedPeakOrigin*: PeakOrigin
+      ## The run P is the peak of. Not recorded without a P, for a peak
+      ## learned before origins were, toward a client below
+      ## `PeakOriginMinor`, and from a daemon below it.
 
   FinishMemoryCap* = object
     ## What a launcher that enforced or measured a cap reports with the

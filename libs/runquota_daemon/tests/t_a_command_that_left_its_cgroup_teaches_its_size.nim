@@ -11,7 +11,8 @@
 ## first case); always learning the largest figure (the second: a sum of
 ## resident sets counts a shared page once for each process); taking a figure
 ## of another mechanism for a cgroup's (the third); recording the larger
-## figure as the peak that passed a cap (the fourth).
+## figure as the peak that passed a cap (the fourth); recording the origin of
+## the figure that was not learned (the fifth).
 ##
 ## NO MOCKS: pure functions over values.
 
@@ -65,3 +66,10 @@ suite "a command that left its launcher's cgroup":
     finish.memoryCap.exceededAdvisory = true
     let row = learnThree(finish)
     check row.lastBreachPeakBytes == 3'u64 * GiB
+
+  test "the run a peak came from is known, whichever figure was learned":
+    for finish in [finishOf(4'u64 * GiB, 3'u64 * GiB, 9'u64 * GiB),
+        finishOf(2'u64 * MiB, 3'u64 * GiB, 4'u64 * GiB)]:
+      let origin = corroboratedPeakOrigin(learnThree(finish))
+      check origin.ending == reSucceeded
+      check origin.unixMillis == 3'u64

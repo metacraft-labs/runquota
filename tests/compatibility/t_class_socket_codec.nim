@@ -63,11 +63,13 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the sized-sub-lease minor
-    # (38), which passes this one; whether class sockets exist is
+    # Every platform's daemon announces at least the peak-origin minor
+    # (39), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == SizedSubLeaseMinor
+    check RqspProtocolMinor == PeakOriginMinor
+    check PeakOriginMinor == 39'u16
+    check PeakOriginMinor == SizedSubLeaseMinor + 1'u16
     check SizedSubLeaseMinor == 38'u16
     check SizedSubLeaseMinor == PartialTreeMinor + 1'u16
     check PartialTreeMinor == 37'u16

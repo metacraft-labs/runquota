@@ -2,6 +2,8 @@ const PeakWindowSize* = 8
   ## How many recent run peaks, and how many recent finishes, a learned row
   ## keeps (`LearnedEstimateRow.peakWindow`, `recentFinishes`).
 
+from runquota_core/memory_cap import RunEnding
+
 type
   LibraryInfo* = object
     name*: string
@@ -53,6 +55,16 @@ type
     leaseMemoryBytes*: uint64
       ## For an `mfMemoryKill`, the tree's peak and the memory its lease
       ## held; 0 for the other kinds, which the kill rule does not read.
+
+  PeakRun* = object
+    ## The run one entry of the peak window came from.
+    peakBytes*: uint64
+      ## The entry's peak again. It is what ties the two together: a window
+      ## an older daemon wrote since has peaks no `PeakRun` names.
+    unixMillis*: uint64
+    ending*: RunEnding
+    endingCode*: uint32
+      ## The exit status or the signal, as in `PeakOrigin`.
 
   LearnedEstimateRow* = object
     scope*: string
@@ -107,6 +119,10 @@ type
       ## and the learned cap are computed from
       ## (`runquota_daemon/memory_caps`). Empty for a row written before it
       ## existed, until that row's next finish.
+    peakRuns*: seq[PeakRun]
+      ## The runs the peaks of `peakWindow` came from, oldest first, at most
+      ## `PeakWindowSize`. Fewer than the window for a row whose peaks were
+      ## recorded before this was.
     recentFinishes*: seq[MemoryFinish]
       ## The command's last `PeakWindowSize` successes and memory kills,
       ## oldest first: what the kill rule counts its memory kills among. A

@@ -6254,6 +6254,7 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   # The figures are read out of the row in place: a grant copies no row
   # (its window and width history are sequences).
   var corroborated = 0'u64
+  var corroboratedFrom: PeakOrigin
   var maxPeak = 0'u64
   var maxPeakAt = 0'u64
   var maxPeakSession = ""
@@ -6265,15 +6266,17 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
         corroborated = corroboratedPeakBytes(daemon.estimates[key].peakWindow)
+        corroboratedFrom = corroboratedPeakOrigin(daemon.estimates[key])
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
         maxPeakAt = daemon.estimates[key].maxPeakUnixMillis
         maxPeakSession = daemon.estimates[key].maxPeakSession
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
-  grantMemoryCap(corroborated, declared, machine.memoryBytes.value,
+  result = grantMemoryCap(corroborated, declared, machine.memoryBytes.value,
     othersMemoryBytes, daemon.config.memoryCapFactorMilli, maxPeak,
     maxPeakAt, maxPeakSession, lease.stateDependentPeak)
+  result.corroboratedPeakOrigin = corroboratedFrom
 
 proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
   ## *H* of the memory cap (`memory_caps.grantMemoryCap`): what admission

@@ -15,7 +15,8 @@
 ## Mutations that must turn this red: the guard on the window removed; the
 ## guard on the recent finishes removed; the guard applied to every finish
 ## (then nothing falls any more); peaks of failed runs left out altogether
-## (then nothing rises); an old row's figure dropped by a failed run; the
+## (then nothing rises); the origin taken from the newest run rather than
+## from the run with P's peak; an old row's figure dropped by a failed run; the
 ## oldest finish always the one a memory kill pushes out.
 ##
 ## NO MOCKS: pure functions over values.
@@ -121,6 +122,31 @@ suite "a run that did not succeed never lowers the learned figure":
     check row.conservativeMemoryBytes == 16'u64 * GiB
     # Still so once a success recomputes the figure.
     check corroboratedAdmissionBytes(row) == 16'u64 * GiB
+
+  test "the origin of P is the run it is the peak of":
+    var row: LearnedEstimateRow
+    row.learn(eSucceeded, 1'u64 * GiB, times = 2)
+    check corroboratedPeakOrigin(row) == PeakOrigin()
+    row.learn(eSucceeded, 2'u64 * GiB)
+    # P is the middle one, 1 GiB; the newer of its two runs is named.
+    check corroboratedPeakOrigin(row) == PeakOrigin(ending: reSucceeded,
+      unixMillis: 2'u64, windowPeaks: 3'u32)
+    row.learn(eFailed, 3'u64 * GiB)
+    row.learn(eCrashed, 4'u64 * GiB)
+    check corroboratedPeakOrigin(row) == PeakOrigin(ending: reFailed,
+      endingCode: 1'u32, unixMillis: 4'u64, windowPeaks: 5'u32)
+    row.learn(eSucceeded, 9'u64 * GiB)
+    check corroboratedPeakOrigin(row) == PeakOrigin(ending: reCrashed,
+      endingCode: 11'u32, unixMillis: 5'u64, windowPeaks: 6'u32)
+    # A run whose peak was not kept leaves no origin either.
+    row.learn(eFailed, Small)
+    check row.peakRuns.len == 6
+
+  test "a peak recorded before origins were has none":
+    var row = LearnedEstimateRow(peakWindow: @[GiB, 2'u64 * GiB, 3'u64 * GiB])
+    row.learn(eSucceeded, Small)
+    check corroboratedPeakBytes(row) == 2'u64 * GiB
+    check corroboratedPeakOrigin(row) == PeakOrigin()
 
   test "an old row without a window keeps its figure until a run succeeds":
     for ending in succ(eSucceeded) .. high(Ending):

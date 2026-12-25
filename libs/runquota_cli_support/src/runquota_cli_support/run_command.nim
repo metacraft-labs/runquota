@@ -882,7 +882,8 @@ proc runRun*(args: seq[string];
   var overDeclared = ""
   if expectedSent:
     let mismatch = declarationMismatchLine(statsKey,
-      options.expectedMemoryBytes, lease.memoryCap.corroboratedPeakBytes)
+      options.expectedMemoryBytes, lease.memoryCap.corroboratedPeakBytes,
+      lease.memoryCap.corroboratedPeakOrigin)
     if declarationMismatch(options.expectedMemoryBytes,
         lease.memoryCap.corroboratedPeakBytes) == dmOverDeclared:
       overDeclared = mismatch

@@ -27,6 +27,7 @@
 
 import std/[strutils, unittest]
 
+import runquota_core/memory_cap
 import runquota_exec/memory_cap_launch
 import runquota_daemon/memory_caps
 
@@ -68,6 +69,27 @@ suite "a declaration that disagrees with the corroborated peak":
         check c >= ' ' and c != '\x7F'
     # An ordinary key is unchanged.
     check printableName("repro nix tool/x@y") == "repro nix tool/x@y"
+
+  test "both lines name the run the corroborated peak came from":
+    let failedRun = PeakOrigin(ending: reFailed, endingCode: 137'u32,
+      unixMillis: 1_798_143_063_999'u64, windowPeaks: 5'u32)
+    check originText(failedRun) == "the second-largest of its last 5 runs, " &
+      "from a run that failed with exit status 137 at 2026-12-24T20:11:03Z"
+    check originText(failedRun) in declarationMismatchLine("a",
+      64'u64 * GiB, 8'u64 * GiB, failedRun)
+    check originText(failedRun) in declarationMismatchLine("a",
+      1'u64 * GiB, 8'u64 * GiB, failedRun)
+    check declarationMismatchLine("a", 8'u64 * GiB, 8'u64 * GiB,
+      failedRun) == ""
+    check "a run that crashed on signal 11 at" in originText(PeakOrigin(
+      ending: reCrashed, endingCode: 11'u32, unixMillis: 1000'u64,
+      windowPeaks: 3'u32))
+    # No time, and one past any calendar: the rest is still said.
+    for millis in [0'u64, high(uint64)]:
+      check originText(PeakOrigin(ending: reSucceeded, unixMillis: millis,
+        windowPeaks: 8'u32)) == "the second-largest of its last 8 runs, " &
+        "from a run that succeeded"
+    check originText(PeakOrigin()) == "the second-largest of its last runs"
 
   test "under: just under the ratio, and just under the byte floor":
     # Exactly 1.5 × D: not more than it.

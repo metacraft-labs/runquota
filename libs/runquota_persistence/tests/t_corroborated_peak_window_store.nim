@@ -27,6 +27,7 @@
 import std/[os, strutils, tempfiles, unittest]
 
 import runquota_core/sqlite_inproc
+from runquota_core/memory_cap import RunEnding
 import runquota_persistence
 
 const
@@ -60,7 +61,12 @@ proc windowedRow(key: string): LearnedEstimateRow =
       MemoryFinish(kind: mfStopped),
       MemoryFinish(kind: mfMemoryKill, peakBytes: 2'u64 * GiB,
         leaseMemoryBytes: 512'u64 shl 20),
-      MemoryFinish(kind: mfRanToEnd)])
+      MemoryFinish(kind: mfRanToEnd)],
+    peakRuns: @[
+      PeakRun(peakBytes: 4'u64 * GiB, unixMillis: 1_799_999_999_000'u64,
+        ending: reFailed, endingCode: 137'u32),
+      PeakRun(peakBytes: 4'u64 * GiB, unixMillis: 1_800_000_000_000'u64,
+        ending: reSucceeded)])
 
 proc rowNamed(path, key: string): LearnedEstimateRow =
   for row in loadLearnedEstimates(path):
@@ -117,6 +123,7 @@ suite "the peak window in the learned-estimate store":
     check loaded[0].conservativeMemoryBytes == 1250'u64
     check loaded[0].peakWindow.len == 0
     check loaded[0].recentFinishes.len == 0
+    check loaded[0].peakRuns.len == 0
     let columns = queryBound(path, "pragma table_info(learned_estimates)", [])
     check columns.ok
     check "|peak_window|" in columns.output
@@ -138,4 +145,15 @@ suite "the peak window in the learned-estimate store":
           leaseMemoryBytes: 6'u64),
       MemoryFinish(kind: mfStopped)]
     check encodeRecentFinishes(finishes).find(',') < 0
+    let runs = windowedRow("text").peakRuns
+    check decodePeakRuns(encodePeakRuns(runs)) == runs
+    check encodePeakRuns(runs).find(',') < 0
+    # No peak, an ending that is none, a code past 32 bits, too few fields.
+    check decodePeakRuns("0:1:1:0;5:1:4:0;5:1:0:0;5:1:2:4294967296;5:1:2;x;" &
+      "6:7:3:11") == @[PeakRun(peakBytes: 6'u64, unixMillis: 7'u64,
+        ending: reCrashed, endingCode: 11'u32)]
+    var manyRuns: seq[PeakRun]
+    for i in 1'u64 .. 12'u64:
+      manyRuns.add(PeakRun(peakBytes: i, ending: reSucceeded))
+    check decodePeakRuns(encodePeakRuns(manyRuns)) == manyRuns[4 .. ^1]
     check encodeRecentFinishes(finishes).find('|') < 0

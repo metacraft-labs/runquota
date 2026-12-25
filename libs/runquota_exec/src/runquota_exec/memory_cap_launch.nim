@@ -607,12 +607,37 @@ proc declarationMismatch*(expectedBytes,
       return dmOverDeclared
   dmNone
 
+proc originText*(origin: PeakOrigin): string =
+  ## Where a corroborated peak came from, in words: "the second-largest of
+  ## its last 5 runs, from a run that failed with exit status 1 at
+  ## 2026-12-24T20:11:03Z". Without a recorded origin (an older daemon, or a
+  ## peak learned before origins were) "the second-largest of its last runs".
+  if origin.ending == reNotRecorded:
+    return "the second-largest of its last runs"
+  let ended =
+    case origin.ending
+    of reFailed: "failed with exit status " & $origin.endingCode
+    of reCrashed: "crashed on signal " & $origin.endingCode
+    of reSucceeded, reNotRecorded: "succeeded"
+  # A time no calendar holds is left out rather than shown wrong.
+  const LastMillis = 253_402_300_799_999'u64 # the end of the year 9999
+  let at =
+    if origin.unixMillis == 0'u64 or origin.unixMillis > LastMillis: ""
+    else: " at " & fromUnix(int64(origin.unixMillis div 1000'u64)).utc.format(
+      "yyyy-MM-dd'T'HH:mm:ss'Z'")
+  "the second-largest of its last " & $origin.windowPeaks &
+    " runs, from a run that " & ended & at
+
 proc declarationMismatchLine*(commandStatsId: string; expectedBytes,
-                              corroboratedBytes: uint64): string =
+                              corroboratedBytes: uint64;
+                              origin = PeakOrigin()): string =
   ## The one line a launcher prints when its
   ## declared expected peak disagrees with the corroborated peak
-  ## (`declarationMismatch`); "" when it does not. Admission is unchanged
-  ## either way: the declaration still sizes the run.
+  ## (`declarationMismatch`); "" when it does not. It names the run the
+  ## corroborated peak came from (`originText`): a caller told to change a
+  ## declaration must be able to see that the evidence is, say, a run that
+  ## failed. Admission is unchanged either way: the declaration still sizes
+  ## the run.
   let expected = formatBinaryBytes(expectedBytes)
   let corroborated = formatBinaryBytes(corroboratedBytes)
   case declarationMismatch(expectedBytes, corroboratedBytes)
@@ -621,12 +646,12 @@ proc declarationMismatchLine*(commandStatsId: string; expectedBytes,
     "under-declared: " & printableName(commandStatsId) &
         " is expected to peak at " &
       expected & ", but its recent runs peak at " & corroborated &
-      " (the second-largest of its last runs); admitting it at " &
+      " (" & originText(origin) & "); admitting it at " &
       expected & " overcommits the host. Raise the expected peak."
   of dmOverDeclared:
     "over-declared: " & printableName(commandStatsId) &
         " is expected to peak at " &
       expected & ", but its recent runs peak at " & corroborated &
-      " (the second-largest of its last runs); the declaration holds " &
+      " (" & originText(origin) & "); the declaration holds " &
       formatBinaryBytes(expectedBytes - corroboratedBytes) &
       " back from other work. Lower the expected peak."
