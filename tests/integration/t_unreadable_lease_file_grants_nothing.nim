@@ -43,9 +43,16 @@
 ##  56  u64  memory bytes, 64 u64 hard memory limit
 ##  72  u64  owner id, 80 u8 owner kind, 81 u8 I/O class, 82 u8 purpose,
 ##      83 u8 priority, 84 u32 process count
-##  88  u32  length of the string region, 92 u32 flags
+##  88  u32  length of the string region, 92 u32 flags (4: entries follow)
 ##  96  machine id, class, label (each u16 length + bytes), u16 pool count,
 ##      then per pool u16 length + name + u32 units
+##
+## Record version 2 has a fixed size of 128: 96 u64 origin run, 104 u64
+## origin lease, 112 u64 parent lease, 120 reserved.
+##
+## With flag 4, entries start where the string region ends, outside its
+## length: each u16 kind, u16 length and the bytes; kind 0 or the end of the
+## slot ends them.
 ##
 ## THE CASES:
 ##
@@ -58,6 +65,13 @@
 ##   READ -- it is charged against the budget while the process it names
 ##   lives, and released when it exits. Without this the corrupt case could
 ##   pass because the daemon could not parse the file at all;
+## * a record with an entry of a kind this daemon does not know, in slots of
+##   the size earlier releases write: read, charged, and the entry is still
+##   there after two more daemons, each of which wrote its own file;
+## * a record with an entry too long for the slots this daemon writes:
+##   charged in full, and status names the lease and the kind;
+## * a record whose entry list is broken: charged in full all the same, and
+##   status names the lease and what is wrong with the list;
 ## * NEGATIVE CONTROL (the milestone's): a file whose boot id is not the
 ##   current boot, holding a well-formed committed record of a live process,
 ##   is discarded, and the daemon grants at once.
@@ -92,6 +106,7 @@ when defined(posix):
     leaseId, sessionId, childPid, childStamp, memory, ownerId: uint64
     cpuMilli: uint32
     label: string
+    entries: string ## the list as it is on disk; given, the record is version 2
 
   proc putU16(buf: var string; off: int; v: uint16) =
     copyMem(addr buf[off], unsafeAddr v, 2)
@@ -106,8 +121,9 @@ when defined(posix):
       result = (result xor uint64(ord(buf[i]))) * 1099511628211'u64
 
   proc leaseFileBytes(version: uint32; boot: uint64;
-                      records: openArray[Committed]): string =
-    let size = HeaderSize + SlotCount * SlotSize
+                      records: openArray[Committed];
+                      slotSize = SlotSize): string =
+    let size = HeaderSize + SlotCount * slotSize
     result = newString(size)
     result.putU32(8, version)
     result.putU32(12, uint32(HeaderSize))
@@ -115,14 +131,15 @@ when defined(posix):
     result.putU64(24, 0x0123456789ABCDEF'u64)
     result.putU64(32, uint64(getpid()))
     result.putU64(40, processStartTime(int(getpid())))
-    result.putU32(48, uint32(SlotSize))
+    result.putU32(48, uint32(slotSize))
     result.putU32(52, uint32(SlotCount))
     result.putU64(56, uint64(size))
     for i, record in records:
-      let s = HeaderSize + i * SlotSize
+      let s = HeaderSize + i * slotSize
       result.putU32(s + 4, record.cpuMilli)
-      result.putU32(s + 16, 1'u32)
-      result.putU32(s + 20, uint32(FixedSize))
+      let fixedSize = if record.entries.len > 0: 128 else: FixedSize
+      result.putU32(s + 16, if record.entries.len > 0: 2'u32 else: 1'u32)
+      result.putU32(s + 20, uint32(fixedSize))
       result.putU64(s + 24, record.leaseId)
       result.putU64(s + 32, record.sessionId)
       result.putU64(s + 40, record.childPid)
@@ -135,7 +152,7 @@ when defined(posix):
       result[s + 82] = char(0) # leasePurposeWork
       result[s + 83] = char(0) # priorityNormal
       result.putU32(s + 84, 1'u32)
-      var v = s + FixedSize
+      var v = s + fixedSize
       for text in ["local", "", record.label]:
         result.putU16(v, uint16(text.len))
         v += 2
@@ -144,9 +161,11 @@ when defined(posix):
           inc v
       result.putU16(v, 0'u16) # no pools
       v += 2
-      result.putU32(s + 88, uint32(v - (s + FixedSize)))
-      result.putU32(s + 92, 0'u32)
-      result.putU64(s + 8, fnv1a64(result, s + 16, s + SlotSize))
+      result.putU32(s + 88, uint32(v - (s + fixedSize)))
+      result.putU32(s + 92, if record.entries.len > 0: 4'u32 else: 0'u32)
+      # Behind the strings and not in their length; the checksum covers them.
+      for i, c in record.entries: result[v + i] = c
+      result.putU64(s + 8, fnv1a64(result, s + 16, s + slotSize))
       result.putU32(s, StateCommitted)
     result.putU64(0, Magic)
 
@@ -314,6 +333,90 @@ when defined(posix):
       check scene.requestHeld(8000)
       killAndClose(child)
       check scene.requestGranted(8000)
+
+    test "an entry of an unknown kind is carried from daemon to daemon":
+      var scene = newScene("rqlfe")
+      defer: scene.cleanup()
+      let child = startProcess("sleep", args = ["120"], options = {poUsePath})
+      defer: killAndClose(child)
+      const Entry = "\x40\x9C\x0B\x00carried-on!"
+      var record = liveRecord(child.processID)
+      record.entries = Entry
+      scene.installLeaseFile(leaseFileBytes(FormatVersion, bootId(), [record]))
+      check Entry in readFile(scene.leaseFilePath)
+      # Three daemons in a row: the first reads the crafted file, the others
+      # each read what the one before them wrote.
+      for run in 1 .. 3:
+        checkpoint "daemon " & $run
+        scene.startDaemon()
+        let status = scene.leaseFileStatus()
+        checkpoint "lease_file: " & $status
+        check status{"state"}.getStr() == "open"
+        check status{"recharged"}.getInt() == 1
+        check status{"entries_missing", "affected"}.getInt(-1) == 0
+        check Entry in readFile(scene.leaseFilePath)
+        if run == 3: check scene.requestHeld(8000)
+        scene.crashDaemon()
+
+    test "an entry too long for the daemon's own file is named":
+      # In a file with larger slots, as a later release might write one. The
+      # lease is charged; what its entry said is lost to the next daemon.
+      var scene = newScene("rqlfw")
+      defer: scene.cleanup()
+      let child = startProcess("sleep", args = ["120"], options = {poUsePath})
+      defer: killAndClose(child)
+      var record = liveRecord(child.processID)
+      const Kept = "\x41\x9C\x04\x00kept"
+      record.entries = "\x40\x9C\xE8\x03" & repeat('x', 1000) & Kept
+      scene.installLeaseFile(leaseFileBytes(FormatVersion, bootId(), [record],
+        slotSize = 2048))
+      scene.startDaemon()
+      let status = scene.leaseFileStatus()
+      checkpoint "lease_file: " & $status
+      check status{"state"}.getStr() == "open"
+      check status{"recharged"}.getInt() == 1
+      let missing = status{"entries_missing"}
+      check missing{"affected"}.getInt() == 1
+      check missing{"leases"}.len == 1
+      if missing{"leases"}.len == 1:
+        check $missing{"leases"}[0]{"kinds_left_out"} == "[40000]"
+        check missing{"leases"}[0]{"problem"}.getStr() == ""
+      # The one behind it fits, and is there.
+      let written = readFile(scene.leaseFilePath)
+      check Kept in written and "xxxx" notin written
+      check scene.requestHeld(8000)
+
+    test "a broken entry list leaves the lease charged and is named":
+      var scene = newScene("rqlfl")
+      defer: scene.cleanup()
+      let child = startProcess("sleep", args = ["120"], options = {poUsePath})
+      defer: killAndClose(child)
+      var record = liveRecord(child.processID)
+      record.entries = "\x40\x9C\xFF\xFFtoo long"
+      scene.installLeaseFile(leaseFileBytes(FormatVersion, bootId(), [record]))
+      scene.startDaemon()
+      let status = scene.leaseFileStatus()
+      checkpoint "lease_file: " & $status
+      check status{"state"}.getStr() == "open"
+      check status{"recharged"}.getInt() == 1
+      let missing = status{"entries_missing"}
+      check missing{"affected"}.getInt() == 1
+      let leases = scene.leasesJson()
+      checkpoint "leases: " & $leases
+      if missing{"leases"}.len == 1:
+        let named = missing{"leases"}[0]
+        check leases{"leases"}.len == 1
+        check named{"lease_id"}.getInt(-1) ==
+          leases{"leases"}[0]{"id"}.getInt(-2)
+        check named{"kinds_left_out"}.len == 0
+        check "entry kind 40000" in named{"problem"}.getStr()
+      else:
+        check missing{"leases"}.len == 1
+      check scene.requestHeld(8000)
+      killAndClose(child)
+      check scene.requestGranted(8000)
+      check scene.leaseFileStatus(){"entries_missing", "affected"}.getInt(-1) ==
+        0
 
     test "negative control: a lease file of another boot is discarded and " &
         "the daemon grants at once":

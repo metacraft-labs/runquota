@@ -617,6 +617,12 @@ type
       ## run granted whose child was still recorded as running. It belongs
       ## to no session of this run, so no client can release, resize or
       ## sub-lease it; it ends only by the orphan policy's verdict.
+    fileEntries*: seq[LeaseEntry]
+      ## The entries of the lease-file record this lease was recharged from,
+      ## written again with every record of it. A recharged lease's child
+      ## never changes, so what they say about it stays true.
+    fileEntryProblem*: string
+      ## Why that record's entries were not used, or "".
     rechargedFrom*: string
       ## Which lease of which run it was ("lease 7 of run 0123..."), for
       ## inspection.

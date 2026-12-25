@@ -1926,7 +1926,8 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
     processCount: lease.resources.processCount,
     machineId: lease.resources.machineId,
     className: lease.className,
-    label: lease.label)
+    label: lease.label,
+    entries: lease.fileEntries)
   for demand in lease.resources.namedPools:
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
 
@@ -2101,6 +2102,8 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     cpuCurrentMilli: record.cpuMilli,
     recharged: true,
     rechargedFrom: origin,
+    fileEntries: record.entries,
+    fileEntryProblem: record.entryProblem,
     originRunId: originRun,
     originLeaseId: originLease)
 
@@ -2292,6 +2295,26 @@ proc leaseFileReport*(daemon: RunQuotaDaemon): string =
       "; no lease is granted until it can be created, which each " &
       "admission decision retries"
 
+proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
+  ## The leases whose record lacks an entry, by name: each is charged in
+  ## full, but what the entry would have told the next daemon (or this one)
+  ## is not known, and that explains how the lease is then treated.
+  const MostNamed = 16
+  var affected = 0
+  var named: seq[string] = @[]
+  for lease in daemon.leases.values:
+    if lease.fileEntryProblem.len == 0 and lease.fileEntries.len == 0:
+      continue
+    let leftOut = daemon.leaseRecordOf(lease).entriesLeftOut
+    if leftOut.len == 0 and lease.fileEntryProblem.len == 0:
+      continue
+    inc affected
+    if named.len < MostNamed:
+      named.add("{\"lease_id\":" & $lease.id.value &
+        ",\"kinds_left_out\":[" & leftOut.join(",") & "]" &
+        ",\"problem\":" & jsonEscape(lease.fileEntryProblem) & "}")
+  "{\"affected\":" & $affected & ",\"leases\":[" & named.join(",") & "]}"
+
 proc leaseFileJson(daemon: RunQuotaDaemon): string =
   let file = daemon.leaseFile
   let state =
@@ -2312,7 +2335,8 @@ proc leaseFileJson(daemon: RunQuotaDaemon): string =
     ",\"released_at_load\":" & $daemon.leaseFileReleasedAtLoad &
     ",\"charged_as_host\":" & $daemon.leaseFileBrokenTree &
     ",\"discarded\":" & jsonEscape(daemon.leaseFileDiscarded) &
-    ",\"unrecorded\":" & $daemon.leaseFileUnrecorded & "}"
+    ",\"unrecorded\":" & $daemon.leaseFileUnrecorded &
+    ",\"entries_missing\":" & daemon.leaseFileEntriesJson() & "}"
 
 proc milliCpuText(cpu: MilliCpu): string =
   ## CPU in the ONE spelling the product uses for it: milli-CPU with an `m`

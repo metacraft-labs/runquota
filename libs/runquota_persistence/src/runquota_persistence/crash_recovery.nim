@@ -80,17 +80,32 @@
 ## 84     u32   process count
 ## 88     u32   length of the string region
 ## 92     u32   flags: bit 0 the label was truncated, bit 1 named pools
-##              were dropped for want of room
+##              were dropped for want of room, bit 2 entries follow the
+##              string region
 ## 96     ...   machine id, class, label: each u16 length + bytes; then a
 ##              u16 pool count and, per pool, u16 length + name + u32 units
 ## ====== ===== ==========================================================
+##
+## ENTRIES (flag bit 2) hold what the fixed fields have no room for. They
+## start where the string region ends and are not part of its length (88):
+## each is a u16 kind, a u16 length (never 0) and that many bytes, without
+## padding. Kind 0, or the end of the slot, ends the list. A kind is there
+## at most once.
+##
+## THIS NEEDS NO NEW VERSION, because a daemon that does not know the flag
+## reads such a record correctly: it takes the slot size from the header,
+## its checksum covers the whole slot, and it judges only the bytes the
+## string length names. It charges the lease and loses the entries. A new
+## version would make it refuse the file and grant nothing. The slot size
+## (512 bytes in files written before entries existed) is read from the
+## header for the same reason.
 ##
 ## A record is COMMITTED by its state word, written with release ordering
 ## after every other field: a reader that sees state 2 sees the identity
 ## written before it. A record without the mark holds no child identity and
 ## is released on reload. The daemon commits before it answers `LeaseRunning`.
 
-import std/[os, sets, strutils, sysrand, tables, times]
+import std/[options, os, sets, strutils, sysrand, tables, times]
 
 from runquota_core/types import IoClass, LeasePurpose, PriorityClass
 
@@ -122,7 +137,12 @@ const
     ## under, kept across every restart) and, for a sub-lease, its parent's
     ## lease id in the same file. Version 1 records stay readable.
   HeaderSize* = 256
-  SlotSize* = 512
+  SlotSize* = 1024
+    ## What this build writes. A file is read at the size its header names.
+  OldestSlotSize* = 512
+    ## What every release before the entries writes. The machine id and class
+    ## must fit it (`fitsRecord`): such a release, started on this file,
+    ## copies them into slots of this size.
   RecordFixedSizeV1* = 96
   RecordFixedSizeV2* = 128
     ## Version 1's fixed part plus `SlotOffOriginRun`, `SlotOffOriginLease`,
@@ -130,7 +150,7 @@ const
   DefaultLeaseSlots* = 4096
     ## Records the daemon's file holds: one per granted host lease. A grant
     ## that finds no free slot waits as one that does not fit the budget
-    ## does. 4096 slots of 512 bytes is 2 MiB of the rendezvous directory's
+    ## does. 4096 slots of 1024 bytes is 4 MiB of the rendezvous directory's
     ## file system (tmpfs, normally).
   MaxReadableFileBytes = 256 * 1024 * 1024
     ## A file larger than this is not read at all: refused as unreadable.
@@ -141,6 +161,9 @@ const
 
   FlagLabelTruncated* = 1'u32
   FlagPoolsDropped* = 2'u32
+  FlagEntries* = 4'u32
+    ## Entries follow the string region. The writer sets it from the entries
+    ## it stores, whatever the record's `flags` say.
 
   MaxOwnerKindOrdinal* = 2
     ## `runquota_ipc.PeerIdentityKind`'s last ordinal (`peerIdentityProcess`).
@@ -190,6 +213,12 @@ type
     name*: string
     units*: uint32
 
+  LeaseEntry* = object
+    ## One typed addition to a record. This module knows no kind's meaning:
+    ## whoever defines a kind encodes and checks its bytes.
+    kind*: uint16 ## never 0, which ends the list
+    bytes*: string ## never empty
+
   LeaseRecord* = object
     ## One running lease as the file holds it: what the next daemon charges,
     ## who owns it, and the child whose life ends it.
@@ -219,6 +248,13 @@ type
     parentLeaseId*: uint64
       ## Version 2: for a sub-lease, its parent's lease id IN THIS FILE (the
       ## writing run's numbering); 0 for a host lease and in version 1.
+    entries*: seq[LeaseEntry]
+      ## Read: every entry found, of kinds this build does not know too.
+      ## Written: those that fit (`entriesLeftOut` names the others).
+    entryProblem*: string
+      ## Read only: why the record's entries are not used although it says it
+      ## has some, or "". Its other fields are valid all the same, so the
+      ## lease is charged.
     recordVersion*: uint32
       ## The version the record was READ at (a reload). A write uses
       ## `LeaseRecordVersion`, unless this is 1: then the version-1 layout
@@ -315,6 +351,34 @@ proc takeString(buf: string; at: var int; last: int;
   at += n
   true
 
+proc takeEntries(buf: string; first, last: int; record: var LeaseRecord) =
+  ## The entries in `[first, last)`, the rest of a slot after its strings.
+  ## ALL OR NONE: after one that cannot be right, where the next one starts
+  ## is a guess. The record is still charged, because its fixed fields and
+  ## strings passed their own checks.
+  var at = first
+  while at + 2 <= last:
+    let kind = buf.getU16(at)
+    if kind == 0'u16: break
+    let length = if at + 4 <= last: int(buf.getU16(at + 2)) else: 0
+    if length == 0 or at + 4 + length > last:
+      record.entries.setLen(0)
+      record.entryProblem = "entry kind " & $kind & " has no valid length"
+      return
+    for known in record.entries:
+      if known.kind == kind:
+        record.entries.setLen(0)
+        record.entryProblem = "entry kind " & $kind & " is there twice"
+        return
+    record.entries.add(LeaseEntry(kind: kind,
+      bytes: buf[at + 4 ..< at + 4 + length]))
+    at += 4 + length
+  if record.entries.len == 0:
+    # Not damage: a release that does not know entries, run in between,
+    # copies the flags it does not know and not what they stand for.
+    record.entryProblem = "the record says it has entries and holds none, " &
+      "as one does that an earlier release has rewritten"
+
 proc parseRecord(buf: string; s, slotSize: int; index: int;
                  record: var LeaseRecord; problem: var string): bool =
   ## Read a committed record of `record.recordVersion` (1 or 2; a later
@@ -390,7 +454,53 @@ proc parseRecord(buf: string; s, slotSize: int; index: int;
     problem = "slot " & $index & ": " & $(last - at) &
       " bytes of the record are not accounted for"
     return false
+  if (record.flags and FlagEntries) != 0'u32:
+    takeEntries(buf, last, s + slotSize, record)
   true
+
+type RecordLayout = object
+  ## What of a record's variable part is stored in a slot.
+  labelLen: int
+  keepPools: bool
+  entries: seq[int] ## indices into the record's `entries`
+
+func layoutOf(record: LeaseRecord): RecordLayout =
+  ## Who gets the room, in this order: the machine id and class, which
+  ## decide where the charge lands and always fit (`fitsRecord` is checked
+  ## first); the named pools, all or none, because they are charged too; the
+  ## entries, each whole or not at all; and the label, which only a person
+  ## reads, gets what is left.
+  let version1 = record.recordVersion == 1'u32
+  let fixedSize = if version1: RecordFixedSizeV1 else: RecordFixedSizeV2
+  var left = SlotSize - fixedSize -
+    (2 + record.machineId.len + 2 + record.className.len + 2 + 2)
+  var poolBytes = 0
+  for pool in record.pools:
+    poolBytes += 2 + pool.name.len + 4
+  result.keepPools = poolBytes <= left
+  if result.keepPools: left -= poolBytes
+  if not version1:
+    var stored: set[uint16]
+    for i, entry in record.entries:
+      if entry.kind == 0'u16 or entry.kind in stored or
+          entry.bytes.len == 0 or 4 + entry.bytes.len > left:
+        continue
+      stored.incl(entry.kind)
+      result.entries.add(i)
+      left -= 4 + entry.bytes.len
+  result.labelLen = min(record.label.len, max(0, left))
+
+func entryOf*(record: LeaseRecord; kind: uint16): Option[string] =
+  ## The bytes of the record's entry of `kind`, if it has one.
+  for entry in record.entries:
+    if entry.kind == kind: return some(entry.bytes)
+
+func entriesLeftOut*(record: LeaseRecord): seq[uint16] =
+  ## The kinds a write of `record` does not store, for want of room or
+  ## because they cannot be stored (kind 0, no bytes, a kind given twice).
+  let layout = record.layoutOf
+  for i, entry in record.entries:
+    if i notin layout.entries: result.add(entry.kind)
 
 proc parseLeaseFile*(buf: string; currentBoot: uint64): LeaseFileLoad =
   ## Judge a lease file's bytes. Pure: no I/O, so every rule is testable
@@ -576,25 +686,17 @@ when leaseFileSupported:
       storeU64Relaxed(base, s + SlotOffOriginRun, record.originRunId)
       storeU64Relaxed(base, s + SlotOffOriginLease, record.originLeaseId)
       storeU64Relaxed(base, s + SlotOffParentLease, record.parentLeaseId)
-    # THE STRING REGION. The machine id and the class decide where the
-    # charge lands, so they always fit (`fitsRecord` is checked first); the
-    # label is shortened, and named pools are dropped (flagged) only when
-    # they cannot all fit -- a reloaded lease then charges its machine but
-    # not those pools, which is said in the flags rather than hidden.
-    let room = SlotSize - fixedSize
-    var flags = record.flags and not (FlagLabelTruncated or FlagPoolsDropped)
-    var poolBytes = 2
-    for pool in record.pools:
-      poolBytes += 2 + pool.name.len + 4
-    let fixedStrings = 2 + record.machineId.len + 2 + record.className.len + 2
-    var keepPools = fixedStrings + poolBytes <= room
-    if not keepPools:
-      flags = flags or FlagPoolsDropped
-      poolBytes = 2
+    # THE STRING REGION, then the entries, as `layoutOf` shares out the
+    # room. What is not stored is said in the flags rather than hidden: a
+    # lease reloaded without its pools charges its machine but not them.
+    let layout = record.layoutOf
+    var flags = record.flags and
+      not (FlagLabelTruncated or FlagPoolsDropped or FlagEntries)
+    if not layout.keepPools: flags = flags or FlagPoolsDropped
+    if layout.entries.len > 0: flags = flags or FlagEntries
     var label = record.label
-    let labelRoom = room - fixedStrings - poolBytes
-    if label.len > max(0, labelRoom):
-      label.setLen(max(0, labelRoom))
+    if layout.labelLen < label.len:
+      label.setLen(layout.labelLen)
       flags = flags or FlagLabelTruncated
     var v = s + fixedSize
     for text in [record.machineId, record.className, label]:
@@ -603,7 +705,7 @@ when leaseFileSupported:
       if text.len > 0:
         copyMem(addr base[v], unsafeAddr text[0], text.len)
         v += text.len
-    if keepPools:
+    if layout.keepPools:
       storeU16(base, v, uint16(record.pools.len))
       v += 2
       for pool in record.pools:
@@ -619,6 +721,12 @@ when leaseFileSupported:
       v += 2
     storeU32Relaxed(base, s + SlotOffVarLength,
       uint32(v - (s + fixedSize)))
+    for i in layout.entries:
+      let entry = record.entries[i]
+      storeU16(base, v, entry.kind)
+      storeU16(base, v + 2, uint16(entry.bytes.len))
+      copyMem(addr base[v + 4], unsafeAddr entry.bytes[0], entry.bytes.len)
+      v += 4 + entry.bytes.len
     storeU32Relaxed(base, s + SlotOffFlags, flags)
     storeU64Relaxed(base, s + SlotOffChecksum,
       fnv1a64(base, s + ChecksumFrom, s + SlotSize))
@@ -687,10 +795,11 @@ proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[int] =
 proc fitsRecord*(record: LeaseRecord): bool =
   ## Whether the record's machine id and class fit a slot, which is what
   ## the record cannot do without: a machine that is not named exactly would
-  ## charge nothing on reload. Every machine id and class the daemon accepts
+  ## charge nothing on reload. Judged by the OLDEST slot size, so that an
+  ## earlier release started on this file can copy the record too. Every machine id and class the daemon accepts
   ## is far shorter; a false here is reported, not truncated.
   2 + record.machineId.len + 2 + record.className.len + 2 + 2 <=
-    SlotSize - RecordFixedSizeV2
+    OldestSlotSize - RecordFixedSizeV2
 
 proc leaseFileSegmentSize*(slotCount: int): int =
   let raw = HeaderSize + slotCount * SlotSize

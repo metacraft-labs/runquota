@@ -8,7 +8,7 @@
 ## siblings; this file pins the module's own contract, case by case, on a
 ## real file in a scratch directory. NO MOCKS.
 
-import std/[monotimes, os, sets, strutils, tempfiles, times, unittest]
+import std/[monotimes, options, os, sets, strutils, tempfiles, times, unittest]
 
 import runquota_core/types
 import runquota_persistence/crash_recovery
@@ -30,6 +30,40 @@ proc patchU32(path: string; offset: int; value: uint32) =
 proc patchU64(path: string; offset: int; value: uint64) =
   var bytes = readFile(path)
   copyMem(addr bytes[offset], unsafeAddr value, 8)
+  writeFile(path, bytes)
+
+proc u16(value: int): string =
+  result = newString(2)
+  let v = uint16(value)
+  copyMem(addr result[0], unsafeAddr v, 2)
+
+proc listed(kind: int; bytes: string): string =
+  ## One entry as it is on disk.
+  u16(kind) & u16(bytes.len) & bytes
+
+proc variableEnd(bytes: string; slot = 0): int =
+  ## Where the slot's strings end, and its entries therefore start.
+  let s = HeaderSize + slot * SlotSize
+  var fixed, strings: uint32
+  copyMem(addr fixed, unsafeAddr bytes[s + 20], 4)
+  copyMem(addr strings, unsafeAddr bytes[s + 88], 4)
+  s + int(fixed) + int(strings)
+
+proc rewriteEntries(path: string; list: string; flags: uint32) =
+  ## Slot 0 with `list` in place of whatever followed its strings, the given
+  ## flags, and a checksum that covers both: what a writer with a defect, or
+  ## one of another release, could leave behind.
+  var bytes = readFile(path)
+  let at = bytes.variableEnd
+  let slotEnd = HeaderSize + SlotSize
+  doAssert at + list.len <= slotEnd
+  for i in at ..< slotEnd: bytes[i] = '\0'
+  for i, c in list: bytes[at + i] = c
+  copyMem(addr bytes[HeaderSize + 92], unsafeAddr flags, 4)
+  var sum = 14695981039346656037'u64
+  for i in HeaderSize + 16 ..< slotEnd:
+    sum = (sum xor uint64(ord(bytes[i]))) * 1099511628211'u64
+  copyMem(addr bytes[HeaderSize + 8], unsafeAddr sum, 8)
   writeFile(path, bytes)
 
 when leaseFileSupported:
@@ -104,7 +138,7 @@ when leaseFileSupported:
       file.commitSlot(slot, record)
       var pooled = sampleRecord(2)
       pooled.label = ""
-      for i in 0 ..< 40:
+      for i in 0 ..< 100:
         pooled.pools.add(PoolCharge(name: "pool-number-" & $i, units: 1))
       let second = file.takeSlot(2)
       file.commitSlot(second, pooled)
@@ -120,6 +154,155 @@ when leaseFileSupported:
           check (got.flags and FlagPoolsDropped) != 0
           check got.pools.len == 0
           check got.machineId == "local" and got.className == "ci"
+
+    test "a record's entries read back, of kinds this build does not know too":
+      let path = dir / "leases"
+      var record = sampleRecord(1)
+      record.entries = @[LeaseEntry(kind: 40000, bytes: "\0unknown\xFF"),
+        LeaseEntry(kind: 7, bytes: "x")]
+      var file = createLeaseFile(path, 7, [record, sampleRecord(2)],
+        slotCount = 4)
+      file.setSlotCharge(0, 4000)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 2
+      var want = record
+      want.cpuMilli = 4000
+      want.recordVersion = LeaseRecordVersion
+      want.flags = FlagEntries
+      check load.records[0] == want
+      check load.records[0].entryOf(7) == some("x")
+      check load.records[0].entryOf(8).isNone
+      # The record beside it has none, and does not say it has.
+      check load.records[1].entries.len == 0
+      check load.records[1].flags == 0'u32
+      check load.records[1].entryProblem == ""
+      # ON DISK: directly behind the strings and not counted in their length,
+      # which is what lets a release that does not know entries read the
+      # record.
+      let bytes = readFile(path)
+      let at = bytes.variableEnd
+      let list = listed(40000, "\0unknown\xFF") & listed(7, "x")
+      check bytes[at ..< at + list.len] == list
+      check bytes[at + list.len ..< at + list.len + 2] == "\0\0"
+
+    test "the label gives way to an entry; one that does not fit is left out whole":
+      let path = dir / "leases"
+      var record = sampleRecord(1)
+      record.label = repeat('l', 5000)
+      record.entries = @[
+        LeaseEntry(kind: 1, bytes: repeat('a', SlotSize)),
+        LeaseEntry(kind: 2, bytes: repeat('b', 600)),
+        LeaseEntry(kind: 3, bytes: repeat('c', 600)),
+        LeaseEntry(kind: 4, bytes: "d")]
+      check record.entriesLeftOut == @[1'u16, 3'u16]
+      var file = createLeaseFile(path, 7, [record], slotCount = 2)
+      file.close()
+      let got = loadLeaseFile(path).records[0]
+      check got.entries == @[record.entries[1], record.entries[3]]
+      check got.entryProblem == ""
+      check got.pools == record.pools
+      check got.flags == (FlagLabelTruncated or FlagEntries)
+      # Not a byte is wasted: the slot is full, and its end ends the list.
+      check got.label.len > 0
+      check readFile(path).variableEnd + 4 + 600 + 4 + 1 ==
+        HeaderSize + SlotSize
+
+    test "named pools are charged, so they are kept before entries":
+      let path = dir / "leases"
+      var record = sampleRecord(1)
+      record.pools = @[]
+      for i in 10 ..< 50:
+        record.pools.add(PoolCharge(name: "pool-number-" & $i, units: 1))
+      record.entries = @[LeaseEntry(kind: 1, bytes: repeat('a', 78))]
+      check record.entriesLeftOut == @[1'u16]
+      var file = createLeaseFile(path, 7, [record], slotCount = 2)
+      file.close()
+      let got = loadLeaseFile(path).records[0]
+      check got.pools == record.pools
+      check got.entries.len == 0
+      check (got.flags and (FlagEntries or FlagPoolsDropped)) == 0
+
+    test "what cannot be an entry is not written, nor a flag without a list":
+      let path = dir / "leases"
+      var record = sampleRecord(1)
+      # As a daemon that reloads a record and lost its entries hands it on.
+      record.flags = FlagEntries
+      record.entries = @[LeaseEntry(kind: 0, bytes: "zero"),
+        LeaseEntry(kind: 5, bytes: "")]
+      check record.entriesLeftOut == @[0'u16, 5'u16]
+      var twice = sampleRecord(2)
+      twice.entries = @[LeaseEntry(kind: 5, bytes: "first"),
+        LeaseEntry(kind: 5, bytes: "second")]
+      check twice.entriesLeftOut == @[5'u16]
+      var old = sampleRecord(3)
+      old.recordVersion = 1
+      old.entries = @[LeaseEntry(kind: 5, bytes: "first")]
+      check old.entriesLeftOut == @[5'u16]
+      var file = createLeaseFile(path, 7, [record, twice, old], slotCount = 4)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 3
+      check load.records[0].entries.len == 0 and load.records[0].flags == 0
+      check load.records[1].entries == @[twice.entries[0]]
+      check load.records[2].entries.len == 0 and load.records[2].flags == 0
+      for got in load.records: check got.entryProblem == ""
+
+    test "a list that cannot be right is not used, and the lease still counts":
+      let path = dir / "leases"
+      var file = createLeaseFile(path, 7, [sampleRecord(1)], slotCount = 2)
+      file.close()
+      let room = HeaderSize + SlotSize - readFile(path).variableEnd
+      let good = listed(9, "good")
+      for (name, list, problem) in [
+          ("no length", good & u16(4) & u16(0), "kind 4 has no valid length"),
+          ("past the slot", good & u16(4) & u16(room), "kind 4 has no valid"),
+          ("one byte past the slot", u16(4) & u16(room - 3) &
+            repeat('x', room - 4), "kind 4 has no valid length"),
+          ("cut before its length", listed(9, repeat('x', room - 6)) & u16(4),
+            "kind 4 has no valid length"),
+          ("a kind twice", good & listed(4, "a") & good,
+            "kind 9 is there twice"),
+          ("none at all", "", "holds none")]:
+        checkpoint name
+        path.rewriteEntries(list, FlagEntries)
+        let load = loadLeaseFile(path)
+        check load.verdict == lfvRead
+        check load.records.len == 1
+        if load.records.len == 1:
+          var got = load.records[0]
+          check got.entries.len == 0
+          check problem in got.entryProblem
+          got.entryProblem = ""
+          var want = sampleRecord(1)
+          want.recordVersion = LeaseRecordVersion
+          want.flags = FlagEntries
+          check got == want
+      # CONTROLS. The longest entry the slot holds is read, so the case one
+      # byte longer fails for its length; without the flag the same bytes
+      # are nobody's and are not looked at; and the checksum covers them.
+      path.rewriteEntries(listed(4, repeat('x', room - 4)), FlagEntries)
+      check loadLeaseFile(path).records[0].entryOf(4) ==
+        some(repeat('x', room - 4))
+      path.rewriteEntries(good & u16(4) & u16(0), 0)
+      check loadLeaseFile(path).records[0].entryProblem == ""
+      check loadLeaseFile(path).records[0].entries.len == 0
+      path.rewriteEntries(good, FlagEntries)
+      var bytes = readFile(path)
+      bytes[bytes.variableEnd + 5] = 'X'
+      writeFile(path, bytes)
+      check "checksum" in loadLeaseFile(path).reason
+
+    test "a machine id must fit the slots of the releases before entries":
+      # Such a release started on this file copies the record into 512 bytes.
+      var record = sampleRecord(1)
+      record.className = ""
+      record.machineId = repeat('m', 512 - 128 - 8)
+      check record.fitsRecord
+      record.machineId.add('m')
+      check not record.fitsRecord
 
     test "a file of another boot is discarded whatever its version":
       let path = dir / "leases"
