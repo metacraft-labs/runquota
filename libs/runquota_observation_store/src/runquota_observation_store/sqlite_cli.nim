@@ -21,9 +21,10 @@
 ##   a pooled connection in one transaction.
 ##
 ## The text encoders below remain for the first shape: text is written as
-## ``cast(x'..' as text)`` and read back as ``hex()``, integers and reals as
-## digits, and SQL ``NULL`` reads back as a single ``~``, so the column
-## separator is never ambiguous.
+## ``cast(x'..' as text)`` and read back as ``hex()``, integers as digits,
+## reals as their bits on an ``exactFloats`` read (`selectFloat`,
+## `decodeFloat`), and SQL ``NULL`` reads back as a single ``~``, so the
+## column separator is never ambiguous.
 
 import std/strutils
 
@@ -67,11 +68,13 @@ proc runSqlite*(dbPath, sql: string): SqliteOutcome {.gcsafe.} =
   else:
     toOutcome(runSqlScript(dbPath, sql))
 
-proc querySqlite*(dbPath, sql: string;
-                  params: openArray[SqlValue]): SqliteOutcome {.gcsafe.} =
+proc querySqlite*(dbPath, sql: string; params: openArray[SqlValue];
+                  exactFloats = false): SqliteOutcome {.gcsafe.} =
   ## One read whose ``?`` parameters are bound to ``params``, on a pooled
-  ## connection. For a read that carries a client's value.
-  toOutcome(queryBound(dbPath, sql, params))
+  ## connection. For a read that carries a client's value. With
+  ## ``exactFloats``, a column selected with `selectFloat` comes back as the
+  ## double's bits; decode it with `decodeFloat`.
+  toOutcome(queryBound(dbPath, sql, params, exactFloats))
 
 proc encodeText*(value: string): string =
   ## SQL literal for a text value, immune to quoting and to embedded
@@ -96,8 +99,27 @@ proc selectInt*(column: string): string =
     "' else cast(" & column & " as text) end"
 
 proc selectFloat*(column: string): string =
+  ## A REAL column for a read with ``exactFloats``, as a column of its own
+  ## (never inside ``||``): the value stays REAL, so the reader writes its
+  ## bits and `decodeFloat` returns the very double that was bound. Any
+  ## SQL that turns it into text (``printf``, ``||``, ``cast``) would use
+  ## SQLite's decimal rendering, whose last digit depends on the library
+  ## build.
   "case when " & column & " is null then '" & nullMarker &
-    "' else printf('%!.17g', " & column & ") end"
+    "' else " & column & " end"
+
+proc decodeFloat*(field: string): float64 =
+  ## The double a `selectFloat` column carried. A REAL value arrives as its
+  ## bits (`parseFloatBits`); an integer one (SQLite returns a REAL-affinity
+  ## column's value as REAL, so only an expression gives one) as its exact
+  ## decimal digits. Raises ``ValueError`` for anything else, the NULL
+  ## marker included.
+  if field.isFloatBitsText:
+    parseFloatBits(field)
+  elif field.len > 0 and field.allCharsInSet({'0' .. '9', '-'}):
+    float64(parseBiggestInt(field))
+  else:
+    raise newException(ValueError, "not a float field: " & field)
 
 proc decodeText*(field: string): string =
   if field == nullMarker or field.len == 0:

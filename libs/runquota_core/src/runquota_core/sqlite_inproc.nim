@@ -908,13 +908,53 @@ proc pooledConnectionCount*(path = ""): int =
 # Running statements
 # ---------------------------------------------------------------------------
 
-proc appendRow(stmt: Stmt; output: var string) =
+# EXACT FLOATS. ``sqlite3_column_text`` of a REAL value is SQLite's own
+# decimal rendering, and so is any REAL that SQL turns into text
+# (``printf``, ``||``, ``cast``). How exact that rendering is depends on the
+# library build: one whose floating-point formatting works in a 64-bit
+# ``long double`` (as an MSVC build does) gets the last digits of a 17-digit
+# rendering wrong, so a value read back as text and parsed can come back one
+# unit in the last place away from the value that was bound. A reader that
+# must get back the very double that was written asks for ``exactFloats``:
+# then a column whose value is REAL is written as `floatBitsText` of
+# ``sqlite3_column_double``, the 64 bits themselves, and no decimal
+# conversion happens anywhere between the bind and the read
+# (https://www.sqlite.org/c3ref/column_blob.html).
+
+const floatBitsMarker* = 'b'
+  ## The first character of a `floatBitsText` field. It cannot be confused
+  ## with an integer (digits or ``-``). A reader that also selects raw TEXT
+  ## must wrap it, as the observation store does (its text and blob fields
+  ## start with ``x``, its NULL marker is ``~``), because raw text may start
+  ## with anything.
+
+proc floatBitsText*(value: float64): string =
+  ## ``value`` as `floatBitsMarker` and its IEEE 754 bits, sixteen
+  ## upper-case hex digits. Exact for every double, NaN payloads and signed
+  ## zeros included.
+  floatBitsMarker & toHex(cast[uint64](value), 16)
+
+proc isFloatBitsText*(field: string): bool =
+  field.len == 17 and field[0] == floatBitsMarker and
+    field[1 .. ^1].allCharsInSet(HexDigits)
+
+proc parseFloatBits*(field: string): float64 =
+  ## The double `floatBitsText` wrote. Raises ``ValueError`` for any other
+  ## text.
+  if not field.isFloatBitsText:
+    raise newException(ValueError, "not a float-bits field: " & field)
+  cast[float64](fromHex[uint64](field[1 .. ^1]))
+
+proc appendRow(stmt: Stmt; output: var string; exactFloats: bool) =
   let columns = sqlColumnCount(stmt)
   for column in 0 ..< columns:
     if column > 0:
       output.add('|')
     let kind = sqlColumnType(stmt, column)
     if kind == SQLITE_NULL:
+      continue
+    if exactFloats and kind == SQLITE_FLOAT:
+      output.add(floatBitsText(sqlColumnDouble(stmt, column)))
       continue
     let data =
       if kind == SQLITE_BLOB: sqlColumnBlob(stmt, column)
@@ -927,11 +967,12 @@ proc appendRow(stmt: Stmt; output: var string) =
     copyMem(addr output[start], data, n)
   output.add('\n')
 
-proc stepAll(db: Db; stmt: Stmt; output: var string): SqlOutcome =
+proc stepAll(db: Db; stmt: Stmt; output: var string;
+             exactFloats = false): SqlOutcome =
   while true:
     let rc = sqlStep(stmt)
     if rc == SQLITE_ROW:
-      appendRow(stmt, output)
+      appendRow(stmt, output, exactFloats)
     elif rc == SQLITE_DONE:
       return SqlOutcome(ok: true)
     else:
@@ -1230,7 +1271,8 @@ proc runGuardedDeclaration*(path, before, guarded, after,
     result.output = output
 
 proc runOnLease(db: Db; statements: openArray[BoundStatement];
-                transaction: bool; output: var string): SqlOutcome =
+                transaction: bool; output: var string;
+                exactFloats = false): SqlOutcome =
   # ONE PREPARED STATEMENT PER DISTINCT TEXT IN THE CALL. A batch is mostly
   # many rows of the same few inserts; each is compiled once and then reset
   # and re-bound per row.
@@ -1275,7 +1317,7 @@ proc runOnLease(db: Db; statements: openArray[BoundStatement];
       discard sqlClearBindings(stmt)
     result = bindParams(db, stmt, statement.params)
     if result.ok:
-      result = stepAll(db, stmt, output)
+      result = stepAll(db, stmt, output, exactFloats)
     if not result.ok:
       rollbackIfOpen(db)
       return
@@ -1311,9 +1353,11 @@ proc runBoundEncoded*(path, encoded: string;
     return SqlOutcome(ok: false, error: "malformed bound statement bytes")
   runBound(path, statements, transaction)
 
-proc queryBound*(path, sql: string;
-                 params: openArray[SqlValue]): SqlOutcome {.gcsafe.} =
+proc queryBound*(path, sql: string; params: openArray[SqlValue];
+                 exactFloats = false): SqlOutcome {.gcsafe.} =
   ## One read with bound values on a pooled connection, rows in ``output``.
+  ## With ``exactFloats`` a REAL column value is written as its bits
+  ## (`floatBitsText`) rather than as SQLite's decimal text.
   {.cast(gcsafe).}:
     var lease: Lease
     result = acquireConnection(path, lease)
@@ -1321,7 +1365,7 @@ proc queryBound*(path, sql: string;
       return
     var output = ""
     result = runOnLease(lease.db, [BoundStatement(sql: sql, params: @params)],
-      transaction = false, output)
+      transaction = false, output, exactFloats)
     result.output = output
     releaseConnection(path, lease, reusable = true)
 

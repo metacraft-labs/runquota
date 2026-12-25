@@ -1022,7 +1022,8 @@ proc failedRead*(store: ObservationStore; failure: ReadFailure;
   StoreRead(ok: false, rows: @[], failure: failure, error: error)
 
 proc readRows*(store: ObservationStore; sql: string;
-               params: openArray[SqlValue] = []): StoreRead =
+               params: openArray[SqlValue] = [];
+               exactFloats = false): StoreRead =
   ## One read that SAYS WHETHER IT WORKED. A store that is not open answers
   ## ``rfNotOpen`` and counts nothing: that is a state, not a failure.
   if store.isNil or store.status notin {ssOpen}:
@@ -1030,8 +1031,8 @@ proc readRows*(store: ObservationStore; sql: string;
   inc store.readsAttempted
   # ONE STATEMENT READS ON A POOLED CONNECTION, as in ``query`` below.
   let outcome =
-    if params.len > 0 or sql.count(';') <= 1:
-      querySqlite(store.path, sql, params)
+    if params.len > 0 or sql.count(';') <= 1 or exactFloats:
+      querySqlite(store.path, sql, params, exactFloats)
     else: runSqlite(store.path, sql)
   if not outcome.ok:
     return store.failedRead(readFailureOf(outcome.error), outcome.error.strip())
@@ -1040,7 +1041,8 @@ proc readRows*(store: ObservationStore; sql: string;
     error: "")
 
 proc query(store: ObservationStore; sql: string;
-           params: openArray[SqlValue] = []): seq[seq[string]] =
+           params: openArray[SqlValue] = [];
+           exactFloats = false): seq[seq[string]] =
   ## The rows, or none when the read failed. A caller that must tell the
   ## two apart uses ``readRows``; the failure is counted either way.
   if store.isNil or store.status notin {ssOpen}:
@@ -1050,7 +1052,7 @@ proc query(store: ObservationStore; sql: string;
   # reads through them once per dirty key. A multi-statement script (a
   # caller's own ``begin; ...; commit``) runs as a script, on a connection
   # of its own.
-  store.readRows(sql, params).rows
+  store.readRows(sql, params, exactFloats).rows
 
 proc readHosts*(store: ObservationStore): seq[HostRow] =
   let sql = "select " & selectText("host_id") & " || '|' || " &
@@ -1270,6 +1272,13 @@ proc readMemoryProfiles*(store: ObservationStore): seq[CpuProfileRow] =
       samples: decodeU16Hex(row[3]), source: decodeText(row[4])))
 
 proc readAmbientSamples*(store: ObservationStore): seq[AmbientSampleRow] =
+  ## Every ambient sample, its REAL figures EXACTLY as written: they are
+  ## selected as columns of their own and read as their bits
+  ## (`selectFloat`, ``exactFloats``), so ``self_cpu_pct`` comes back as the
+  ## sum the daemon bound, on every platform and every SQLite build. Two
+  ## limits SQLite sets, not this reader: a ``-0.0`` reads back as ``0.0``
+  ## (SQLite stores a whole REAL as an integer), and a NaN cannot be stored
+  ## (SQLite writes it as NULL, which these NOT NULL columns refuse).
   let sql = "select " & [
     selectText("host_id"), selectInt("sampled_at_unix_millis"),
     selectFloat("cpu_busy_pct"), selectInt("mem_available_bytes"),
@@ -1277,20 +1286,20 @@ proc readAmbientSamples*(store: ObservationStore): seq[AmbientSampleRow] =
     selectFloat("load_avg_1m"), selectFloat("self_cpu_pct"),
     selectInt("self_rss_bytes"), selectFloat("foreign_cpu_pct"),
     selectInt("foreign_rss_bytes"), selectText("hardware_id")
-  ].join(" || '|' || ") &
+  ].join(", ") &
     " from ambient_samples order by host_id, sampled_at_unix_millis;"
-  for row in store.query(sql):
+  for row in store.query(sql, exactFloats = true):
     result.add(AmbientSampleRow(
       hostId: decodeText(row[0]),
       sampledAtUnixMillis: parseBiggestInt(row[1]),
-      cpuBusyPct: parseFloat(row[2]),
+      cpuBusyPct: decodeFloat(row[2]),
       memAvailableBytes: parseBiggestInt(row[3]),
-      swapInRate: parseFloat(row[4]),
-      ioQueueDepth: parseFloat(row[5]),
-      loadAvg1m: parseFloat(row[6]),
-      selfCpuPct: parseFloat(row[7]),
+      swapInRate: decodeFloat(row[4]),
+      ioQueueDepth: decodeFloat(row[5]),
+      loadAvg1m: decodeFloat(row[6]),
+      selfCpuPct: decodeFloat(row[7]),
       selfRssBytes: parseBiggestInt(row[8]),
-      foreignCpuPct: parseFloat(row[9]),
+      foreignCpuPct: decodeFloat(row[9]),
       foreignRssBytes: parseBiggestInt(row[10]),
       hardwareId: decodeOptText(row[11])))
 
