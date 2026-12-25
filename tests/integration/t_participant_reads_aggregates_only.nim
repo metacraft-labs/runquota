@@ -618,13 +618,16 @@ else:
         let bDir = rv / "b"
         let adminDir = rv / "admin"
         let sleepTool = quoteShell(fixtureTools["sleep"])
-        # `--cpu-pressure-file <path>`, written where the daemon's build user
-        # can read it. Made world-readable explicitly: the write follows this
-        # process's umask, and under 077 that uid would read the signal as
-        # unavailable rather than as zero pressure.
+        # `--cpu-pressure-file <path>` and `--load-file <path>`, written where
+        # the daemon's build user can read them. ALL of it is passed on:
+        # without the second pair a busy host's own load holds every lease.
+        # Made world-readable explicitly: the write follows this process's
+        # umask, and under 077 that uid would read the signals as unavailable
+        # rather than as zero.
         let pressureArgs = pinnedCpuPressureArgs(root)
-        setFilePermissions(pressureArgs[1],
-          {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
+        for i in countup(1, pressureArgs.high, 2):
+          setFilePermissions(pressureArgs[i],
+            {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
 
         # D: the daemon, and the ADMINISTRATOR'S queries, run as the same
         # build user, so the admin control is the daemon's own uid.
@@ -642,8 +645,7 @@ else:
             # Capture is off by default; the rows under test are captured.
           " --measurement capture=on" &
           " --host-identity-file " & rv & "/state/host-id" &
-          " " & quoteShell(pressureArgs[0]) & " " &
-          quoteShell(pressureArgs[1]) &
+          " " & quoteShellCommand(pressureArgs) &
           " > " & rv & "/daemon.log 2>&1 &",
           "pid=$!",
           "export RUNQUOTA_SOCKET=" & quoteShell(socketPath),

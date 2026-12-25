@@ -536,13 +536,16 @@ else:
         let auditError = rv / "audit-error"
         let sqlite = fixtureTools["sqlite3"]
         require sqlite.len > 0
-        # `--cpu-pressure-file <path>`, written where the second uid can
-        # read it. Made world-readable explicitly: the write follows this
-        # process's umask, and under 077 the second uid would read the
-        # signal as unavailable rather than as zero pressure.
+        # `--cpu-pressure-file <path>` and `--load-file <path>`, written where
+        # the second uid can read them. ALL of it is passed on: without the
+        # second pair a busy host's own load holds every lease. Made
+        # world-readable explicitly: the write follows this process's umask,
+        # and under 077 the second uid would read the signals as unavailable
+        # rather than as zero.
         let pressureArgs = pinnedCpuPressureArgs(root)
-        setFilePermissions(pressureArgs[1],
-          {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
+        for i in countup(1, pressureArgs.high, 2):
+          setFilePermissions(pressureArgs[i],
+            {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
 
         # PATH is set explicitly: a Nix builder gets `PATH=/path-not-set`,
         # and the observation store shells out to `sqlite3`.
@@ -563,7 +566,7 @@ else:
               # test does not lean on the default); this test reads it back.
             " --measurement capture=on" &
             " --host-identity-file " & rv & "/state/host-id" &
-            " " & pressureArgs[0] & " " & quoteShell(pressureArgs[1]) &
+            " " & quoteShellCommand(pressureArgs) &
             " > " & rv & "/daemon.log 2>&1 &",
           "pid=$!",
           # READINESS IS REPORTED FROM INSIDE, and it has to be. The

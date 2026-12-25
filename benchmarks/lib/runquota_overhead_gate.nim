@@ -1000,7 +1000,9 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
     # in every pass that judges an io-heavy request, at the cost of reading
     # `/proc/pressure/io`, and a busy shared disk cannot hold that arm's
     # actions and pass for overhead.
-    args.add(["--io-pressure-file", pinned[^1]])
+    # `pinned` is two pairs, the pressure file first and the load file second.
+    doAssert pinned[0] == "--cpu-pressure-file"
+    args.add(["--io-pressure-file", pinned[1]])
     args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own

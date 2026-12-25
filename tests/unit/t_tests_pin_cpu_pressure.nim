@@ -34,6 +34,11 @@
 ##     itself scanned); AND a load pin: `pinnedCpuPressureArgs`,
 ##     `writeZeroLoad`, `--load-file`, a fixture's `daemonArgs(` or a
 ##     `benchmarks/lib/` launcher;
+##   * a file that takes `pinnedCpuPressureArgs(...)` into a name and uses it
+##     by index must also pass on the whole (`name`) or the second pair
+##     (`name[2]`): the first pair pins the CPU pressure, the second the load.
+##     Textual like the rest: it does not follow the value into another name,
+##     and any other use of the same name in the file satisfies it;
 ##   * a file that BUILDS an in-process daemon from the default
 ##     configuration -- naming both `defaultDaemonConfig(` and `initDaemon(`
 ##     -- must also name `cpuPressureFile` and `loadFile`. The defaults are
@@ -145,6 +150,37 @@ proc unpinnedReason(text: string): string =
       return "builds an in-process daemon without setting `loadFile`"
   ""
 
+proc partialPinReason(text: string): string =
+  ## Why a source passes on only a part of `pinnedCpuPressureArgs`, or "".
+  proc usedWhole(line, name: string): bool =
+    ## Whether `line` has the identifier `name` without an index behind it.
+    var at = line.find(name)
+    while at >= 0:
+      let after = at + name.len
+      if (at == 0 or line[at - 1] notin IdentChars) and
+          (after == line.len or line[after] notin IdentChars + {'['}):
+        return true
+      at = line.find(name, after)
+    false
+  const Call = " = pinnedCpuPressureArgs("
+  let lines = codeLines(text)
+  for line in lines:
+    let at = line.find(Call)
+    if at < 0:
+      continue
+    let name = line[0 ..< at].strip().split(' ')[^1]
+    if name.len == 0 or not lines.namesAny([name & "["]) or
+        lines.namesAny([name & "[2]"]):
+      continue
+    var whole = false
+    for other in lines:
+      if other != line and other.usedWhole(name):
+        whole = true
+    if not whole:
+      return "passes on only a part of `" & name &
+        "`, so its daemon reads the host's real load"
+  ""
+
 proc isLauncher(text: string): bool =
   let lines = codeLines(text)
   lines.namesAny(LaunchMarkers) or lines.namesAll(InProcessMarkers)
@@ -214,6 +250,22 @@ suite "tests pin the daemon's CPU pressure and load inputs":
     check unpinnedReason(viaBenchmark).len == 0
     check unpinnedReason("import std/os\necho 1\n").len == 0
 
+  test "the classifier flags a pin passed on in part":
+    let taken = "  let args = pinnedCpuPressureArgs(root)\n"
+    let first = "  run(daemon & \" \" & args[0] & \" \" & quoteShell(args[1]))\n"
+    check "part of `args`" in partialPinReason(taken & first)
+    check "part of `args`" in partialPinReason(taken &
+      "  run(daemon & quoteShellCommand(args[0 .. 1]))\n")
+    check partialPinReason(taken & first &
+      "  run(args[2] & \" \" & quoteShell(args[3]))\n").len == 0
+    check partialPinReason(taken & "  run(quoteShellCommand(args))\n").len == 0
+    # One value by index beside the whole is not a part passed on.
+    check partialPinReason(taken & "  all.add(args)\n  file(args[1])\n").len == 0
+    # A longer name that contains it is not the whole.
+    check partialPinReason(taken & first & "  run(moreargs)\n").len > 0
+    # The same index of another name is not this rule's.
+    check partialPinReason("  let args = other(root)\n" & first).len == 0
+
   test "every test and benchmark that starts a daemon pins its CPU pressure and load":
     let root = repoRoot()
     let sources = scannedSources(root)
@@ -228,6 +280,9 @@ suite "tests pin the daemon's CPU pressure and load inputs":
       let reason = unpinnedReason(text)
       if reason.len > 0:
         offenders.add(relPath & ": " & reason)
+      let partial = partialPinReason(text)
+      if partial.len > 0:
+        offenders.add(relPath & ": " & partial)
     # A walk that found nothing would pass every file; the suite starts a
     # daemon from well over this many files.
     doAssert launchers >= 40,
