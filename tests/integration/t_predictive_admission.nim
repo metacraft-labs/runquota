@@ -56,6 +56,14 @@
 ##    capture off in the daemon (nothing is learned at all), the second job
 ##    waits for the first to end and nothing is reclaimed. Mutation:
 ##    predicting an unshaped lease at 0, or at anything below its charge.
+## 7. The memory a reclaimed grant is judged on is what the command's whole
+##    tree used, not what its root had waited for (Linux, own cgroup leaf).
+##    A command whose child holds 512 MiB is trained by three runs whose
+##    root is killed by SIGTERM while the child holds it. In a tail with CPU
+##    free but only 472 MiB left, that command is not admitted; when a
+##    holder releases its memory, it is, reclaimed. Mutation: not raising
+##    the completion's peak from the leaf -- the command is then charged its
+##    128 MiB reservation and starts in the tail.
 ##
 ## WHY THE PRESSURE AND THE HOST'S BUSY SHARE ARE FILES. The daemon reads
 ## CPU pressure from a file of `/proc/pressure/cpu`'s format,
@@ -150,6 +158,22 @@ when defined(linux) or defined(macosx):
       for i in 0 ..< 50_000:
         x = x * 6364136223846793005'u64 + 1442695040888963407'u64
     writeWhole(output, $started & " " & $monoNs() & " " & $(x and 1) & "\n")
+
+  proc holdMemory(mib, holdMillis: int; marker: string) =
+    ## Hold `mib` MiB, every page written, for `holdMillis`, and write
+    ## `marker` once they are held.
+    var held = newSeq[byte](mib * 1024 * 1024)
+    var i = 0
+    while i < held.len:
+      held[i] = 1
+      i += 4096
+    writeWhole(marker, "held\n")
+    sleep(holdMillis)
+    # Read after the sleep, so the pages stay needed until here.
+    quit(if held[held.len - 4096] == 1: 0 else: 3)
+
+  if paramCount() == 4 and paramStr(1) == "--hold-memory":
+    holdMemory(parseInt(paramStr(2)), parseInt(paramStr(3)), paramStr(4))
 
   if paramCount() >= 3 and paramStr(1) == "--spin":
     spin(parseFloat(paramStr(2)), paramStr(3))
@@ -313,10 +337,11 @@ when defined(linux) or defined(macosx):
     result["RUNQUOTA_MEASUREMENT"] =
       if profiles: "profiles=on" else: "profiles=off"
 
-  proc startJob(env: StringTableRef; script: string): Process =
+  proc startJob(env: StringTableRef; script: string; key = ""): Process =
+    ## `key` is the stats key to run under; `jobKey` when empty.
     startProcess(cliPath(), env = env, args = ["run", "--width", "3:3",
-      "--stats-key", jobKey, "--", "/bin/sh", "-c", script],
-      options = {poStdErrToStdOut})
+      "--stats-key", (if key.len > 0: key else: jobKey), "--", "/bin/sh",
+      "-c", script], options = {poStdErrToStdOut})
 
   proc finish(job: Process): (int, string) =
     let text = job.outputStream.readAll()
@@ -648,6 +673,114 @@ when defined(linux) or defined(macosx):
       check reclaimedGranted(socket) == 1
       check peak <= memoryBudget
       holderSession.closeSession()
+
+    test "a reclaimed grant is judged on the memory of the command's whole tree":
+      when defined(linux):
+        const
+          HeavyKey = "heavy-job"
+          HeavyMiB = 512'u64
+          memoryBudget = 1100'u64 * MiB
+          HolderMiB = 500'u64
+            ## Beside the first job's 128 MiB this leaves 472 MiB: too
+            ## little for the heavy command's tree, and enough for the
+            ## 128 MiB `runquota run` reserves for a command it knows
+            ## nothing of.
+        let root = scratchDir("rqtailtree")
+        defer: removeDir(root)
+        var cgroupReason = ""
+        let cgroupRoot = delegatedMemoryTestRoot(cgroupReason)
+        defer:
+          let problem = removeTestRoot(cgroupRoot)
+          check problem == ""
+        if cgroupRoot.len == 0:
+          echo "SKIPPED: " & cgroupReason
+          skip()
+        else:
+          let socket = root / "ep" / "d.sock"
+          let daemon = startDaemon(root, socket, predictive = true,
+            cpuMilli = 5000 + ProfileSlackMilli, memoryBytes = memoryBudget)
+          defer: stopOwned(daemon)
+          prerequisite awaitSocket(daemon, socket),
+            daemon.startupContext("the daemon did not bind " & socket)
+          prerequisite awaitCapture(socket), "capture never came on"
+          let env = clientEnv(socket)
+          env[CgroupRootEnvVar] = cgroupRoot
+          train(socket, root, env, 4.0, 8.0)
+          # THREE RUNS OF THE HEAVY COMMAND, each with its root killed while
+          # the child holds the memory, so the root reaped nothing.
+          for i in 1 .. 3:
+            let marker = root / ("held" & $i)
+            let pidFile = root / ("root" & $i)
+            let run = startJob(env, "echo $$ > " & quoteShell(pidFile) &
+              "; " & quoteShell(self) & " --hold-memory " & $HeavyMiB &
+              " 5000 " & quoteShell(marker) & " & wait", HeavyKey)
+            var held = false
+            for _ in 0 ..< 2000:
+              if fileExists(marker):
+                held = true
+                break
+              sleep(10)
+            prerequisite held, "the heavy command never held its memory"
+            check posix.kill(Pid(parseInt(readFile(pidFile).strip())),
+              SIGTERM) == 0
+            let (code, text) = run.finish()
+            checkpoint text
+            check code == 128 + int(SIGTERM)
+          var learned = 0'u64
+          for entry in inspect(socket, "estimates")["estimates"]:
+            if entry["command_stats_id"].getStr == HeavyKey:
+              checkpoint $entry
+              learned = uint64(entry["conservative_memory_bytes"].getBiggestInt)
+          echo "learned for the heavy command: ", learned div MiB, " MiB"
+          check learned >= HeavyMiB * MiB
+          # The holder takes 1 CPU and memory, as in the case above.
+          putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+          putEnv("RUNQUOTA_SOCKET", socket)
+          var holderClient = connectDefault()
+          defer: holderClient.close()
+          var holderSession = holderClient.registerSession("memory-holder",
+            "0.1.0")
+          var holder = holderSession.requestLease(resourceRequest("hold",
+            milliCpu(1000), bytes(HolderMiB * MiB)))
+          prerequisite holder.active, "the holder was not granted"
+          holder.markStarting()
+          holder.markRunning(childProcessId = uint64(getCurrentProcessId()))
+          let light = startJob(env, jobScript(root / "a", 4.0, 8.0))
+          for _ in 0 ..< 600:
+            if timesOf(root / "a").started: break
+            sleep(10)
+          prerequisite timesOf(root / "a").started, "the first job never started"
+          let heavy = startJob(env, jobScript(root / "b", 1.0, 1.0), HeavyKey)
+          # Three seconds into the tail: the CPU is predicted free there
+          # (5 CPUs + the slack - the holder's 1 - the tail's 1 = 3).
+          let firstStart = timesOf(root / "a").startNs
+          while monoNs() < firstStart + 7_000_000_000'i64:
+            sleep(100)
+          check not timesOf(root / "b").started
+          check reclaimedGranted(socket) == 0
+          # CONTROL: with the holder's memory free, the same request is
+          # admitted in the same tail, so CPU was never what held it.
+          holder.release()
+          for _ in 0 ..< 150:
+            if timesOf(root / "b").started: break
+            sleep(20)
+          if not timesOf(root / "b").started:
+            checkpoint "status: " &
+              $inspect(socket, "status")["admission_prediction"]
+            checkpoint "leases: " & $inspect(socket, "leases")
+          let (codeA, textA) = light.finish()
+          let (codeB, textB) = heavy.finish()
+          checkpoint textA & textB
+          check codeA == 0 and codeB == 0
+          let first = timesOf(root / "a")
+          let second = timesOf(root / "b")
+          check second.startNs < first.endNs
+          checkNice(second.nice, nicedBy(ReclaimedNiceIncrement))
+          check reclaimedGranted(socket) == 1
+          holderSession.closeSession()
+      else:
+        skipBecause("only a cgroup leaf counts the processes a killed root " &
+          "never reaped, and macOS has none")
 
     test "several reclaimed grants together never exceed the predicted free CPU":
       let root = scratchDir("rqtailmany")
