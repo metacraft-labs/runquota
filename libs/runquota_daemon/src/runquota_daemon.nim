@@ -4924,11 +4924,16 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
     ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
 
 # ---------------------------------------------------------------------------
-# Sizing answers: at most `MaxConcurrentSizingAnswers` at once, off the lock
+# Store answers off the lock: at most `StoreAnswerSlots[kind]` of each kind
+# at once, A LIMIT PER KIND
 #
-# A sizing answer reads and replays outside `sharedDaemon.lock`
-# (`handleSizingQuery`), so N clients could otherwise hold N bounded but
-# large reads in memory at once. A third waits HERE, on its own condition
+# A sizing answer reads and replays, and a stats answer reads and folds,
+# outside `sharedDaemon.lock` (`handleSizingQuery`, `handleStatsQuery`), so
+# N clients could otherwise hold N bounded but large reads in memory at
+# once. Each kind has slots of its own, so neither waits for the other: a
+# sizing answer can take minutes on a loaded host, and a stats query that
+# waited behind two of them would pass its client's reply timeout. At most
+# 2 + 1 answers read the store at once. One more of a kind waits HERE, on its own condition
 # variable, before it has taken the daemon lock, before the writer or
 # sampler locks (its drain is done), before any read transaction, and
 # before its snapshot, so the snapshot is not stale from the wait. All it
@@ -4938,41 +4943,48 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
 # limits is measured.
 # ---------------------------------------------------------------------------
 
-const MaxConcurrentSizingAnswers = 2
+type StoreAnswerKind = enum
+  sakSizing, sakStats
+
+const StoreAnswerSlots: array[StoreAnswerKind, int] = [2, 1]
+  ## Sizing 2, stats 1.
 
 var
-  sizingSlotLock: Lock
-  sizingSlotFree: Cond
-  sizingSlotsTaken: int
-    ## Guarded by `sizingSlotLock`.
-  sizingAnswersRunning: Atomic[int]
-    ## `sizing_answers_running`: answers holding a slot now.
-  sizingAnswersWaited: Atomic[int64]
-    ## `sizing_answers_waited`: answers that found every slot taken.
+  storeSlotLock: Lock
+  storeSlotFree: array[StoreAnswerKind, Cond]
+  storeSlotsTaken: array[StoreAnswerKind, int]
+    ## Guarded by `storeSlotLock`.
+  storeAnswersRunning: array[StoreAnswerKind, Atomic[int]]
+    ## `sizing_answers_running`, `stats_answers_running`: answers of that
+    ## kind holding a slot now.
+  storeAnswersWaited: array[StoreAnswerKind, Atomic[int64]]
+    ## `sizing_answers_waited`, `stats_answers_waited`: answers of that kind
+    ## that found every slot taken.
 
-initLock(sizingSlotLock)
-initCond(sizingSlotFree)
+initLock(storeSlotLock)
+for kind in StoreAnswerKind:
+  initCond(storeSlotFree[kind])
 
-proc takeSizingSlot() =
-  acquire(sizingSlotLock)
+proc takeStoreSlot(kind: StoreAnswerKind) =
+  acquire(storeSlotLock)
   try:
-    if sizingSlotsTaken >= MaxConcurrentSizingAnswers:
-      discard sizingAnswersWaited.fetchAdd(1)
-      while sizingSlotsTaken >= MaxConcurrentSizingAnswers:
-        wait(sizingSlotFree, sizingSlotLock)
-    inc sizingSlotsTaken
-    discard sizingAnswersRunning.fetchAdd(1)
+    if storeSlotsTaken[kind] >= StoreAnswerSlots[kind]:
+      discard storeAnswersWaited[kind].fetchAdd(1)
+      while storeSlotsTaken[kind] >= StoreAnswerSlots[kind]:
+        wait(storeSlotFree[kind], storeSlotLock)
+    inc storeSlotsTaken[kind]
+    discard storeAnswersRunning[kind].fetchAdd(1)
   finally:
-    release(sizingSlotLock)
+    release(storeSlotLock)
 
-proc releaseSizingSlot() =
-  acquire(sizingSlotLock)
+proc releaseStoreSlot(kind: StoreAnswerKind) =
+  acquire(storeSlotLock)
   try:
-    dec sizingSlotsTaken
-    discard sizingAnswersRunning.fetchSub(1)
-    signal(sizingSlotFree)
+    dec storeSlotsTaken[kind]
+    discard storeAnswersRunning[kind].fetchSub(1)
+    signal(storeSlotFree[kind])
   finally:
-    release(sizingSlotLock)
+    release(storeSlotLock)
 
 proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
@@ -5026,10 +5038,13 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # unobservable for the simplest of reasons: it killed the daemon, so
     # there was nothing left to ask.
     "\"connections_failed\":" & $daemon.connectionsFailed & "," &
-    # SIZING ANSWERS OFF THE LOCK: how many hold a slot now (at most
-    # `MaxConcurrentSizingAnswers`), and how many ever waited for one.
-    "\"sizing_answers_running\":" & $sizingAnswersRunning.load & "," &
-    "\"sizing_answers_waited\":" & $sizingAnswersWaited.load & "," &
+    # STORE ANSWERS OFF THE LOCK, per kind: how many hold a slot now (at most
+    # `StoreAnswerSlots` of that kind), and how many ever waited for one.
+    "\"sizing_answers_running\":" & $storeAnswersRunning[sakSizing].load &
+      "," &
+    "\"sizing_answers_waited\":" & $storeAnswersWaited[sakSizing].load & "," &
+    "\"stats_answers_running\":" & $storeAnswersRunning[sakStats].load & "," &
+    "\"stats_answers_waited\":" & $storeAnswersWaited[sakStats].load & "," &
     # OWNERS. `owner_records` counts `users` upserts queued -- one per
     # principal first seen, one per rename -- `owner_records_written` and
     # `owner_records_lost` what became of them (kept out of `queued` and
@@ -5334,19 +5349,45 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   ## `handleSizingQuery`, off the lock, with the same two procs.
   answerSizing(daemon.sizingSnapshot(), context, msg, refusal, notReady)
 
-proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
+proc lastErrorOrEmpty(store: ObservationStore): string =
+  if store.isNil: "" else: store.lastError
+
+type StatsSnapshot = object
+  ## What a stats answer needs from the daemon, copied under the lock, so the
+  ## read and the fold can run without it (`handleStatsQuery`).
+  store: ObservationStore
+    ## A handle of its own (`declarationHandle`): the store is
+    ## path-addressed, so it reads the same file from another thread.
+  captureOn: bool
+  hostId: string
+  hardwareId: Option[string]
+
+proc statsSnapshot(daemon: RunQuotaDaemon): StatsSnapshot =
+  result.store = daemon.observationStore.declarationHandle()
+  if not result.store.isNil:
+    # What the daemon already knows of the extension registry, so an
+    # extension-rows answer reads the registry no more often than under the
+    # lock (`extension_registry_reads`).
+    result.store.knownExtensions =
+      daemon.observationStore.knownExtensions
+  result.captureOn = daemon.observationCaptureEnabled()
+  result.hostId = daemon.observationHostId
+  result.hardwareId =
+    if daemon.observationHardwareId.len > 0:
+      some(daemon.observationHardwareId)
+    else:
+      none(string)
+
+proc answerStats(snap: StatsSnapshot; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
-  ## Answers one query over the recorded rows.
+  ## Answers one query over the recorded rows, from a snapshot: it touches
+  ## no daemon state, so it runs outside the daemon lock.
   ##
   ## THE DEFAULT PROFILE SPAN IS THIS HOST'S CURRENT PROFILE, and a wider
   ## one is honoured but never merged: the store layer returns one
   ## distribution per profile and nothing here folds them together.
   let span = request.span.toStore
-  let hardwareId =
-    if daemon.observationHardwareId.len > 0:
-      some(daemon.observationHardwareId)
-    else:
-      none(string)
+  let hardwareId = snap.hardwareId
   # A query must see what the daemon has already recorded. The observation
   # queue is drained in the background, so without a drain a `repro stats`
   # immediately after a build would report the build's own executions as
@@ -5362,7 +5403,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     spanApplied: span.toWire,
     ownerUidPresent: false,
     ownerUid: 0'u64,
-    captureEnabled: daemon.observationCaptureEnabled(),
+    captureEnabled: snap.captureOn,
     distributions: @[],
     executions: @[],
     rankings: @[],
@@ -5379,8 +5420,8 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     # exactly the machines that have the most -- a CI server where a dozen
     # accounts build the same tree. `estimateFor` takes no uid at all, so
     # this cannot be got wrong by passing one.
-    let answer = daemon.observationStore.estimateFor(
-      request.statsKey, span, daemon.observationHostId, hardwareId)
+    let answer = snap.store.estimateFor(
+      request.statsKey, span, snap.hostId, hardwareId)
     result.scopeApplied = statsScopeWireHost
     result.ownerUidPresent = false
     result.knowledge = answer.knowledge.toWire
@@ -5415,7 +5456,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       scope: scope.toStore,
       ownerUid: owner,
       span: span,
-      hostId: daemon.observationHostId,
+      hostId: snap.hostId,
       hardwareId: hardwareId,
       limit: int(request.limit))
     if scope == statsScopeWireOwner and owner.isSome:
@@ -5435,9 +5476,9 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       # cell as text would make every `jq` comparison a string comparison,
       # silently.
       let columns = exportColumns()
-      for cells in daemon.observationStore.queryExport(query):
+      for cells in snap.store.queryExport(query):
         result.extensionRows.add(ExtensionRowWire(
-          hostId: daemon.observationHostId,
+          hostId: snap.hostId,
           executionId: "",
           statsKey: request.statsKey,
           profile: ProfileIdentityWire(),
@@ -5459,14 +5500,14 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
         columns.add(name)
       # A RUN-KEYED EXTENSION'S ROWS are scoped by their run's owner and
       # carry `run_id` and `row_index` first (`queryRunExtensionRows`).
-      let known = daemon.observationStore.knownExtensionRegistryEntry(
+      let known = snap.store.knownExtensionRegistryEntry(
         request.extensionId)
       let rows =
         if known.isSome and known.get.isRunKeyed:
-          daemon.observationStore.queryRunExtensionRows(query,
+          snap.store.queryRunExtensionRows(query,
             request.extensionId, columns)
         else:
-          daemon.observationStore.queryExtensionRows(query,
+          snap.store.queryExtensionRows(query,
             request.extensionId, columns)
       for entry in rows:
         result.extensionRows.add(ExtensionRowWire(
@@ -5482,7 +5523,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       if result.extensionRows.len > 0:
         result.knowledge = statsKnowledgeWireKnown
     elif request.subject == statsSubjectExecutions:
-      for entry in daemon.observationStore.queryExecutions(query):
+      for entry in snap.store.queryExecutions(query):
         result.executions.add(ExecutionSummaryWire(
           executionId: entry.executionId,
           statsKey: entry.statsKey,
@@ -5498,7 +5539,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       if result.executions.len > 0:
         result.knowledge = statsKnowledgeWireKnown
     else:
-      for entry in daemon.observationStore.queryRanking(query):
+      for entry in snap.store.queryRanking(query):
         result.rankings.add(KeyRankingWire(
           statsKey: entry.statsKey,
           profile: entry.profile.toWire,
@@ -5511,6 +5552,37 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       result.diagnostic = diagnostic(diagDenied,
         "the transport did not report peer credentials",
         "a uid-scoped query is answered empty rather than widened")
+
+proc foldStatsHandle(daemon: var RunQuotaDaemon; snap: StatsSnapshot;
+                     lastErrorBefore: string) =
+  ## WHAT THE ANSWER'S OWN HANDLE LEARNED GOES BACK TO THE DAEMON'S STORE,
+  ## under the lock, as a declaration's does (`declareClientExtension`): its
+  ## registry reads, the registry entries it read (the higher version wins),
+  ## a new error, and a status that fell from `open` while the daemon's
+  ## store still says `open`. Under the lock the answer used the daemon's
+  ## own handle, so none of this was lost; off it, nothing else carries it.
+  let handle = snap.store
+  let store = daemon.observationStore
+  if handle.isNil or store.isNil:
+    return
+  store.registryReads += handle.registryReads
+  for id, row in handle.knownExtensions:
+    if not store.knownExtensions.hasKey(id) or
+        store.knownExtensions[id].schemaVersion < row.schemaVersion:
+      store.rememberExtension(row)
+  if handle.lastError.len > 0 and handle.lastError != lastErrorBefore:
+    store.lastError = handle.lastError
+  if snap.captureOn and handle.status != ssOpen and store.status == ssOpen:
+    store.status = handle.status
+    store.report = handle.report
+
+proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
+                 request: StatsQueryMessage): StatsResponseMessage =
+  ## The same answer for a caller that already owns the daemon.
+  let snap = daemon.statsSnapshot()
+  let lastErrorBefore = snap.store.lastErrorOrEmpty()
+  result = answerStats(snap, context, request)
+  daemon.foldStatsHandle(snap, lastErrorBefore)
 
 proc inspectionJson(daemon: var RunQuotaDaemon;
     request: InspectionRequestMessage; viewer: Viewer): string =
@@ -12536,7 +12608,7 @@ proc handleSizingQuery(connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "invalid QuerySizing payload"))
     return
-  takeSizingSlot()
+  takeStoreSlot(sakSizing)
   try:
     var snap: SizingSnapshot
     acquire(sharedDaemon.lock)
@@ -12558,7 +12630,40 @@ proc handleSizingQuery(connection: var LocalConnection;
     connection.sendResponse(rqSizingAnswer, frame.header.requestId,
       encodeSizingAnswer(SizingAnswerMessage(json: json)))
   finally:
-    releaseSizingSlot()
+    releaseStoreSlot(sakSizing)
+
+proc handleStatsQuery(connection: var LocalConnection;
+                      context: ConnectionContext; frame: RqspFrame) =
+  ## `StatsQuery` on the connection worker, OUTSIDE THE DAEMON LOCK, as
+  ## `handleSizingQuery`: the read and the fold are bounded only by the
+  ## request's own limit, and under the lock no lease could be granted,
+  ## released or recorded meanwhile. Only the snapshot is taken under it
+  ## (`statsSnapshot`). It has its own slot (`StoreAnswerSlots`). The writer
+  ## was drained before this frame was decoded (`drainBeforeAnswering`).
+  var msg: StatsQueryMessage
+  if not decodeStatsQuery(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid StatsQuery payload"))
+    return
+  takeStoreSlot(sakStats)
+  try:
+    var snap: StatsSnapshot
+    acquire(sharedDaemon.lock)
+    try:
+      snap = sharedDaemon.daemon.statsSnapshot()
+    finally:
+      release(sharedDaemon.lock)
+    let lastErrorBefore = snap.store.lastErrorOrEmpty()
+    let answer = answerStats(snap, context, msg)
+    acquire(sharedDaemon.lock)
+    try:
+      sharedDaemon.daemon.foldStatsHandle(snap, lastErrorBefore)
+    finally:
+      release(sharedDaemon.lock)
+    connection.sendResponse(rqStatsResponse, frame.header.requestId,
+      encodeStatsResponse(answer))
+  finally:
+    releaseStoreSlot(sakStats)
 
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
@@ -12650,6 +12755,10 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           # OUTSIDE THE LOCK: a sizing answer reads and replays up to its
           # bounds, which nothing else on the host may wait behind.
           handleSizingQuery(localConnection, context, frame)
+          continue
+        if frame.header.messageKind == rqStatsQuery:
+          # OUTSIDE THE LOCK, for the same reason, with a slot of its own.
+          handleStatsQuery(localConnection, context, frame)
           continue
         if frame.header.messageKind == rqRecordBenchmark:
           handleRecordBenchmark(localConnection, context, frame)
