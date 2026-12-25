@@ -184,12 +184,19 @@ block:
   discard d[].tryPromoteQueued()
   doAssert d[].startVirtualMachine(id, uint64(getCurrentProcessId()),
     vmLinkVsock, TestCid) == ""
+# Filling every slot takes two descriptors a link plus some: raise the soft
+# open-file limit to what is needed, up to the hard limit. A host whose hard
+# limit is below that cannot run this test, and that is a FAILURE, not a skip.
 var limit: RLimit
 doAssert getrlimit(RLIMIT_NOFILE, limit) == 0
-if int(limit.rlim_cur) < Slots * 2 + 64:
-  echo "[SKIPPED] t_vm_link_handshake_deadline: open-file limit " &
-    $limit.rlim_cur & " is below " & $(Slots * 2 + 64)
-  quit(0)
+let needed = Slots * 2 + 64
+if int(limit.rlim_cur) < needed:
+  if int(limit.rlim_max) < needed:
+    echo "[FAILED] t_vm_link_handshake_deadline: the hard open-file limit " &
+      $limit.rlim_max & " is below the " & $needed & " this test needs"
+    quit(1)
+  limit.rlim_cur = typeof(limit.rlim_cur)(needed)
+  doAssert setrlimit(RLIMIT_NOFILE, limit) == 0
 let path = root / "l.sock"
 vmLinkAccept = testAccept
 vmLinkHandshakeMillis = DeadlineMillis
