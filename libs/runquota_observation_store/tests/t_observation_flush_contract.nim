@@ -17,7 +17,7 @@
 ## was then computed over a row that had not committed, and the wrong figure
 ## was PERMANENT rather than late: `waitForPublished` returns on the first
 ## `stlHit`, the key is consumed by the drain that published it, and nothing
-## re-dirties it, so the 10 s budget cannot rescue it. `statsAnswer` has the
+## re-dirties it, so the 10 s budget cannot rescue it. A stats answer has the
 ## same exposure on the READ path, where the caller is a client that has just
 ## asked a question and would be told its own execution never happened.
 ##

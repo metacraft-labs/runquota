@@ -19,8 +19,8 @@
 ##
 ## WHICH DOOR, EXACTLY. Not the enqueues: `openObservationRun` and its
 ## siblings all return early on `observationCaptureEnabled`. It is the
-## ungated read side -- `statsAnswer`'s unconditional
-## `flushObservationWriter`, and the status JSON's unconditional
+## ungated read side -- the unconditional `flushObservationWriter` before a
+## stats answer (`drainBeforeAnswering`), and the status JSON's unconditional
 ## `observationWriterFlushes` / `observationsWritten` / `observationsDropped`
 ## / `observationWriteFailures` -- plus, for the sampler,
 ## `setAmbientLiveLeaseCount` on every lease add and release and

@@ -4777,7 +4777,7 @@ proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool =
 # WHAT DID NOT CHANGE IS THE NUMBER. The thread flushes before it queries,
 # so the aggregate it publishes still includes the run that dirtied the
 # key, and it publishes exactly what `estimateFor` answers -- the same call
-# `statsAnswer` makes, over the same rows, for the same profile. Only WHEN
+# `answerStats` makes, over the same rows, for the same profile. Only WHEN
 # a figure appears moved; WHAT appears is byte-identical, which is what
 # `t_stats_table_cache_control` measures and what keeps the table a cache
 # rather than a second source of truth.
@@ -5758,14 +5758,6 @@ proc foldStatsHandle(daemon: var RunQuotaDaemon; snap: StatsSnapshot;
                      lastErrorBefore: string) =
   daemon.foldAnswerHandle(snap.store, snap.captureOn, lastErrorBefore)
 
-proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
-                 request: StatsQueryMessage): StatsResponseMessage =
-  ## The same answer for a caller that already owns the daemon.
-  let snap = daemon.statsSnapshot()
-  let lastErrorBefore = snap.store.lastErrorOrEmpty()
-  result = answerStats(snap, context, request)
-  daemon.foldStatsHandle(snap, lastErrorBefore)
-
 proc inspectionJson(daemon: var RunQuotaDaemon;
     request: InspectionRequestMessage; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`): another owner's
@@ -6269,7 +6261,7 @@ proc aggregatePayload(storePath, statsKey, hostId: string;
                       hardwareId: Option[string]): PublishedEstimate =
   ## THE PUBLISHED FIGURE IS THE ONE THE SOCKET ANSWERS WITH, deliberately
   ## and to the byte: the ``sampleCount`` and ``peakRssBytesMax`` that
-  ## ``estimateFor`` (the call ``statsAnswer`` makes for
+  ## ``estimateFor`` (the call ``answerStats`` makes for
   ## ``statsSubjectDistribution``) computes over the same rows, for the same
   ## profile. That equality is what makes the table a CACHE — a miss costs a
   ## round trip and changes no number — and it is what
@@ -11576,25 +11568,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     else:
       connection.sendError(frame.header.requestId, refusal)
   of rqStatsQuery:
-    # THE READ PATH, OVER THE SOCKET. Request/response with a variable-size
-    # result, which is why it is here and not on the observation ring: the
-    # ring is a one-way MPSC write path of the opposite shape, and the one
-    # read with a latency budget (the admission estimate) is served from
-    # the published aggregate table instead.
-    var msg: StatsQueryMessage
-    if not decodeStatsQuery(frame.payload, msg):
-      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
-          "invalid StatsQuery payload"))
-      return
-    let refusal = daemon.statsRefusal(context, msg)
-    if refusal.isSome:
-      connection.sendError(frame.header.requestId, refusal.get)
-      return
-    connection.sendResponse(
-      rqStatsResponse,
-      frame.header.requestId,
-      encodeStatsResponse(daemon.statsAnswer(context, msg))
-    )
+    # NEVER ANSWERED HERE. The shared frame loop sends every StatsQuery to
+    # `handleStatsQuery`, off the daemon lock, before it takes the lock for
+    # this proc: a stats answer reads the store, and every client's
+    # admission would wait behind it here
+    # (t_stats_answer_does_not_hold_admission). A frame that reaches this
+    # arm was misrouted, and is told so rather than answered under the lock.
+    connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+      "a stats query reached the daemon's locked handler; it is answered " &
+      "off the lock only"))
   of rqExpectGrowth:
     var change: GrowthChange
     if daemon.planGrowth(connection, context, frame, change):

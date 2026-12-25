@@ -47,7 +47,7 @@
 ##     own rows come back `other_owner` and this fails.
 ## S1. B's `stats export --all-users --json` says `scope_applied` `owner-uid`
 ##     and `owner_uid` B. Mutation: drop the `peerIsHostAdministrator` check
-##     in `statsAnswer` (scope stays `request.scope`) -- it says `host`.
+##     in `answerStats` (scope stays `request.scope`) -- it says `host`.
 ## S2. Every row in it is B's and none is A's key, and the raw text never
 ##     names A's key. Same mutation as S1: A's row comes back to B.
 ## S3. B's own finished row IS in it, with its figures (`duration_millis`,
@@ -127,7 +127,7 @@
 ##
 ## NOT COVERED HERE: the `executions` and `extension rows` stats subjects
 ## have no CLI verb (`runquota stats` offers capture, top and export), and
-## this file asserts only through the shipped CLI. They share `statsAnswer`'s
+## this file asserts only through the shipped CLI. They share `answerStats`'s
 ## downgrade with `export`, which S1-S4 guard.
 ##
 ## NO MOCKS: a real `runquotad` with capture on, the shipped `runquota` CLI,
