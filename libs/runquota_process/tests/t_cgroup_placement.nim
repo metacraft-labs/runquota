@@ -29,6 +29,9 @@
 ##   domain controller for its own children, EBUSY), both still start the child,
 ##   report why it is not placed, and give it the fallback nice. Mutation:
 ##   not applying `placementFallbackNice` when the child is not placed.
+##   With the placement required (`requirePlacement`) both end the child
+##   with `PlacementRequiredExitCode` before it executes anything.
+##   Mutation: the child's check removed (the command runs unplaced).
 ## * Placement, where this user has a delegated cgroup v2 subtree: the
 ##   forked child writes itself into its leaf before it executes, and
 ##   `close` removes the leaf and the group directory once empty. Mutation:
@@ -70,6 +73,20 @@ when defined(linux):
     let completion = child.waitForCompletion()
     child.close()
     info.cgroupPath & "|" & info.cgroupProblem & "|" & completion.stdout.strip()
+
+  proc launchRequired(target: CgroupTarget): (string, string, string, int) =
+    ## As `launchAndReport`, with the placement required
+    ## (`CommandSpec.requirePlacement`): the leaf, the problem, what the
+    ## child printed and its exit status.
+    var spec = commandSpec([getAppFilename(), "--report"])
+    spec.cgroup = target
+    spec.requirePlacement = true
+    var child = launchProcess(spec)
+    let info = child.info
+    let completion = child.waitForCompletion()
+    child.close()
+    (info.cgroupPath, info.cgroupProblem, completion.stdout.strip(),
+      completion.exitCode)
 
   if paramCount() >= 1 and paramStr(1) == "--report":
     # The child: its nice value and its cgroup.
@@ -422,6 +439,22 @@ when defined(linux):
       checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
       check not dirExists(root.parentDir)
 
+    test "a required placement that cannot be had: nothing is executed":
+      # As above, with `requirePlacement`: the child ends before it executes
+      # the command, with `PlacementRequiredExitCode`, and the problem is
+      # reported as before. Mutation: the child's check removed (the
+      # command runs unplaced and prints its report).
+      let root = "/sys/fs/cgroup/runquota-test-absent-" & $getCurrentProcessId() &
+        "/required"
+      let target = targetFor(CgroupRoot(state: crsExplicit, path: root), "g",
+        sessionPriorityNormal, reclaimed = false)
+      let (leaf, problem, output, status) = launchRequired(target)
+      check leaf == ""
+      check "cannot create cgroup" in problem
+      check output == ""
+      check status == PlacementRequiredExitCode
+      check not dirExists(root.parentDir)
+
     test "no target: the fallback nice alone":
       # The nice IS this case's subject: where the clamp hides it, skip.
       if not niceRoomFrom(launcherNice):
@@ -509,6 +542,18 @@ when defined(linux):
         check parts[2].splitWhitespace()[1] !=
           target.leafPath[CgroupMountPoint.len .. ^1]
         # The failed attempt's empty directories were taken away.
+        check cgroupDirsBelow(testRoot).len == 0
+        # Required, the same refusal runs nothing (the fork path's join).
+        check prepareTarget(target, problem)
+        writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
+        writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
+        putEnv(MemoryCapStageEnvVar, "controller")
+        let (leaf, why, output, status) = launchRequired(target)
+        delEnv(MemoryCapStageEnvVar)
+        check leaf == ""
+        check "the child could not join " & target.leafPath in why
+        check output == ""
+        check status == PlacementRequiredExitCode
         check cgroupDirsBelow(testRoot).len == 0
 
     if testRoot.len > 0:

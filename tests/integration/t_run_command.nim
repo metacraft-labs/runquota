@@ -138,6 +138,10 @@ when defined(posix):
     for key, value in env: result[key] = value
     for (key, value) in pairs: result[key] = value
 
+  proc noLeases(): bool =
+    ## The file's daemon holds no lease.
+    runq(baseEnv, ["leases", "--json"]).output.strip() == "{\"leases\":[]}"
+
   proc writeScript(path, body: string) =
     writeFile(path, "#!/bin/sh\n" & body)
     setFilePermissions(path, {fpUserRead, fpUserWrite, fpUserExec})
@@ -687,8 +691,80 @@ when defined(posix):
         "touch '" & marker & "'"])
       checkpoint result.output
       check result.code == 0
-      check "--cap not enforced: " in result.output
+      check "warning: --cap not enforced: " in result.output
       check "RUNQUOTA_CGROUP_ROOT=off" in result.output
+      check "the width is booked, but the command's tree is not held to it" in
+        result.output
+      check "Set RUNQUOTA_STRICT=1 to refuse instead." in result.output
+      check fileExists(marker)
+      check noLeases()
+
+    # --cap UNDER RUNQUOTA_STRICT (`capNotEnforced`), one case per place in
+    # `run_command`: refused before the command starts (its marker is never
+    # made), exit 1, the lease given back (none is left), the reason and the
+    # way out named. With a working cgroup nothing changes: that is
+    # `t_priority_enforcement` and the systemd-unit proof of this change.
+
+    test "STRICT, --cap with no cgroup target: refused, no lease left":
+      # Mutation: the check before the launch removed (the command runs).
+      let marker = root / "cap-strict-ran"
+      let env = withVars(baseEnv, [("RUNQUOTA_CGROUP_ROOT", "off"),
+        ("RUNQUOTA_STRICT", "1")])
+      let result = runq(env, ["run", "--cap", "--", "sh", "-c",
+        "touch '" & marker & "'"])
+      checkpoint result.output
+      check result.code == StrictRefusalExitCode
+      check "RUNQUOTA_STRICT is set and --cap cannot be enforced: " in
+        result.output
+      check "RUNQUOTA_CGROUP_ROOT=off" in result.output
+      check "; not running the command. " in result.output
+      check "run without --cap" in result.output
+      check not fileExists(marker)
+      check noLeases()
+
+    test "STRICT, --cap inside a jobserver bridge's tree: refused":
+      # Mutation: the refusal inside the bridge removed (the command runs
+      # at the bridge's tokens).
+      let marker = root / "cap-bridge-ran"
+      let env = withVars(baseEnv, [("RUNQUOTA_STRICT", "1")])
+      let result = runq(env, ["jobserver", "--width", "2", "--", cliPath(),
+        "run", "--cap", "--", "sh", "-c", "touch '" & marker & "'"])
+      checkpoint result.output
+      check result.code == StrictRefusalExitCode
+      check "RUNQUOTA_STRICT is set and --cap cannot be enforced: the " &
+        "command runs inside a jobserver bridge's tree" in result.output
+      check "Run it outside the bridge, or without --cap." in result.output
+      check not fileExists(marker)
+      check noLeases()
+
+    test "--cap inside a jobserver bridge's tree, not STRICT: runs, warned":
+      let marker = root / "cap-bridge-warned"
+      let result = runq(baseEnv, ["jobserver", "--width", "2", "--",
+        cliPath(), "run", "--cap", "--", "sh", "-c", "touch '" & marker & "'"])
+      checkpoint result.output
+      check result.code == 0
+      check "warning: --cap not enforced: the command runs inside a " &
+        "jobserver bridge's tree" in result.output
+      check fileExists(marker)
+      check noLeases()
+
+    test "--cap with no daemon: STRICT refuses, else runs and says so":
+      # STRICT has refused before the --cap line (`unleasedFallback`).
+      # Mutation: the --cap line with no daemon removed (the second case).
+      let absent = withVars(baseEnv, [("RUNQUOTA_SOCKET",
+        root / "no-daemon.sock")])
+      let marker = root / "cap-nodaemon-ran"
+      let strict = runq(withVars(absent, [("RUNQUOTA_STRICT", "1")]),
+        ["run", "--cap", "--", "sh", "-c", "touch '" & marker & "'"])
+      checkpoint strict.output
+      check strict.code == StrictRefusalExitCode
+      check "not running the command" in strict.output
+      check not fileExists(marker)
+      let plain = runq(absent, ["run", "--cap", "--", "sh", "-c",
+        "touch '" & marker & "'"])
+      checkpoint plain.output
+      check plain.code == 0
+      check "--cap not enforced: no daemon answered" in plain.output
       check fileExists(marker)
 
     test "bad arguments exit 2":

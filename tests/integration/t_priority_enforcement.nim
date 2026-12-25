@@ -627,7 +627,7 @@ when defined(linux):
         check "gap: cgroup placement off: turned off by RUNQUOTA_CGROUP_ROOT=off" in offText
         let (capCode, capText) = cli(offEnv, ["run", "--cap", "--", "true"])
         check capCode == 0
-        check "runquota run: --cap not enforced: " in capText
+        check "runquota run: warning: --cap not enforced: " in capText
       # The other operating systems, from the same builder.
       let mac = enforcementRecordFor("macos")
       var macGaps: seq[string]

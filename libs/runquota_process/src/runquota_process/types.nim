@@ -5,6 +5,11 @@ import runquota_process/memory_cap_watch
 
 export cpu_profile, cgroup_placement, memory_cap, memory_cap_watch
 
+const
+  PlacementRequiredExitCode* = 125
+    ## The status of a child that ended unplaced, before executing anything,
+    ## because its launch required the placement (`requirePlacement`).
+
 type
   LibraryInfo* = object
     name*: string
@@ -88,6 +93,13 @@ type
       ## `cgroup.procs`), so its whole tree runs there. The launch prepares
       ## the directories itself, again if another launcher removed them
       ## meanwhile. Empty: not placed. Ignored elsewhere.
+    requirePlacement*: bool
+      ## Linux: a child that is not in its cgroup when the placement is
+      ## settled ends with `PlacementRequiredExitCode` before it executes
+      ## anything, instead of running unplaced at `placementFallbackNice`.
+      ## For a launcher that must not run the command without the leaf
+      ## (`runquota run --cap` under `RUNQUOTA_STRICT`); the launcher sees
+      ## the empty `LaunchResult.cgroupPath` and refuses. Off by default.
     placementFallbackNice*: int
       ## Added to the child's nice value INSTEAD of the cgroup when the child
       ## was not placed (no target, or the placement failed): the weaker

@@ -2525,6 +2525,10 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       if spec.stdio == captureStdio:
         discard close(stdoutPipe[0])
         discard close(stderrPipe[0])
+      if spec.requirePlacement and not inCgroup:
+        # The launcher asked for the leaf or nothing: the command is never
+        # executed outside it (`CommandSpec.requirePlacement`).
+        childExit(PlacementRequiredExitCode)
       if spec.createProcessGroup and setpgid(0, 0) != 0:
         childExit(126)
       # A child that is not in its cgroup takes the weaker stand-in for the

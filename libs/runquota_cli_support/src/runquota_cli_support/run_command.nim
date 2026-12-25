@@ -47,7 +47,9 @@
 ##   the child's exit status when it ran;
 ##   128 + N when the child was killed by signal N (as `acquire` reports);
 ##   2   bad arguments;
-##   1   the daemon refused or lost the lease, so the command never ran;
+##   1   the daemon refused or lost the lease, so the command never ran; or,
+##       with `RUNQUOTA_STRICT`, no lease could be had or `--cap` could not
+##       be enforced, and the command was not started;
 ##   127 the command could not be started.
 ## A daemon lost after the command was reported running changes none of
 ## this: the command runs to its end, its status is the exit status, and the
@@ -74,9 +76,15 @@
 ## rate cap at the granted width instead. Where neither can be done (Linux
 ## placement off or unavailable, macOS, or inside a parent lease's tree)
 ## the command still runs, at the nice fallback, and an unenforced `--cap`
-## is reported on stderr: refusing would make `--cap` unusable in a command
-## line shared across operating systems, and the gap is in the capability
-## record.
+## is reported on stderr in one warning line: refusing by default would make
+## `--cap` unusable in a command line shared across operating systems, and
+## the gap is in the capability record. With `RUNQUOTA_STRICT` set it is
+## refused instead, before the command starts and with the lease given back
+## (exit 1, `StrictRefusalExitCode`): inside a jobserver bridge's tree, with
+## no cgroup target, and when the child could not join its leaf
+## (`capNotEnforced`). With no daemon, strict mode has already refused.
+## macOS has no hard CPU cap at all: there `--cap` is said as a platform
+## limit and the command runs, under `RUNQUOTA_STRICT` too.
 ##
 ## LANE. `--lane NAME` puts the step in session group NAME, its lane: a
 ## group named for a line of work, whose priority agents set. It is
@@ -542,6 +550,52 @@ proc printMemoryCapReport*(report: string) =
     stderr.write(report)
     flushFile(stderr)
 
+proc capNotEnforced(why, effect, wayOut: string): bool =
+  ## A `--cap` this run cannot enforce, said before the command starts.
+  ## With `RUNQUOTA_STRICT` set it is a REFUSAL: one line naming the reason
+  ## and the way out, and true, upon which the caller gives back what it
+  ## holds and exits `StrictRefusalExitCode` without starting the command.
+  ## Without it, a warning that `effect` (the width is booked) while the
+  ## tree is not held to it, and false: the command runs.
+  if strictRequested():
+    stderr.writeLine("runquota run: " & StrictEnvVar & " is set and --cap " &
+      "cannot be enforced: " & why & "; not running the command. " & wayOut)
+    return true
+  stderr.writeLine("runquota run: warning: --cap not enforced: " & why &
+    "; " & effect & ". " & wayOut & " Set " & StrictEnvVar &
+    "=1 to refuse instead.")
+  false
+
+proc capWayOut(): string =
+  ## How to get a `--cap` that is enforced, where this host's placement
+  ## gave none.
+  when not defined(posix):
+    "Run without --cap."
+  else:
+    if parentLeaseFromEnvironment().isSome:
+      "The tree is a parent lease's, placed by its own launcher: cap the " &
+        "outer run, or run this one without --cap."
+    else:
+      # The path to set is the one a launch would use itself: runquota.slice
+      # in this user's manager (`defaultRootFor`).
+      var own = ""
+      try:
+        own = parseOwnCgroup(readFile("/proc/self/cgroup"))
+      except IOError, OSError:
+        discard
+      let slice = defaultRootFor(own, int(posix.geteuid()))
+      if slice.len > 0:
+        "Start the caller with -p Delegate=yes (systemd-run) and set " &
+          CgroupRootEnvVar & "=" & slice & ", or run without --cap."
+      else:
+        # Not inside its user manager's subtree (an ssh session's scope, a
+        # system service): only a user unit can be delegated to it.
+        let uid = $int(posix.geteuid())
+        "Start it as a user unit, systemd-run --user -p Delegate=yes, " &
+          "with " & CgroupRootEnvVar & "=" & CgroupMountPoint &
+          "/user.slice/user-" & uid & ".slice/user@" & uid &
+          ".service/runquota.slice, or run without --cap."
+
 proc chooseAdapter(options: RunOptions): int =
   case options.adapter
   of "none": -1
@@ -558,10 +612,13 @@ when defined(posix):
     ## command no adapter bounds gets width 1 here, and takes the bridge's
     ## tokens itself.
     if options.cap:
-      # The tree is the bridge's; a leaf of its own would move it out.
-      stderr.writeLine("runquota run: --cap not enforced: the command " &
-        "runs inside a jobserver bridge's tree, at the width of the " &
-        "bridge's tokens it took")
+      # The tree is the bridge's; a leaf of its own would move it out. Said
+      # before any token is taken, so a refusal holds nothing to give back.
+      if capNotEnforced("the command runs inside a jobserver bridge's tree",
+          "it runs at the width of the bridge's tokens it takes, and the " &
+            "bridge's tree is not held to that width",
+          "Run it outside the bridge, or without --cap."):
+        return StrictRefusalExitCode
     if options.verbose and options.expectedMemoryBytes > 0'u64:
       # NOTHING TO SIZE: the bridge's lease already holds the memory its
       # tree uses, and the report is a fixed reporting-only sub-lease.
@@ -948,6 +1005,26 @@ proc runRun*(args: seq[string];
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
         "; " & capMode.reason else: ""))
 
+  # A --cap THIS LAUNCH CANNOT ENFORCE (`capNotEnforced`). With no cgroup
+  # target the launch could not hold the tree to the width, and under
+  # RUNQUOTA_STRICT that is refused here, the lease given back as it was
+  # granted, before anything starts. With a target, the strict launch is
+  # told the placement is required (`requirePlacement`): a child that could
+  # not join its leaf ends before it executes the command, and is refused
+  # below. Windows enforces `--cap` through the Job Object's CPU rate.
+  var requirePlacement = false
+  when not defined(windows) and not defined(macosx):
+    if options.cap and strictRequested():
+      if not placement.target.placed:
+        discard capNotEnforced(placement.placementNote(LaunchResult(
+            fallbackNice: placement.fallbackNice,
+            qosTier: placement.qosTier)),
+          "", capWayOut())
+        lease.release()
+        session.closeSession()
+        return StrictRefusalExitCode
+      requirePlacement = true
+
   var code = 0
   var ran = false
   when defined(posix):
@@ -977,6 +1054,7 @@ proc runRun*(args: seq[string];
           # cap on the tree (the same quantity `slots` rounds up from).
           spec.cpuRateCapMilli = uint32(lease.resources.cpu.value)
       spec.applyPlacement(placement)
+      spec.requirePlacement = requirePlacement
       spec.applyMemoryCap(memoryCap)
       child = launchProcess(spec)
     except CatchableError as failure:
@@ -988,13 +1066,34 @@ proc runRun*(args: seq[string];
       return 127
     when defined(posix):
       childStarted(int(child.info.processId))
-    when not defined(windows):
+    when defined(macosx):
+      # A PLATFORM LIMIT, NOT A REFUSAL: macOS has no hard CPU cap for a
+      # process tree, so `--cap` is said and the command runs, also under
+      # RUNQUOTA_STRICT. The memory cap is this launcher's own there
+      # (`memory_cap`), and one it cannot enforce is said loudly below.
+      if options.cap:
+        stderr.writeLine("runquota run: --cap not enforced: " &
+          placement.placementNote(child.info) & "; a platform limit: the " &
+          "width is booked, the tree is not held to it, and the command " &
+          "runs also under " & StrictEnvVar)
+    elif not defined(windows):
       # (Windows enforces `--cap` through the Job Object's CPU rate above.)
       if options.cap and child.info.cgroupPath.len == 0:
         # Said as the command starts, never silently: the user asked for a
-        # cap this host cannot give.
-        stderr.writeLine("runquota run: --cap not enforced: " &
-          placement.placementNote(child.info))
+        # cap this host cannot give. Under RUNQUOTA_STRICT the placement was
+        # required, so the child ended without executing the command: the
+        # run is refused like a launch that failed.
+        if capNotEnforced(placement.placementNote(child.info),
+            "the width is booked, but the command's tree is not held to it",
+            capWayOut()):
+          discard child.waitForCompletion()
+          when defined(posix):
+            childEnded()
+          child.close()
+          lease.finish(outcome = launchFailed())
+          lease.release()
+          session.closeSession()
+          return StrictRefusalExitCode
     if options.verbose:
       stderr.writeLine("runquota run: " & placement.placementNote(child.info))
     # A cap that applies but that the platform did not enforce is said as
