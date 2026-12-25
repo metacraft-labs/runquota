@@ -584,11 +584,14 @@ proc memoryControllerProblem(root: CgroupRoot): string =
   ## its own or, before it exists, its parent's (`probeMemory`).
   when defined(linux):
     if root.holder.len > 0:
+      let path = root.holder / "cgroup.controllers"
       var listed = ""
       try:
-        listed = readFile(root.holder / "cgroup.controllers")
+        listed = readFile(path)
       except IOError, OSError:
-        discard
+        return "the memory controller cannot be checked in " & root.holder &
+          ": its cgroup.controllers could not be read (" &
+          getCurrentExceptionMsg() & ")"
       if "memory" notin listed.splitWhitespace():
         return "the memory controller is not available in " & root.holder &
           " (missing from its cgroup.controllers)"

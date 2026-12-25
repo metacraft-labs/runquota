@@ -21,6 +21,13 @@ type
     started*: bool
       ## `VirtualMachineStarted` arrived: the lease watches the VM process.
     processId*: uint64
+      ## The VM's process as last ACCEPTED (`VirtualMachineStarted`).
+    unreportedProcessId*: uint64
+      ## A process of this VM whose report the daemon REFUSED (0: none since
+      ## the last accepted one). Its holder keeps the lease and watches that
+      ## process itself; `processId` may name one that has exited.
+    unreportedProblem*: string
+      ## Why that report was refused.
     restarts*: uint64
       ## How many times the VM was restarted in place (a new hypervisor
       ## process reported for the same registration).
@@ -83,6 +90,12 @@ proc virtualMachineJson*(row: VirtualMachineRow; nowMillis: int64;
     ",\"charged_cpu_milli\":" & $chargedMilli &
     ",\"started\":" & $row.started &
     ",\"process_id\":" & $row.processId &
+    # ONLY WHEN THERE IS ONE: no null and no empty object, so a reader that
+      # compares the row exactly sees no change while nothing was refused.
+    (if row.unreportedProcessId == 0'u64: ""
+      else: ",\"unreported_process\":{\"process_id\":" &
+        $row.unreportedProcessId & ",\"problem\":" &
+        jsonEscape(row.unreportedProblem) & "}") &
     ",\"restarts\":" & $row.restarts &
     ",\"link_kind\":" & jsonEscape(
       case row.linkKind

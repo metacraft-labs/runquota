@@ -1935,8 +1935,12 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
   # A VM's row, as its kind-2 entry, written from the row: the row is its
   # only source (`rechargeRecord` takes the entry it read out of
-  # `fileEntries`).
-  if daemon.virtualMachines.hasKey(lease.id.value):
+  # `fileEntries`). ONLY ONCE THE VM HAS STARTED: before that the lease's
+  # child is its holder, not a VM's process, and a restored row would name
+  # the holder as the VM. A lease whose VM never started comes back as a
+  # plain lease at its recorded charge.
+  if daemon.virtualMachines.hasKey(lease.id.value) and
+      daemon.virtualMachines[lease.id.value].started:
     let bytes = encodeVmEntry(daemon.virtualMachines[lease.id.value])
     if bytes.len > 0:
       result.entries.add(LeaseEntry(kind: EntryVirtualMachine, bytes: bytes))
@@ -2146,8 +2150,11 @@ proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
   ## `vmEntryProblem` says why. The entry never changes the charge, in either
   ## direction. It binds when it decodes, its shape IS the record's CPU
   ## charge (a VM's record charges its full shape), the record names the
-  ## VM's process, and no VM restored before it has its CID, or its name
-  ## under the same owner. The binding uses no lease or run id: a reload
+  ## VM's process and that process still runs (the same process: its start
+  ## stamp), and no VM restored before it has its CID, or its name under
+  ## the same owner. `startLeaseFile` restores the latest-started process
+  ## first, so of two records that claim one CID or name, the VM that
+  ## started last binds. The binding uses no lease or run id: a reload
   ## gives new ones.
   let bytes = record.entryOf(EntryVirtualMachine)
   if bytes.isNone: return
@@ -2161,6 +2168,21 @@ proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
     return
   if record.childPid == 0'u64:
     row.vmEntryProblem = "the record names no VM process"
+    return
+  # THE VM'S PROCESS MUST STILL RUN, as the same process (its start stamp).
+  # A record whose VM is gone -- the older of two records one restart in
+  # place can leave -- binds nothing, so it cannot take the CID or the name
+  # from the VM that runs.
+  case childVerdict(record.childPid, record.childStartStamp)
+  of cvAlive:
+    discard
+  of cvPidReused:
+    row.vmEntryProblem = "the VM's process " & $record.childPid &
+      " was replaced by another process of that id"
+    return
+  else:
+    row.vmEntryProblem = "the VM's process " & $record.childPid &
+      " is gone"
     return
   let owner = ownerKeyOf(row.peer)
   for other in daemon.virtualMachines.values:
@@ -2243,14 +2265,25 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     var newIdOf = initTable[uint64, uint64]()
     var loaded: seq[(LeaseRow, LeaseRecord)] = @[]
     for record in load.records:
-      var row = daemon.rechargeRecord(record, load.previousRunId)
-      # The VM's row, from the entry `rechargeRecord` took out of the
-      # carried ones; this run's record writes it again from the row.
-      daemon.restoreVirtualMachine(row, record)
+      let row = daemon.rechargeRecord(record, load.previousRunId)
       # A duplicated id names its FIRST copy (`subLeaseTreeTops`).
       if not newIdOf.hasKey(record.leaseId):
         newIdOf[record.leaseId] = row.id.value
       loaded.add((row, record))
+    # THE VMs' ROWS, from the entries `rechargeRecord` took out of the
+    # carried ones; this run's records write them again from the rows. THE
+    # LATEST-STARTED PROCESS FIRST: of two records that claim one CID, or
+    # one name under one owner (a crash between the two writes of a restart
+    # in place leaves both), the VM that started last is the one that runs,
+    # and binds; a tie keeps the file's order.
+    var byStart: seq[(uint64, int)] = @[]
+    for index, (_, record) in loaded:
+      byStart.add((record.childStartStamp, index))
+    byStart.sort(proc (a, b: (uint64, int)): int =
+      result = cmp(b[0], a[0])
+      if result == 0: result = cmp(a[1], b[1]))
+    for (_, index) in byStart:
+      daemon.restoreVirtualMachine(loaded[index][0], loaded[index][1])
     # A BROKEN TREE IS CUT AT ITS TOP. A record whose chain never reaches a
     # host record (a missing parent, a self-parent, a cycle) cannot say what
     # it belonged to, and loaded as a sub-lease it would charge nothing
@@ -9856,9 +9889,43 @@ proc vmLinkStillAttached*(daemon: RunQuotaDaemon; linkId,
   daemon.virtualMachines.hasKey(leaseId) and
     daemon.virtualMachines[leaseId].linkId == linkId
 
+proc virtualMachineNameTaken(daemon: RunQuotaDaemon; owner: string;
+                             name: string): string =
+  ## Why `owner` cannot register a VM named `name`, or "": a VM of that
+  ## name is already registered by that owner. A VM a restarted daemon
+  ## restored from the lease file counts, until its lease ends.
+  for row in daemon.virtualMachines.values:
+    if row.ownerKey == owner and row.name == name:
+      return "a virtual machine named '" & name &
+        "' is already registered by this user (lease " & $row.leaseId & ")"
+  ""
+
+proc acceptVirtualMachineStart(daemon: var RunQuotaDaemon; id: uint64;
+                               processId: uint64; linkKind: VmLinkKind;
+                               vsockCid: uint32): string
+
 proc startVirtualMachine*(daemon: var RunQuotaDaemon; id: uint64;
                           processId: uint64; linkKind: VmLinkKind;
                           vsockCid: uint32): string =
+  ## `VirtualMachineStarted` for the registration lease `id`
+  ## (`acceptVirtualMachineStart`). A REFUSED REPORT IS KEPT ON THE ROW:
+  ## its holder keeps the lease and watches the process it reported, so
+  ## status names that process and why it was refused (`unreported_process`)
+  ## beside the last one accepted, which may have exited. An accepted
+  ## report clears it.
+  result = daemon.acceptVirtualMachineStart(id, processId, linkKind,
+    vsockCid)
+  if daemon.virtualMachines.hasKey(id):
+    if result.len == 0:
+      daemon.virtualMachines[id].unreportedProcessId = 0'u64
+      daemon.virtualMachines[id].unreportedProblem = ""
+    elif processId != 0'u64:
+      daemon.virtualMachines[id].unreportedProcessId = processId
+      daemon.virtualMachines[id].unreportedProblem = result
+
+proc acceptVirtualMachineStart(daemon: var RunQuotaDaemon; id: uint64;
+                               processId: uint64; linkKind: VmLinkKind;
+                               vsockCid: uint32): string =
   ## `VirtualMachineStarted` for the registration lease `id`, whose session
   ## the caller has checked: the VM runs as host process `processId`, and
   ## its guest daemon links from `vsockCid`. "" when accepted, else why not.
@@ -11638,13 +11705,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var rejection = rejectInvalid
     var refusal = virtualMachineNameProblem(msg.name)
     if refusal.len == 0:
-      for row in daemon.virtualMachines.values:
-        if row.ownerKey == owner and row.name == msg.name:
-          rejection = rejectRefused
-          refusal = "a virtual machine named '" & msg.name &
-            "' is already registered by this user (lease " & $row.leaseId &
-            ")"
-          break
+      refusal = daemon.virtualMachineNameTaken(owner, msg.name)
+      if refusal.len > 0:
+        rejection = rejectRefused
     if refusal.len == 0:
       var reason = ""
       if not daemon.possible(resources, owner, reason,

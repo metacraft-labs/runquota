@@ -15,7 +15,7 @@
 ## that the case ends. NO MOCKS: the real daemon state machine, the real
 ## lease file and the real admission check.
 
-import std/[os, osproc, strutils, tables, unittest]
+import std/[options, os, osproc, strutils, tables, unittest]
 
 import runquota_core
 import runquota_protocol
@@ -24,6 +24,7 @@ import runquota_daemon/host_config
 import runquota_ipc
 import runquota_persistence/crash_recovery
 import runquota_daemon/vm_records
+import runquota_daemon/child_identity
 import runquota_daemon/host_administrator
 
 const
@@ -118,18 +119,25 @@ proc vmEntries(daemon: RunQuotaDaemon; leaseId: uint64): int =
   for entry in daemon.leaseRecordOf(daemon.leases[leaseId]).entries:
     if entry.kind == EntryVirtualMachine: inc result
 
-proc startVm(daemon: var RunQuotaDaemon; name: string; cid: uint32): uint64 =
-  ## A VM registered under `name`, started with this process and `cid`.
+proc registerVm(daemon: var RunQuotaDaemon; name: string): uint64 =
+  ## A VM registered under `name` and granted, not started.
   let lease = daemon.createQueuedLease(sessionId(1'u64), daemon.nextLeaseId,
     "vm", "", resourceVector(milliCpu(VmCpu), bytes(1'u64 * GiB)),
     priorityNormal, leasePurposeWork)
   result = lease.id.value
   daemon.virtualMachines[result] = VirtualMachineRow(leaseId: result,
-    name: name, shapeCpuMilli: VmCpu, memoryBytes: 1'u64 * GiB)
+    name: name, shapeCpuMilli: VmCpu, memoryBytes: 1'u64 * GiB,
+    ownerKey: ownerKeyOf(daemon.sessions[1'u64].peer))
   discard daemon.tryPromoteQueued()
   require daemon.leases[result].state == leaseStateGranted
-  require daemon.startVirtualMachine(result, uint64(getCurrentProcessId()),
-    vmLinkVsock, cid) == ""
+
+proc startVm(daemon: var RunQuotaDaemon; name: string; cid: uint32;
+             pid = uint64(getCurrentProcessId());
+             kind = vmLinkVsock): uint64 =
+  ## A VM registered under `name`, started with `pid` (this process unless
+  ## given) and `cid`.
+  result = daemon.registerVm(name)
+  require daemon.startVirtualMachine(result, pid, kind, cid) == ""
 
 proc forgeBytes(daemon: var RunQuotaDaemon; vm: uint64; bytes: string) =
   ## Rewrite `vm`'s record with `bytes` as its kind-2 entry, the record's
@@ -182,6 +190,18 @@ suite "kind 2: a VM's row in its lease's record":
     var noCid = bytes
     for i in 0 .. 3: noCid[1 + 4 + 4 + 1 + i] = char(0)
     check not decodeVmEntry(noCid, untouched)
+    # A name the registry would not take: a control character.
+    var badName = bytes
+    badName[1 + 1] = '\t'
+    check not decodeVmEntry(badName, untouched)
+    # No link, yet a CID.
+    let unlinked = encodeVmEntry(VirtualMachineRow(name: "u",
+      shapeCpuMilli: 1000'u32, linkKind: vmLinkNone))
+    var unlinkedCid = unlinked
+    unlinkedCid[1 + 1 + 4 + 1] = char(5)
+    check decodeVmEntry(unlinked, untouched)
+    untouched = VirtualMachineRow(name: "keep")
+    check not decodeVmEntry(unlinkedCid, untouched)
     check untouched.name == "keep"
 
 suite "a VM's guest links again after the daemon restarts":
@@ -231,8 +251,8 @@ suite "a VM's guest links again after the daemon restarts":
       check next.cpuFits(BudgetCpu)
       # A crash again (the loop's next round reads what this one wrote).
 
-  test "a VM whose process is gone when the daemon restarts is released, " &
-      "row and all, at the first admission decision":
+  test "a VM whose process is gone when the daemon restarts gets no VM " &
+      "row, and its lease is released at the first admission decision":
     let root = scratchRoot("gone")
     defer: removeDir(root)
     let child = startProcess("sleep", args = ["60"], options = {poUsePath})
@@ -254,9 +274,15 @@ suite "a VM's guest links again after the daemon restarts":
     var next = testDaemon(root, "rq-vm-gone")
     next.startLeaseFile()
     require next.leaseFileRecharged == 1
-    check next.virtualMachines.len == 1
-    discard next.tryPromoteQueued()
+    # The entry binds nothing: no VM row, and the lease says why. Until the
+    # first admission decision the lease is still charged its record.
     check next.virtualMachines.len == 0
+    let vm = next.theVm
+    check next.leases[vm].vmEntryProblem == "the VM's process " &
+      $child.processID & " is gone"
+    check not next.cpuFits(BudgetCpu)
+    discard next.tryPromoteQueued()
+    check not next.leases.hasKey(vm)
     check next.cpuFits(BudgetCpu)
     next.leaseFile.close()
 
@@ -367,6 +393,32 @@ suite "an entry is used only when it binds to its lease":
     check next.leases[vm].resources.cpu.value == VmCpu
     next.leaseFile.close()
 
+  test "a VM entry's problem is named to its owner and to an " &
+      "administrator only; anyone else sees it counted":
+    let root = scratchRoot("viewers")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-viewers")
+      daemon.startLeaseFile()
+      let vm = daemon.startVm("vm", VmCid)
+      daemon.forgeBytes(vm, "not a VM row")
+    var next = testDaemon(root, "rq-vm-viewers")
+    next.startLeaseFile()
+    require next.leaseFileRecharged == 1
+    let vm = next.theVm
+    require next.leases[vm].vmEntryProblem == "the VM entry cannot be read"
+    # The recharged lease keeps its owner: the session's user, 1001.
+    check ownerIdOf(next.leases[vm].peer) == some(1001'i64)
+    let named = "{\"affected\":1,\"leases\":[{\"lease_id\":" & $vm &
+      ",\"kinds_left_out\":[],\"problem\":\"the VM entry cannot be read\"}]}"
+    let counted = "{\"affected\":1,\"leases\":[]}"
+    check next.leaseFileEntriesJson(Viewer(administrator: true)) == named
+    check next.leaseFileEntriesJson(Viewer(owner: some(1001'i64))) == named
+    # Another user, and a caller the transport could not identify.
+    check next.leaseFileEntriesJson(Viewer(owner: some(2002'i64))) == counted
+    check next.leaseFileEntriesJson(Viewer(owner: none(int64))) == counted
+    next.leaseFile.close()
+
   test "a VM entry with no room in its record is named in " &
       "lease_file.entries (CONTROL: with room, nothing is named)":
     let root = scratchRoot("noroom")
@@ -412,3 +464,197 @@ suite "an entry is used only when it binds to its lease":
       "\"lease_id\":" & $vm &
       ",\"kinds_left_out\":[2]")
     daemon.leaseFile.close()
+
+suite "which recorded VM binds after a restart":
+  test "a VM that never started has no entry: its lease comes back as a " &
+      "plain lease at its charge, not as a started VM":
+    let root = scratchRoot("never-started")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-never-started")
+      daemon.startLeaseFile()
+      let vm = daemon.registerVm("idle")
+      # Its holder runs as the lease's child (this process stands for it),
+      # recorded as the daemon records any child, before any VM start.
+      var lease = daemon.leases[vm]
+      daemon.transitionLeaseState(lease, leaseStateRunning)
+      lease.childProcessId = uint64(getCurrentProcessId())
+      lease.childStartStamp = processStartStamp(lease.childProcessId)
+      daemon.commitFileSlot(lease)
+      daemon.leases[vm] = lease
+      require lease.fileSlotCommitted
+      check daemon.leaseRecordOf(daemon.leases[vm]).entryOf(
+        EntryVirtualMachine).isNone
+    var next = testDaemon(root, "rq-vm-never-started")
+    next.startLeaseFile()
+    require next.leaseFileRecharged == 1
+    check next.virtualMachines.len == 0
+    for lease in next.leases.values:
+      check lease.vmEntryProblem == ""
+      check lease.resources.cpu.value == VmCpu
+    next.leaseFile.close()
+
+  test "of two records with one vsock CID, the VM that started last binds; " &
+      "a record whose VM is gone binds nothing":
+    for olderGone in [false, true]:
+      checkpoint "the older VM's process gone: " & $olderGone
+      let root = scratchRoot("latest-" & $olderGone)
+      defer: removeDir(root)
+      # Two VM processes, started a tick apart: the first lease's is the
+      # OLDER, so the file's order alone would bind the wrong one.
+      let older = startProcess("sleep", args = ["60"], options = {poUsePath})
+      defer: older.close()
+      sleep(100)
+      let newer = startProcess("sleep", args = ["60"], options = {poUsePath})
+      defer:
+        newer.terminate()
+        discard newer.waitForExit()
+        newer.close()
+      var first, second = 0'u64
+      block recorded:
+        var daemon = testDaemon(root, "rq-vm-latest")
+        daemon.startLeaseFile()
+        first = daemon.startVm("vm", VmCid, uint64(older.processID))
+        second = daemon.startVm("vm2", VmCid + 1, uint64(newer.processID))
+        # The second record claims the first one's CID, as a restart in
+        # place that crashed between its two writes would leave it.
+        daemon.forgeEntry(second, VirtualMachineRow(name: "vm2",
+          shapeCpuMilli: VmCpu, linkKind: vmLinkVsock, vsockCid: VmCid))
+      if olderGone:
+        older.terminate()
+        discard older.waitForExit()
+      var next = testDaemon(root, "rq-vm-latest")
+      next.startLeaseFile()
+      require next.leaseFileRecharged == 2
+      var bound, unbound = 0'u64
+      for lease in next.leases.values:
+        if lease.childProcessId == uint64(
+            newer.processID): bound = lease.id.value
+        if lease.childProcessId == uint64(
+            older.processID): unbound = lease.id.value
+      require bound != 0'u64 and unbound != 0'u64
+      check next.virtualMachines.len == 1
+      check next.virtualMachines.hasKey(bound)
+      check next.leases[bound].vmEntryProblem == ""
+      check next.leases[unbound].vmEntryProblem ==
+        (if olderGone: "the VM's process " & $older.processID & " is gone"
+          else: "another restored VM has vsock CID " & $VmCid)
+      check next.linkAgain(91'u64, VmCid) == bound
+      if not olderGone:
+        older.terminate()
+        discard older.waitForExit()
+      next.leaseFile.close()
+
+  test "a record that names no VM process binds nothing":
+    let root = scratchRoot("no-process")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-no-process")
+      daemon.startLeaseFile()
+      let vm = daemon.startVm("vm", VmCid)
+      var lease = daemon.leases[vm]
+      lease.childProcessId = 0'u64
+      daemon.commitFileSlot(lease)
+      daemon.leases[vm] = lease
+    var next = testDaemon(root, "rq-vm-no-process")
+    next.startLeaseFile()
+    require next.leaseFileRecharged == 1
+    check next.virtualMachines.len == 0
+    for lease in next.leases.values:
+      check lease.vmEntryProblem == "the record names no VM process"
+    next.leaseFile.close()
+
+  test "VMs with no link share CID 0: every one of them binds":
+    let root = scratchRoot("unlinked")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-unlinked")
+      daemon.startLeaseFile()
+      discard daemon.startVm("a", 0'u32, kind = vmLinkNone)
+      discard daemon.startVm("b", 0'u32, kind = vmLinkNone)
+    var next = testDaemon(root, "rq-vm-unlinked")
+    next.startLeaseFile()
+    require next.leaseFileRecharged == 2
+    check next.virtualMachines.len == 2
+    for lease in next.leases.values:
+      check lease.vmEntryProblem == ""
+    next.leaseFile.close()
+
+  test "a restored VM is still registered: a new VM of the same owner " &
+      "cannot take its name, nor start with its vsock CID":
+    let root = scratchRoot("reregister")
+    defer: removeDir(root)
+    block first:
+      var daemon = testDaemon(root, "rq-vm-reregister")
+      daemon.startLeaseFile()
+      discard daemon.startVm("vm", VmCid)
+    var next = testDaemon(root, "rq-vm-reregister")
+    next.startLeaseFile()
+    require next.virtualMachines.len == 1
+    let restored = next.theVm
+    let owner = ownerKeyOf(next.sessions[1'u64].peer)
+    check next.virtualMachineNameTaken(owner, "vm") ==
+      "a virtual machine named 'vm' is already registered by this user " &
+      "(lease " & $restored & ")"
+    # CONTROL: another name is free.
+    check next.virtualMachineNameTaken(owner, "vm-new") == ""
+    let fresh = next.registerVm("vm-new")
+    check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
+      vmLinkVsock, VmCid) == "vsock CID " & $VmCid &
+      " is already registered to another virtual machine (lease " &
+      $restored & ")"
+    check next.startVirtualMachine(fresh, uint64(getCurrentProcessId()),
+      vmLinkVsock, VmCid + 7) == ""
+    next.leaseFile.close()
+
+suite "a refused report of the VM's process":
+  test "status names the unreported process and why, beside the one last " &
+      "accepted; an accepted report clears it":
+    let root = scratchRoot("unreported")
+    defer: removeDir(root)
+    var daemon = testDaemon(root, "rq-vm-unreported")
+    let vm = daemon.startVm("vm", VmCid)
+    discard daemon.startVm("other", VmCid + 1)
+    # CONTROL: nothing refused yet.
+    check daemon.virtualMachines[vm].unreportedProcessId == 0'u64
+    check "unreported_process" notin virtualMachineJson(
+      daemon.virtualMachines[vm], 0'i64, "running", "1001", VmCpu)
+    # The VM restarted in place; its new process's report names the other
+    # VM's CID and is refused.
+    let restarted = startProcess("sleep", args = ["60"], options = {poUsePath})
+    defer:
+      restarted.terminate()
+      discard restarted.waitForExit()
+      restarted.close()
+    let newPid = uint64(restarted.processID)
+    let refusal = daemon.startVirtualMachine(vm, newPid, vmLinkVsock,
+      VmCid + 1)
+    check refusal.startsWith("vsock CID " & $(VmCid + 1) &
+      " is already registered")
+    let row = daemon.virtualMachines[vm]
+    check row.processId == uint64(getCurrentProcessId())
+    check row.unreportedProcessId == newPid
+    check row.unreportedProblem == refusal
+    check ("\"unreported_process\":{\"process_id\":" & $newPid &
+      ",\"problem\":") in virtualMachineJson(row, 0'i64, "running", "1001",
+      VmCpu)
+    # Shown to the VM's viewers only: its owner and an administrator see
+    # the pid and the refusal; another user, and a caller with no
+    # credentials, see the VM by its charge alone.
+    let unreported = "\"unreported_process\":{\"process_id\":" & $newPid
+    check unreported in daemon.virtualMachinesJson(Viewer(administrator: true))
+    check unreported in daemon.virtualMachinesJson(Viewer(owner: some(1001'i64)))
+    for other in [Viewer(owner: some(2002'i64)), Viewer(owner: none(int64))]:
+      let shown = daemon.virtualMachinesJson(other)
+      checkpoint shown
+      check "unreported_process" notin shown
+      check $newPid notin shown
+      check "already registered" notin shown
+      check "\"other_owner\":true" in shown
+    # Reported again with a free CID: accepted, and the note is gone.
+    check daemon.startVirtualMachine(vm, newPid, vmLinkVsock, VmCid + 2) == ""
+    check daemon.virtualMachines[vm].processId == newPid
+    check daemon.virtualMachines[vm].unreportedProcessId == 0'u64
+    check daemon.virtualMachines[vm].unreportedProblem == ""
+    check "unreported_process" notin daemon.virtualMachinesJson(
+      Viewer(administrator: true))
