@@ -431,7 +431,7 @@ when defined(posix):
       let child = startProcess("sleep", args = ["120"], options = {poUsePath})
       defer: killAndClose(child)
       # What a 512-byte slot has room for beside "local", per version.
-      for (entries, longest) in [("", 403), ("\x40\x9C\x04\x00kept", 371)]:
+      for (entries, longest) in [("", 371), ("\x40\x9C\x04\x00kept", 371)]:
         for extra in [0, 1, 900]:
           checkpoint "class of " & $(longest + extra) & " bytes, entries: " &
             $(entries.len > 0)

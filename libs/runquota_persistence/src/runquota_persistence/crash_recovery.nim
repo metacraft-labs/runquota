@@ -357,6 +357,15 @@ func stringRoomTaken(record: LeaseRecord): int =
   ## pool count.
   2 + record.machineId.len + 2 + record.className.len + 2 + 2
 
+proc fitsRecord*(record: LeaseRecord): bool =
+  ## Whether the record's machine id and class fit a slot, which is what
+  ## the record cannot do without: a machine that is not named exactly would
+  ## charge nothing on reload. Judged by the OLDEST slot size, so that an
+  ## earlier release started on this file can copy the record too. Every
+  ## machine id and class the daemon accepts is far shorter; a false here is
+  ## reported, not truncated.
+  record.stringRoomTaken <= OldestSlotSize - RecordFixedSizeV2
+
 proc takeEntries(buf: string; first, last: int; record: var LeaseRecord) =
   ## The entries in `[first, last)`, the rest of a slot after its strings.
   ## ALL OR NONE: after one that cannot be right, where the next one starts
@@ -446,9 +455,9 @@ proc parseRecord(buf: string; s, slotSize: int; index: int;
       "the record"
     return false
   # WHAT THIS BUILD COULD NOT WRITE AGAIN is not read. Both are copied whole
-  # into its own file, whatever the size of the slots they came from, and no
-  # release writes more than its oldest slot holds.
-  if stringRoomTaken(record) > OldestSlotSize - minimum:
+  # into its own file, in the newest record version whatever version they
+  # came from, and no release writes more than its oldest slot holds.
+  if not record.fitsRecord:
     problem = "slot " & $index & ": its machine id and class are longer " &
       "than any release writes"
     return false
@@ -805,15 +814,6 @@ proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[int] =
       at = indexOf[parent]
     for index in path:
       state[index] = Done
-
-proc fitsRecord*(record: LeaseRecord): bool =
-  ## Whether the record's machine id and class fit a slot, which is what
-  ## the record cannot do without: a machine that is not named exactly would
-  ## charge nothing on reload. Judged by the OLDEST slot size, so that an
-  ## earlier release started on this file can copy the record too. Every
-  ## machine id and class the daemon accepts is far shorter; a false here is
-  ## reported, not truncated.
-  record.stringRoomTaken <= OldestSlotSize - RecordFixedSizeV2
 
 proc leaseFileSegmentSize*(slotCount: int): int =
   let raw = HeaderSize + slotCount * SlotSize
