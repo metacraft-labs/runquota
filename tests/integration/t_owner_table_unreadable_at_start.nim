@@ -216,11 +216,14 @@ when defined(linux):
       check client.lastDiagnostic.code == diagUnavailable
       check "owner table cannot be read" in client.lastDiagnostic.message
 
-      # A BENCHMARK RECORD NAMES ITS OWNER: unavailable, before anything else
-      # about it is looked at (its task is not even declared here).
+      # A BENCHMARK RECORD NAMES ITS OWNER: unavailable, though its task is
+      # declared and the record decodes, so the refusal is the route's own.
+      var benchSession = client.registerSession("owner-unread-bench", "1")
+      let benchTask = benchSession.declareTask("", "bench", "owner-unread")
+      require benchTask.len > 0
       client.connection.sendFrame(encodeFrame(rqRecordBenchmark, 0'u16,
         9_000_001'u64, encodeRecordBenchmark(RecordBenchmarkMessage(
-        taskId: "not-declared"))))
+        taskId: benchTask, gitCommit: "abc"))))
       var benchAnswer: RqspFrame
       var benchFrameDiagnostic: Diagnostic
       require client.connection.receiveFrame(benchAnswer,

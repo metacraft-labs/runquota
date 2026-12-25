@@ -558,10 +558,13 @@ has no row for the id, any principal but the first seen on it, gets no row and
 is counted in `owner_collisions_refused`. From its next request on, every
 request it makes is refused, whatever its kind, on the connection it already
 holds and at any later Hello, except ending a lease: the leases it already
-holds run to their end, and nothing they finish is recorded. A request already
-under way when the read refuses its principal is refused too, before it writes,
-creates or answers anything. Every other owner gets its row, and recording
-resumes. Rows dropped meanwhile are not recovered.
+holds run to their end, and nothing they finish is recorded. A request that
+had already passed its check when the read refuses its principal is served:
+what it stored is not undone (a growth change stored is applied, a
+declaration prepared is answered, a benchmark row written stays), and only
+an answer computed from a read (sizing, stats) is refused before it leaves.
+Every other owner gets its row, and recording resumes. Rows dropped
+meanwhile are not recovered.
 
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name

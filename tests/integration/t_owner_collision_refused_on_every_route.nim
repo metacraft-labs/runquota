@@ -26,8 +26,13 @@
 ##   refusal, except a Hello and ending a lease. The kinds are the
 ##   protocol's own enumeration, so a request kind added later, and routed
 ##   around the check, fails this test without anyone remembering to list
-##   it. A growth change, which is routed off the lock by its payload rather
-##   than its kind, is sent decodable as well. A declaration, prepared off the
+##   it. The routes that decode before they ask (benchmark record, sizing,
+##   consent, fleet export) are sent only a DECODABLE frame, and so is a
+##   growth change, which is routed off the lock by its payload rather than
+##   its kind: their refusal must come from the route itself even with the
+##   frame loop's gate exempting them (mutants ``gate-*``, expected to
+##   pass), and the test fails once the route's question is gone as well
+##   (``r1-*``). A declaration, prepared off the
 ##   lock before it is answered, creates
 ##   no table. The lease held from before is finished and released; a new
 ##   connection is refused.
@@ -221,6 +226,11 @@ when defined(linux):
     require lease.active
     lease.markStarting()
     lease.markRunning()
+    # A bench task, declared while served, so a benchmark record can be
+    # decoded and checked later.
+    let benchTask {.inject.} = session.declareTask("", "bench",
+      "owner-collision")
+    require benchTask.len > 0
     body
 
   suite "owner_collision_refused_on_every_route":
@@ -243,32 +253,49 @@ when defined(linux):
         check tableCount(db, "m16collide") == 0
 
         # EVERY REQUEST KIND the protocol defines, but Hello and ending a
-        # lease.
+        # lease, with an empty payload. The routes that decode before they
+        # ask are sent only decodable, below, so their refusal is their own
+        # and not the frame loop's gate.
         var notRefused: seq[string] = @[]
         var requestId = 7_000_000'u64
         for kind in RqspMessageKind:
-          if kind in {rqHello, rqReleaseLease, rqLeaseFinished}:
+          if kind in {rqHello, rqReleaseLease, rqLeaseFinished,
+              rqRecordBenchmark, rqQuerySizing, rqShareConsent,
+              rqExportSince}:
             continue
           inc requestId
           let outcome = client.connection.refusedAsCollision(kind, requestId)
           if outcome.len > 0:
             notRefused.add($kind & " (" & outcome & ")")
-        # A GROWTH CHANGE is routed off the lock by its payload, so an empty
-        # frame never reaches that route: one that sets a cap is sent too.
-        inc requestId
-        client.connection.sendFrame(encodeFrame(rqExpectGrowth, 0'u16,
-          requestId, encodeExpectGrowth(ExpectGrowthMessage(
-          commandStatsId: "owner-collision", action: egSet,
-          sizeBytes: GiB))))
-        var growthAnswer: RqspFrame
-        var growthDiagnostic: Diagnostic
-        if not client.connection.receiveFrame(growthAnswer, growthDiagnostic,
-            10_000):
-          notRefused.add("growth change (no frame back)")
-        else:
-          let growthOutcome = collisionOutcome(growthAnswer)
-          if growthOutcome.len > 0:
-            notRefused.add("growth change (" & growthOutcome & ")")
+        # DECODABLE FRAMES for the routes that decode before they ask, so
+        # the refusal is their own and not a decoding error; and a growth
+        # change, which is routed off the lock by its payload, not its kind.
+        let decodable = [
+          ("benchmark record", rqRecordBenchmark, encodeRecordBenchmark(
+            RecordBenchmarkMessage(taskId: benchTask, gitCommit: "abc"))),
+          ("sizing profile", rqQuerySizing, encodeQuerySizing(
+            QuerySizingMessage(what: swProfile, project: "owner-collision",
+            sinceMillis: 7'u64 * 24 * 3_600_000))),
+          ("consent change", rqShareConsent, encodeShareConsent(
+            ShareConsentMessage(on: true))),
+          ("fleet export", rqExportSince, encodeExportSince(
+            ExportSinceMessage(maxEntries: 10))),
+          ("growth change", rqExpectGrowth, encodeExpectGrowth(
+            ExpectGrowthMessage(commandStatsId: "owner-collision",
+            action: egSet, sizeBytes: GiB)))]
+        for (label, kind, payload) in decodable:
+          inc requestId
+          client.connection.sendFrame(encodeFrame(kind, 0'u16, requestId,
+            payload))
+          var answer: RqspFrame
+          var answerDiagnostic: Diagnostic
+          if not client.connection.receiveFrame(answer, answerDiagnostic,
+              10_000):
+            notRefused.add(label & " (no frame back)")
+          else:
+            let outcome = collisionOutcome(answer)
+            if outcome.len > 0:
+              notRefused.add(label & " (" & outcome & ")")
         checkpoint "not refused: " & notRefused.join("; ")
         check notRefused.len == 0
 

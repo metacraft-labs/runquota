@@ -10444,25 +10444,39 @@ proc routeRefusal*(daemon: RunQuotaDaemon; context: ConnectionContext;
   ## which it takes what its effect needs. The frame loop's gate is a first
   ## line only: a refusal can fall between it and the route.
   ##
-  ## WHY ONE HOLD IS ENOUGH. A refusal falls only when a read recovers an
-  ## unread ledger (``finishRetry``, under this lock), and a ledger never
-  ## becomes unread again. A route that sees the table READ and its principal
-  ## not refused can therefore not be refused later; a route that sees it
-  ## UNREAD is refused here if it is a benchmark record
-  ## (``UnreadRefusedKinds``); a route that answers from a read made off the
-  ## lock asks again under the lock before the answer leaves (sizing and
-  ## stats, at their fold), and the growth route before it applies.
+  ## WHICH HOLD. A refusal falls only when a read recovers an unread ledger
+  ## (``finishRetry``, under this lock). A ledger becomes unread at most
+  ## once: when ``installCapture`` cannot read ``users`` at the end of the
+  ## store's verifying phase, the same step that hands the store over. So a
+  ## route asks in the hold in which it takes the store handle its effect
+  ## needs: no store, no effect; a store, and the ledger as of that hold.
+  ##
+  ## A REQUEST PAST ITS CHECK IS SERVED. When a read refuses a principal
+  ## after its request passed this check, what that request stored is not
+  ## undone: a growth change stored is applied, a declaration prepared is
+  ## answered, a benchmark row written stays. Only an answer computed from
+  ## a read is asked about again before it leaves (sizing and stats, at
+  ## their fold), since withholding it changes nothing stored. A benchmark
+  ## record is also refused while the table is unread
+  ## (``UnreadRefusedKinds``).
   result = daemon.collidedPrincipalRefusal(context, kind)
   if result.isNone and daemon.owners.unread and kind in UnreadRefusedKinds:
     result = some(ownerTableUnavailable(daemon.owners.unreadFailure))
 
 proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
                    context: var ConnectionContext; frame: RqspFrame) =
-  let collided = daemon.collidedPrincipalRefusal(context,
-    frame.header.messageKind)
-  if collided.isSome:
-    connection.sendError(frame.header.requestId, collided.get)
-    return
+  # A DECLARATION ALREADY PREPARED passed its route's check before a read
+  # refused its principal, and its table may exist: it is answered, as a
+  # change stored before the read (`routeRefusal`).
+  let prepared = frame.header.messageKind == rqDeclareExtension and
+    frame.header.requestId != 0 and
+    context.preparedDeclaration.requestId == frame.header.requestId
+  if not prepared:
+    let collided = daemon.collidedPrincipalRefusal(context,
+      frame.header.messageKind)
+    if collided.isSome:
+      connection.sendError(frame.header.requestId, collided.get)
+      return
   case frame.header.messageKind
   of rqRegisterSession:
     var msg: RegisterSessionMessage
@@ -12807,9 +12821,9 @@ proc handleExpectGrowth(connection: var LocalConnection;
     var change: GrowthChange
     var store: EstimateStore
     connection.collecting = true
-    # The route is asked in BOTH holds (`routeRefusal`): the store write
-    # between them is an estimate figure, which no owner scopes, and the
-    # change to the lease is applied only if the principal is still served.
+    # The route is asked in the hold that plans the change (`routeRefusal`).
+    # A change that passed it is stored and then APPLIED, even if a read
+    # refuses the principal meanwhile: what was stored is not undone.
     acquire(sharedDaemon.lock)
     let planned =
       try:
@@ -12827,12 +12841,7 @@ proc handleExpectGrowth(connection: var LocalConnection;
       let failure = storeGrowth(store, change)
       acquire(sharedDaemon.lock)
       try:
-        let late = sharedDaemon.daemon.routeRefusal(context,
-          frame.header.messageKind)
-        if late.isSome:
-          connection.sendError(frame.header.requestId, late.get)
-        else:
-          sharedDaemon.daemon.applyGrowth(connection, frame, change, failure)
+        sharedDaemon.daemon.applyGrowth(connection, frame, change, failure)
       finally:
         release(sharedDaemon.lock)
   finally:
@@ -13015,19 +13024,6 @@ proc handleRecordBenchmark(connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
       "invalid RecordBenchmark payload"))
     return
-  # A BENCHMARK ROW NAMES ITS OWNER: while the owner table cannot be read it
-  # is refused, before anything else is looked at, and so is a collided
-  # principal (`routeRefusal`, which says why this one hold is enough).
-  var refusal = none(Diagnostic)
-  acquire(sharedDaemon.lock)
-  try:
-    refusal = sharedDaemon.daemon.routeRefusal(context,
-      frame.header.messageKind)
-  finally:
-    release(sharedDaemon.lock)
-  if refusal.isSome:
-    connection.sendError(frame.header.requestId, refusal.get)
-    return
   let principal = ownerPrincipalOf(context.peer)
   if principal.isNone:
     connection.sendError(frame.header.requestId, diagnostic(diagDenied,
@@ -13055,9 +13051,15 @@ proc handleRecordBenchmark(connection: var LocalConnection;
   var hardwareId = ""
   var owners: FleetOwners
   var names: seq[Option[string]] = @[]
+  # A BENCHMARK ROW NAMES ITS OWNER: while the owner table cannot be read it
+  # is refused, and so is a collided principal, in the SAME hold that takes
+  # the store handle (`routeRefusal`, which says why that hold).
+  var refusal = none(Diagnostic)
   acquire(sharedDaemon.lock)
   try:
-    if sharedDaemon.daemon.observationCaptureEnabled:
+    refusal = sharedDaemon.daemon.routeRefusal(context,
+      frame.header.messageKind)
+    if refusal.isNone and sharedDaemon.daemon.observationCaptureEnabled:
       handle = sharedDaemon.daemon.observationStore.declarationHandle()
       hostId = sharedDaemon.daemon.observationHostId
       hardwareId = sharedDaemon.daemon.observationHardwareId
@@ -13070,6 +13072,9 @@ proc handleRecordBenchmark(connection: var LocalConnection;
       names.add(known[owner.ownerId].observedName)
   finally:
     release(sharedDaemon.lock)
+  if refusal.isSome:
+    connection.sendError(frame.header.requestId, refusal.get)
+    return
   # No store, no host, no hardware: no record. A benchmark without its
   # hardware is not a benchmark.
   if handle.isNil or hostId.len == 0 or hardwareId.len == 0:
