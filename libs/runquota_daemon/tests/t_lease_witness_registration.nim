@@ -10,6 +10,7 @@
 
 when defined(linux):
   import std/[json, options, os, strutils, tables, unittest]
+  from std/posix import getuid
 
   import runquota_core
   import runquota_ipc
@@ -35,7 +36,23 @@ when defined(linux):
     LeaseRow(id: leaseId(id), label: "lease " & $id,
       state: leaseStateRunning, childProcessId: own,
       childStartStamp: processStartStamp(own),
-      peer: PeerIdentity(kind: peerIdentityProcess, processId: own))
+      peer: PeerIdentity(kind: peerIdentityProcess, processId: own,
+        userId: uint64(getuid())))
+
+  proc foreignService(): tuple[path: string; process: uint64] =
+    ## A cgroup of this host that belongs to root and holds a process of
+    ## another user, with that process; an empty path when there is none.
+    for path in walkDirs("/sys/fs/cgroup/system.slice/*.service"):
+      try:
+        let first = readFile(path / "cgroup.procs").splitLines()[0]
+        if first.len == 0: continue
+        let uid = readFile("/proc" / first / "status")
+        for line in uid.splitLines():
+          if line.startsWith("Uid:") and
+              line.splitWhitespace()[1] != $getuid():
+            return (path, uint64(parseUInt(first)))
+      except CatchableError:
+        discard
 
   suite "which lease may have a witness":
     test "a host lease's cgroup is judged; a sub-lease's and a foreign one's not":
@@ -70,6 +87,43 @@ when defined(linux):
         unnamed.peer = PeerIdentity(kind: peerIdentityUnavailable)
         daemon.registerLeaseWitness(unnamed, path)
         check "does not name the client" in unnamed.witnessProblem
+
+    test "a process and a cgroup of another user are never a witness":
+      # The lease's tree runs as its client's user, so neither is part of it.
+      let (path, process) = foreignService()
+      if path.len == 0:
+        echo "SKIPPED: this host has no service of another user in a cgroup"
+        skip()
+      else:
+        var daemon = testDaemon()
+        var claimed = ownLease(1)
+        claimed.childProcessId = process
+        claimed.childStartStamp = processStartStamp(process)
+        daemon.registerLeaseWitness(claimed, path)
+        checkpoint path & ": " & claimed.witnessProblem
+        # THE CLAUSE.
+        check claimed.witness.path == ""
+        check "runs as another user" in claimed.witnessProblem
+
+    test "another user's lease neither loses nor blocks a witness":
+      let path = cgroupOf(readFile("/proc/self/cgroup"))
+      if not path.isWitnessPath:
+        echo "SKIPPED: this test runs in the root cgroup"
+        skip()
+      else:
+        # `theirs` is another user's: above, at and below the one asked for.
+        for (theirs, shared) in [(path.parentDir, false), (path, true),
+            (path & "/inner", true)]:
+          checkpoint theirs
+          var daemon = testDaemon()
+          var first = ownLease(1)
+          first.peer.userId = uint64(getuid()) + 1
+          first.witness = LeaseWitness(path: theirs, inode: 1)
+          daemon.leases[1] = first
+          var second = ownLease(2)
+          daemon.registerLeaseWitness(second, path)
+          check ("shared with another lease" in second.witnessProblem) == shared
+          check daemon.leases[1].witness == first.witness
 
     test "another live lease's cgroup is taken, an ended lease's is not":
       let path = cgroupOf(readFile("/proc/self/cgroup"))

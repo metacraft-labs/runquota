@@ -43,22 +43,28 @@
 ## still use the reservation (`sh -c 'server & exit 0'`). A launcher that gave
 ## the tree a cgroup of its own names it when it reports the child
 ## (`LeaseRunningMessage.witnessPath`), and the kernel then says in one read
-## whether the tree has ended: `populated` in `cgroup.events`, which covers
-## every descendant cgroup and counts no zombie.
+## whether the cgroup still holds a process: `populated` in `cgroup.events`,
+## which covers every descendant cgroup and counts no zombie.
 ## https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files
 ##
-## The daemon never looks for a cgroup itself, and it does not take the
-## client's word: `registerWitness` accepts only a directory that holds the
-## child and holds neither the client nor the daemon, and that no other
-## lease's tree shares. Otherwise the lease could wait for something that is
-## not its own tree. That one bit is all that is read: no process is listed.
+## The daemon never looks for a cgroup itself. The path and the child's pid
+## are what the CLIENT SAYS, so `registerWitness` checks them: the child runs
+## as the client's user, the directory belongs to that user and holds the
+## child, it holds neither the client nor the daemon, and it is not shared.
+## Otherwise the lease could wait for something that is not its own tree.
+## That one bit is all that is read: no process is listed.
+##
+## A LIMIT: a process that LEAVES the cgroup (a scope of its own, a write to
+## another `cgroup.procs`) is no longer waited for. The kernel does not say
+## that one has left, so an emptied cgroup is not proof that the whole tree
+## has ended. It is only a better answer than the child alone.
 
 when defined(windows):
   import std/winlean
 elif defined(linux) or defined(macosx):
   import std/posix
   when defined(linux):
-    import std/strutils
+    import std/[options, os, strutils]
   from shm_lease/anchor import processStartTime
 elif defined(posix):
   import std/posix
@@ -83,6 +89,11 @@ type
     ## cgroupfs gives no inode number twice in one boot.
     path*: string
     inode*: uint64
+
+  OtherWitness* = object
+    ## The witness of another live lease, as a new one is compared with it.
+    path*: string
+    sameOwner*: bool
 
   WitnessReading* = enum
     wrEmpty      ## no process is left in it, or the directory itself is gone
@@ -249,16 +260,21 @@ func cgroupOf*(procCgroup: string): string =
       start = i + 1
 
 func witnessRefusal*(path, child, client, daemon: string;
-                     others: openArray[string]): string =
+                     others: openArray[OtherWitness]): string =
   ## Why `path` cannot be the witness of a lease whose child, client and
   ## daemon run in the given cgroups, or "". `others` are the witnesses of the
   ## other live leases.
+  ##
+  ## ANOTHER USER'S WITNESS BLOCKS ONLY ONE THAT WOULD HOLD IT. One that is
+  ## above this lease's cgroup makes that user's lease wait longer, not this
+  ## one, so this lease keeps its own.
   if not path.isWitnessPath:
     return "it is not a directory below " & CgroupMount
   if not path.holds(child):
     return "the lease's child is not in it"
   for other in others:
-    if path.holds(other) or other.holds(path):
+    if path.holds(other.path) or
+        (other.sameOwner and other.path.holds(path)):
       # Not which: it can be another user's.
       return "it is shared with another lease"
   if client.len == 0 or path.holds(client):
@@ -272,50 +288,95 @@ when defined(linux):
     try: cgroupOf(readFile("/proc/" & process & "/cgroup"))
     except CatchableError: ""
 
-  proc directoryInode(path: string; inode: var uint64): bool =
-    var info: Stat
-    if stat(cstring(path), info) != 0:
-      return false
-    inode = uint64(info.st_ino)
-    true
-
-proc read*(witness: LeaseWitness): WitnessReading =
-  ## Whether the lease's tree has ended. A directory that is gone holds
-  ## nothing, for the kernel removes only an empty one; the same name with
-  ## another inode is another tree's.
-  when defined(linux):
-    if witness.path.len == 0:
-      return wrEmpty
-    template absent(): bool =
-      var inode = 0'u64
-      if directoryInode(witness.path, inode): inode != witness.inode
-      else: errno in {ENOENT, ENOTDIR}
-    if absent():
-      return wrEmpty
+  proc realUserOf(process: uint64): Option[uint64] =
+    ## The REAL user id: the first on the `Uid:` line
+    ## (https://man7.org/linux/man-pages/man5/proc_pid_status.5.html). The
+    ## effective one changes when a set-user-ID program starts.
     try:
-      for line in readFile(witness.path & "/cgroup.events").splitLines():
+      for line in readFile("/proc/" & $process & "/status").splitLines():
+        if line.startsWith("Uid:"):
+          return some(uint64(parseBiggestUInt(line.splitWhitespace()[1])))
+    except CatchableError:
+      discard
+    none(uint64)
+
+  proc eventsOf(directory: string): WitnessReading =
+    ## What the directory's `cgroup.events` says, and nothing about whether
+    ## it is the directory that was meant.
+    try:
+      for line in readFile(directory & "/cgroup.events").splitLines():
         if line == "populated 0": return wrEmpty
         if line == "populated 1": return wrPopulated
     except CatchableError:
       discard
-    # Removed between the two reads, or really unreadable.
-    if absent(): wrEmpty else: wrUnreadable
+    wrUnreadable
+
+  proc directoryRefusal*(path: string; user: uint64;
+                         inode: var uint64): string =
+    ## Why the directory cannot be watched for a client of `user`, or "" with
+    ## its inode. A cgroup belongs to whoever created it.
+    var info: Stat
+    if stat(cstring(path), info) != 0 or eventsOf(path) == wrUnreadable:
+      return "it cannot be read"
+    if uint64(info.st_uid) != user:
+      return "it belongs to another user"
+    inode = uint64(info.st_ino)
+    ""
+
+proc read*(witness: LeaseWitness): WitnessReading =
+  ## Whether the lease's cgroup holds a process. A directory that is gone
+  ## holds nothing, for the kernel removes only an empty one; the same name
+  ## with another inode is another tree's.
+  ##
+  ## THE DIRECTORY IS LOOKED AT AFTER ITS FILE IS READ, once: an inode number
+  ## is not given twice, so the same inode afterwards means that the text came
+  ## from this very directory.
+  ##
+  ## One that is there may be unreadable to this process. A cgroup ABOVE it
+  ## that holds no process then settles it as well, since `populated` covers
+  ## every cgroup below.
+  when defined(linux):
+    if witness.path.len == 0:
+      return wrEmpty
+    result = eventsOf(witness.path)
+    var info: Stat
+    if stat(cstring(witness.path), info) == 0:
+      if uint64(info.st_ino) != witness.inode:
+        return wrEmpty
+    elif errno in {ENOENT, ENOTDIR}:
+      return wrEmpty
+    if result == wrUnreadable:
+      var above = witness.path.parentDir
+      while above.len > 1 and above != CgroupMount:
+        if eventsOf(above) == wrEmpty:
+          return wrEmpty
+        above = above.parentDir
   else:
     wrEmpty
 
-proc registerWitness*(path: string; childPid, childStamp, clientPid: uint64;
-                      others: openArray[string];
+proc registerWitness*(path: string; childPid, childStamp, clientPid,
+                      clientUser: uint64; others: openArray[OtherWitness];
                       problem: var string): LeaseWitness =
   ## The witness a client names as it reports its child, or none, with
   ## `problem` saying why it was refused. A child that has already ended is
   ## neither: where it ran can no longer be checked, so the lease has no
   ## witness and its child alone is judged.
+  ##
+  ## `clientUser` comes from the connection's credentials. The child must run
+  ## as that user, and the directory belong to it: a launcher that creates the
+  ## cgroup owns it. A child that has already changed its user (`sudo`) costs
+  ## the lease its witness, no more.
   problem = ""
   when defined(linux):
     let child = readCgroupOf($childPid)
+    let childUser = realUserOf(childPid)
     # AFTER the read, so that the text is this child's and not that of a
     # process that inherited its pid.
     if childVerdict(childPid, childStamp) != cvAlive:
+      return
+    if childUser != some(clientUser):
+      problem = "the lease's child runs as another user, or its user cannot " &
+        "be read"
       return
     # A client that died as soon as it had reported the child is in no cgroup
     # at all. It is the very client a witness is for, so it is no refusal.
@@ -326,12 +387,9 @@ proc registerWitness*(path: string; childPid, childStamp, clientPid: uint64;
     if problem.len > 0:
       return
     var inode = 0'u64
-    if directoryInode(path, inode):
+    problem = directoryRefusal(path, clientUser, inode)
+    if problem.len == 0:
       result = LeaseWitness(path: path, inode: inode)
-      if result.read != wrUnreadable:
-        return
-    problem = "it cannot be read"
-    result = LeaseWitness()
   else:
     problem = "this platform has no cgroups"
 

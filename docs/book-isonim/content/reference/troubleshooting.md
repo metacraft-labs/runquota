@@ -173,11 +173,17 @@ outlives its shell stays accounted for, also across a daemon restart. In
 
 - `path`: the cgroup; its `cgroup.procs` lists what is still running;
 - `waiting_for`, for a lost lease: `child`, `witness`, `unreadable_witness`
-  (the cgroup is there and what it holds cannot be read, so the lease is
-  kept), or `nothing` (it is released at the next admission decision);
+  (the cgroup is there and what it holds cannot be read, so the lease is kept
+  until a cgroup above it is empty too), or `nothing` (it is released at the
+  next admission decision);
 - `problem`: why a cgroup the client named is not used. The daemon accepts
-  only one that holds the child, and holds neither the client, nor the daemon,
-  nor another lease's tree.
+  only one that belongs to the client's user and holds the child, which must
+  run as that user, and holds neither the client, nor the daemon, nor another
+  lease's tree. A command that has already changed its user when it is
+  reported (`sudo`, `runuser`) therefore has no witness.
+
+A process that leaves the cgroup, for example into a systemd unit or scope of
+its own, is not waited for: the cgroup is all the daemon looks at.
 
 Without a witness only the child itself is watched: placement off or refused,
 macOS, Windows, a client in another pid namespace, a sub-lease, and a client

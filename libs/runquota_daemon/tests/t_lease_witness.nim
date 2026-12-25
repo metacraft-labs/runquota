@@ -13,6 +13,7 @@
 
 when defined(linux):
   import std/[os, osproc, strutils, unittest]
+  from std/posix import chmod, getuid
 
   import runquota_daemon/child_identity
 
@@ -22,7 +23,7 @@ when defined(linux):
 
   proc refusal(path = Leaf; child = Leaf; client = Root & "/client";
                daemon = "/sys/fs/cgroup/daemon";
-               others: seq[string] = @[]): string =
+               others: seq[OtherWitness] = @[]): string =
     witnessRefusal(path, child, client, daemon, others)
 
   proc inodeOf(dir: string): uint64 = uint64(getFileInfo(dir).id.file)
@@ -37,8 +38,11 @@ when defined(linux):
     test "the leaf that holds the child and nobody else is accepted":
       check refusal() == ""
       check refusal(child = Leaf & "/sub/deep") == ""
-      check refusal(others = @[Root & "/group-1/cap-42-8",
-        Root & "/group-1/cap-42-70"]) == ""
+      for sameOwner in [true, false]:
+        check refusal(others = @[
+          OtherWitness(path: Root & "/group-1/cap-42-8", sameOwner: sameOwner),
+          OtherWitness(path: Root & "/group-1/cap-42-70",
+            sameOwner: sameOwner)]) == ""
 
     test "a path the kernel would not write is refused":
       for path in ["", "/", "/sys/fs/cgroup", "/sys/fs/cgroup/",
@@ -71,8 +75,17 @@ when defined(linux):
     test "a cgroup that another lease's tree shares is refused":
       for other in [Leaf, Leaf & "/sub", Root & "/group-1"]:
         checkpoint other
-        check "shared with another lease" in
-          refusal(others = @[Root & "/x", other])
+        check "shared with another lease" in refusal(others = @[
+          OtherWitness(path: Root & "/x", sameOwner: true),
+          OtherWitness(path: other, sameOwner: true)])
+
+    test "another user's witness blocks only one that would hold it":
+      for (other, blocks) in [(Leaf, true), (Leaf & "/sub", true),
+          (Root & "/group-1", false)]:
+        checkpoint other
+        let said = refusal(others = @[
+          OtherWitness(path: other, sameOwner: false)])
+        check said == (if blocks: "it is shared with another lease" else: "")
 
     test "the cgroup is read from the unified line only":
       check cgroupOf("0::/a/b\n") == "/sys/fs/cgroup/a/b"
@@ -86,7 +99,7 @@ when defined(linux):
       var problem = "unset"
       let own = uint64(getCurrentProcessId())
       let witness = registerWitness(Leaf, own, processStartStamp(own) + 1,
-        own, [], problem)
+        own, uint64(getuid()), [], problem)
       check witness.path == ""
       check problem == ""
 
@@ -104,9 +117,25 @@ when defined(linux):
         skip()
       else:
         var problem = ""
-        discard registerWitness(path, own, processStartStamp(own), client, [],
-          problem)
+        discard registerWitness(path, own, processStartStamp(own), client,
+          uint64(getuid()), [], problem)
         check "the daemon is in it" in problem
+
+    test "a child of another user is refused":
+      let own = uint64(getCurrentProcessId())
+      var problem = ""
+      let witness = registerWitness(Leaf, own, processStartStamp(own), own,
+        uint64(getuid()) + 1, [], problem)
+      check witness.path == ""
+      check "runs as another user" in problem
+
+    test "a directory of another user is refused":
+      let path = "/sys/fs/cgroup/user.slice"
+      var inode = 0'u64
+      check directoryRefusal(path, uint64(getuid()), inode) ==
+        (if not dirExists(path): "it cannot be read"
+          elif getuid() == 0: "" else: "it belongs to another user")
+      check (inode != 0) == (dirExists(path) and getuid() == 0)
 
     test "only processes in the directory it is bound to count":
       check LeaseWitness().read == wrEmpty
@@ -119,6 +148,38 @@ when defined(linux):
         check witness.read == wrEmpty
       check LeaseWitness(path: getTempDir() / "rq-witness-none",
         inode: 1).read == wrEmpty
+
+    test "without the right to look, it is unreadable and not gone":
+      # EACCES is no evidence that the directory is gone.
+      if getuid() == 0:
+        echo "SKIPPED: root may look everywhere"
+        skip()
+      else:
+        withDirectory(dir):
+          createDir(dir / "closed" / "leaf")
+          let leaf = dir / "closed" / "leaf"
+          let witness = LeaseWitness(path: leaf, inode: inodeOf(leaf))
+          writeFile(leaf / "cgroup.events", "populated 0\n")
+          check chmod(cstring(dir / "closed"), 0) == 0
+          defer: discard chmod(cstring(dir / "closed"), 0o755)
+          check witness.read == wrUnreadable
+
+    test "an empty cgroup above settles one that cannot be read":
+      withDirectory(dir):
+        createDir(dir / "a" / "leaf")
+        let leaf = dir / "a" / "leaf"
+        let witness = LeaseWitness(path: leaf, inode: inodeOf(leaf))
+        writeFile(dir / "cgroup.events", "populated 1\n")
+        writeFile(dir / "a" / "cgroup.events", "populated 1\n")
+        check witness.read == wrUnreadable
+        writeFile(dir / "cgroup.events", "populated 0\n")
+        check witness.read == wrEmpty
+        writeFile(dir / "cgroup.events", "populated 1\n")
+        writeFile(dir / "a" / "cgroup.events", "populated 0\n")
+        check witness.read == wrEmpty
+        # What the leaf itself says goes first.
+        writeFile(leaf / "cgroup.events", "populated 1\n")
+        check witness.read == wrPopulated
 
     test "one that is there and cannot be read is unreadable, not empty":
       withDirectory(dir):

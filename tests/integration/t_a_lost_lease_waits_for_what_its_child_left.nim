@@ -37,7 +37,7 @@
 
 when defined(linux):
   import std/[json, os, osproc, strtabs, strutils, unittest]
-  from std/posix import rmdir
+  from std/posix import chmod, getuid, rmdir
 
   import runquota_client
   import runquota_core
@@ -320,6 +320,80 @@ when defined(linux):
         if not request.running:
           check request.peekExitCode() == 0
         check processAlive(stranger.processID)
+
+    test "a process that leaves the cgroup is no longer waited for":
+      # A LIMIT, pinned so that a change of it is noticed: the kernel says
+      # only whether the cgroup holds a process, never that one has left.
+      var reason = ""
+      let root = delegatedMemoryTestRoot(reason)
+      if root.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        var scene = newScene("rqleave")
+        defer:
+          scene.cleanup()
+          let left = removeTestRoot(root)
+          check left == ""
+        scene.startDaemon()
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in scene.env: env[key] = value
+        env.del("RUNQUOTA_MEMORY_CAP")
+        env["RUNQUOTA_CGROUP_ROOT"] = root
+        let holder = scene.startHolder(env)
+        defer: discard endProcess(holder.descendant)
+        prerequisite scene.witnessField(Held, "path").startsWith(root & "/"),
+          "no witness"
+        killAndClose(holder.client)
+        check holder.letTheShellExit()
+        prerequisite scene.awaitState(Held, "supervisor_lost"),
+          "the lease did not become supervisor_lost"
+        check scene.witnessField(Held, "waiting_for") == "witness"
+        createDir(root / "elsewhere")
+        writeFile(root / "elsewhere" / "cgroup.procs", $holder.descendant)
+        check scene.witnessField(Held, "waiting_for") == "nothing"
+        let request = scene.second()
+        defer: killAndClose(request)
+        check request.finishedWithin(GrantBudgetMillis)
+        check processAlive(holder.descendant)
+
+    test "a cgroup that cannot be read is let go once it is empty":
+      # The cgroup above it still says when nothing is left below.
+      var reason = ""
+      let root = delegatedMemoryTestRoot(reason)
+      if root.len == 0 or getuid() == 0:
+        echo "SKIPPED: " & (if root.len == 0: reason else: "root reads all")
+        skip()
+      else:
+        var scene = newScene("rqclosed")
+        var leaf = ""
+        defer:
+          if leaf.len > 0: discard chmod(cstring(leaf), 0o755)
+          scene.cleanup()
+          let left = removeTestRoot(root)
+          check left == ""
+        scene.startDaemon()
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in scene.env: env[key] = value
+        env.del("RUNQUOTA_MEMORY_CAP")
+        env["RUNQUOTA_CGROUP_ROOT"] = root
+        let holder = scene.startHolder(env)
+        defer: discard endProcess(holder.descendant)
+        leaf = scene.witnessField(Held, "path")
+        prerequisite leaf.startsWith(root & "/"), "no witness: " & leaf
+        check chmod(cstring(leaf), 0) == 0
+        killAndClose(holder.client)
+        check holder.letTheShellExit()
+        prerequisite scene.awaitState(Held, "supervisor_lost"),
+          "the lease did not become supervisor_lost"
+        check scene.witnessField(Held, "waiting_for") == "unreadable_witness"
+        let request = scene.second()
+        defer: killAndClose(request)
+        sleep(NotGrantedWindowMillis)
+        check request.running
+        check endProcess(holder.descendant)
+        # THE CLAUSE: nobody has to do anything.
+        check request.finishedWithin(GrantBudgetMillis)
 
     test "a cgroup that is not the tree's alone is refused, and shown":
       var scene = newScene("rqwide")

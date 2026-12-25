@@ -7901,13 +7901,15 @@ proc registerLeaseWitness(daemon: RunQuotaDaemon; lease: var LeaseRow;
   if lease.peer.kind != peerIdentityProcess:
     lease.witnessProblem = "the transport does not name the client's process"
     return
-  var others: seq[string] = @[]
+  var others: seq[OtherWitness] = @[]
   for id, other in daemon.leases.pairs:
     if id != lease.id.value and other.witness.path.len > 0 and
         other.state.isResourceActive:
-      others.add(other.witness.path)
+      others.add(OtherWitness(path: other.witness.path,
+        sameOwner: ownerIdOf(other.peer) == ownerIdOf(lease.peer)))
   lease.witness = registerWitness(path, lease.childProcessId,
-    lease.childStartStamp, lease.peer.processId, others, lease.witnessProblem)
+    lease.childStartStamp, lease.peer.processId, lease.peer.userId, others,
+    lease.witnessProblem)
 
 proc reapLostLeases(daemon: var RunQuotaDaemon): int =
   ## Release every ``supervisor_lost`` lease whose child is gone and whose
