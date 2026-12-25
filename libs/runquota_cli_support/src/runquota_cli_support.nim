@@ -1047,6 +1047,8 @@ proc printAcquireExecution(execution: LeaseExecutionResult): int =
   stdout.write(execution.process.stdout)
   stderr.write(execution.process.stderr)
   printMemoryCapReport(execution.memoryCapReport)
+  if execution.process.leafCpuProblem.len > 0:
+    stderr.writeLine("runquota acquire: " & execution.process.leafCpuNote())
   if execution.daemonLost.len > 0:
     stderr.writeLine("runquota acquire: " &
       daemonLostAfterCommandNotice(execution.daemonLost))

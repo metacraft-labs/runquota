@@ -240,6 +240,24 @@ type
       ## The tree's CPU time, largest single resident set and duration, from
       ## the wait that reaped its root. `totals.known` is false where the
       ## platform gave none.
+    leafCpuBeyondTotals*: bool
+      ## Linux: the tree's own cgroup leaf counted clearly more CPU than the
+      ## `rusage` of its root (`cpuBeyondRusage`), so processes ran that the
+      ## root never waited for. Judged before `totals` is raised to the
+      ## leaf's figures.
+    leafCpuProblem*: string
+      ## Linux: why the CPU of the tree's own cgroup leaf could not be read,
+      ## else "". `totals` then holds only the root's `rusage`, and nothing
+      ## tells whether processes are missing from it. That is not evidence
+      ## that some are, so it does not mark the finish, and the run is
+      ## recorded `complete`, which then means "not judged".
+      ## The reason is kept in one place: the line `runquota run`,
+      ## `runquota acquire -- CMD` and `runquota jobserver` print on stderr
+      ## (`leafCpuNote`), and so any log that holds it. A launcher without
+      ## output of its own, such as a program that uses the library, prints
+      ## nothing: there the reason is lost unless it reads this field. The
+      ## finish has no field for it yet; a recorded capture reason is where it
+      ## belongs.
     cpuProfile*: CpuProfile
       ## The tree's CPU use over time, when the `profiles` measurement is on
       ## and the platform can read the tree (Linux). Otherwise absent.
@@ -413,14 +431,54 @@ type
       ## The launcher's readings and judgement of the tree's memory cap
       ## (macOS; inactive elsewhere and when the launch has no cap).
     memoryCapWanted*: bool
-      ## The spec asked for a memory cap or a measurement.
+      ## The spec asked for a memory cap or a measurement, or the tree is
+      ## placed and the memory cap mode is not off (`memoryUnmeasured`).
     memoryClassify*: bool
       ## Linux: read the leaf's `memory.events.local` and `memory.peak`
       ## once the root is reaped, to classify the end (the tree is in a
       ## memory-capped leaf of its own, and the stage includes the reads).
 
+const
+  PartialTreeCpuFloorMicros* = 100_000'u64
+    ## The least CPU a leaf must count beyond its root's `rusage` before the
+    ## finish is taken as partly counted.
+  PartialTreeCpuShare* = 20'u64
+    ## ...and it must also exceed 1/20 (5%) of the `rusage`.
+
+func cpuBeyondRusage*(leafMicros, rusageMicros: uint64): bool =
+  ## Whether a tree's leaf counted more CPU (user + system) than its root's
+  ## `rusage` by more than the larger of 100 ms and 5% of the `rusage`. The
+  ## two are read by different clocks at slightly different instants, so a
+  ## small excess says nothing.
+  leafMicros > rusageMicros and
+    leafMicros - rusageMicros > max(PartialTreeCpuFloorMicros,
+      rusageMicros div PartialTreeCpuShare)
+
+func raiseTotalsToLeaf*(completion: var ProcessCompletion;
+                        leafUserMicros, leafSysMicros: uint64) =
+  ## Raises the totals' CPU to what the tree's own leaf counted. A leaf with
+  ## clearly more CPU than the `rusage` also says that the peak misses those
+  ## processes, so that is judged first. Without an `rusage` (`totals` not
+  ## known) there is nothing to compare or raise.
+  if not completion.totals.known:
+    return
+  completion.leafCpuBeyondTotals = cpuBeyondRusage(
+    leafUserMicros + leafSysMicros,
+    completion.totals.cpuUserMicros + completion.totals.cpuSysMicros)
+  completion.totals.cpuUserMicros =
+    max(completion.totals.cpuUserMicros, leafUserMicros)
+  completion.totals.cpuSysMicros =
+    max(completion.totals.cpuSysMicros, leafSysMicros)
+
+func leafCpuNote*(completion: ProcessCompletion): string =
+  ## What a launcher says when the leaf's CPU could not be read, else "".
+  if completion.leafCpuProblem.len == 0: ""
+  else: "the CPU of the command's cgroup could not be read, so processes " &
+    "it did not wait for may be missing from the recorded figures: " &
+    completion.leafCpuProblem
+
 func figuresCoverPartOfTree*(completion: ProcessCompletion): bool =
-  ## Whether the completion's peak and CPU may cover only part of the tree.
+  ## Whether the completion's own peak may cover only part of the tree.
   ##
   ## The wait for the root counts a descendant only once its parent reaped
   ## it, and a root that dies of a signal has usually reaped none, so a
@@ -430,6 +488,12 @@ func figuresCoverPartOfTree*(completion: ProcessCompletion): bool =
   ## still only the root's part. A Job Object's accounting covers the tree.
   ## The macOS footprint walk sees only the instants it looks at.
   ##
-  ## NOT SEEN HERE: a root that exits by itself without having reaped its
-  ## descendants (`timeout` after it killed its child).
-  completion.signaled and completion.memoryPeakSource != mpsJob
+  ## A root that exits by itself while descendants still run, or after other
+  ## processes reaped them (a `timeout` that fired), is told by the CPU its
+  ## leaf counted beyond its `rusage` (`leafCpuBeyondTotals`).
+  ##
+  ## NOT SEEN HERE: such descendants when they used little CPU, when the
+  ## tree had no leaf of its own, when the memory cap mode was off (nothing
+  ## is measured then), or when its CPU could not be read (`leafCpuProblem`).
+  (completion.signaled or completion.leafCpuBeyondTotals) and
+    completion.memoryPeakSource != mpsJob

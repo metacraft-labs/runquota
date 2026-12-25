@@ -34,7 +34,8 @@
 ## counted the tree, so the completion must say its figures cover only part
 ## of it (`figuresCoverPartOfTree`). With a leaf it must say so too: the
 ## leaf's peak is reported beside the completion's own, not in it. A root
-## that exits by itself makes no such claim.
+## that exits by itself makes no such claim, unless its leaf counted clearly
+## more CPU than its `rusage`: it left a busy process behind.
 ##
 ## Falsifying mutations (to be applied to the fix and observed to fail
 ## here): placing an uncapped tree in the group's `shared/` leaf (the peak is
@@ -44,7 +45,9 @@
 ## signalled case then reports the hook's memory there); not raising the
 ## totals from the leaf's `cpu.stat` (the CPU case then reads the killed root's few milliseconds);
 ## `figuresCoverPartOfTree` always false (the no-leaf case), or false for a
-## tree with a leaf (the signalled case).
+## tree with a leaf (the signalled case); judging the leaf's CPU after the
+## totals were raised to it, or not at all (the busy process left behind);
+## judging it in a leaf that is not the tree's own (the shared leaf).
 ##
 ## NO MOCKS: real git, a real hook, real processes and real cgroups of a
 ## test-owned root below the user's delegated subtree
@@ -140,6 +143,40 @@ when defined(linux):
       sleep(50)
       waited += 50
     false
+
+  proc leaveBusyChild(root, group: string; problem: var string;
+                      leaf = ""): ProcessCompletion =
+    ## A root that starts a process which uses 1 s of CPU, does not wait for
+    ## it and exits 0 while it still runs. Not a `timeout` root: it signals
+    ## its whole group, and who then reaps the hook, `git` or another
+    ## process, is a race.
+    ##
+    ## `problem` says what went wrong with the set-up, else "", and the case
+    ## checks it: a failed `check` in a proc would leave the case at [OK].
+    let marker = getTempDir() / ("rq-treepeak-" & group & "-" &
+      $getCurrentProcessId())
+    removeFile(marker)
+    var spec = commandSpec(["/bin/sh", "-c",
+      "\"$0\" --burn-hold 1000 3000 \"$1\" >/dev/null 2>&1 & " &
+      "i=0; while [ ! -e \"$1\" ] && [ $i -lt 400 ]; do sleep 0.05; " &
+      "i=$((i+1)); done", getAppFilename(), marker])
+    spec.cgroup = targetFor(CgroupRoot(state: crsExplicit, path: root),
+      group, sessionPriorityNormal, reclaimed = false)
+    var child = launchProcess(spec)
+    let name = child.info.cgroupPath.extractFilename
+    let placed =
+      if leaf.len > 0: name == leaf
+      else: name.startsWith(CapLeafPrefix)
+    result = child.waitForCompletion(60_000)
+    child.close()
+    problem =
+      if not placed: "the tree is in the leaf '" & name & "'"
+      elif not fileExists(marker): "the child did not use its CPU"
+      elif not result.exited or result.exitCode != 0:
+        "the root ended with exit code " & $result.exitCode & ", signal " &
+          $result.signal
+      else: ""
+    removeFile(marker)
 
   suite "a placed tree's peak on every end (Linux)":
     var reason = ""
@@ -248,6 +285,62 @@ when defined(linux):
         removeDir(repo)
         removeFile(marker)
 
+    test "a root that exits 0 and leaves a busy process behind: the figures cover part of the tree":
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        var problem = ""
+        let done = leaveBusyChild(testRoot, "left-busy", problem)
+        check problem == ""
+        check done.totals.cpuUserMicros >= 750_000'u64
+        check done.leafCpuBeyondTotals
+        check done.figuresCoverPartOfTree()
+
+    test "the same in a shared leaf: that leaf's CPU is not the tree's, nothing is marked":
+      # The tree is left in its group's shared leaf, which can hold other
+      # trees, by a stage that only the overhead gate uses.
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        putEnv(MemoryCapStageEnvVar, "controller")
+        defer: delEnv(MemoryCapStageEnvVar)
+        var problem = ""
+        let done = leaveBusyChild(testRoot, "left-busy-shared", problem,
+          leaf = SharedLeafName)
+        check problem == ""
+        check done.totals.cpuUserMicros < 750_000'u64
+        check not done.leafCpuBeyondTotals
+        check not done.figuresCoverPartOfTree()
+
+    test "how much more CPU in the leaf counts":
+      const Second = 1_000_000'u64
+      # Up to 2 s of `rusage` the 100 ms rule, above it the 5% rule.
+      check not cpuBeyondRusage(100_000, 0)
+      check cpuBeyondRusage(100_001, 0)
+      check not cpuBeyondRusage(Second + 100_000, Second)
+      check cpuBeyondRusage(Second + 100_001, Second)
+      check not cpuBeyondRusage(105 * Second, 100 * Second)
+      check cpuBeyondRusage(105 * Second + 1, 100 * Second)
+      # A leaf that counted less (the tree left it) says nothing.
+      check not cpuBeyondRusage(0, 100 * Second)
+
+    test "without an rusage nothing is raised and nothing is marked":
+      # Falsifying mutation: raising or judging whatever `totals.known` says.
+      const Second = 1_000_000'u64
+      var done = ProcessCompletion(exited: true)
+      done.raiseTotalsToLeaf(5 * Second, Second)
+      check done.totals == FinishTotals()
+      check not done.leafCpuBeyondTotals
+      check not done.figuresCoverPartOfTree()
+      # The same leaf beside a known `rusage` does both.
+      done.totals.known = true
+      done.raiseTotalsToLeaf(5 * Second, Second)
+      check done.totals.cpuUserMicros == 5 * Second
+      check done.totals.cpuSysMicros == Second
+      check done.leafCpuBeyondTotals
+
     test "no leaf: a signalled root says its figures cover part of the tree":
       # Needs no delegated controller: the tree is not placed at all.
       let marker = getTempDir() / ("rq-treepeak-noleaf-" &
@@ -293,5 +386,8 @@ when defined(linux):
         check done.memoryPeakBytes >= HookMiB.uint64 * MiB
         # wait4 sees a hook that was reaped: the old figure agrees here.
         check done.totals.maxRssBytes >= HookMiB.uint64 * MiB
+        # Every process was waited for: nothing says a part is missing.
+        check not done.leafCpuBeyondTotals
+        check not done.figuresCoverPartOfTree()
         removeDir(repo)
         removeFile(marker)

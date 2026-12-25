@@ -2949,6 +2949,29 @@ proc running*(child: LaunchedProcess): bool =
     false
 
 when defined(linux):
+  proc raiseCpuToLeaf(child: LaunchedProcess;
+                      completion: var ProcessCompletion) =
+    ## THE FINISH'S CPU IS THE TREE'S: the leaf's `cpu.stat` counts every
+    ## process that ran in it, reaped or not, so it bounds the totals from
+    ## below. A descendant that another process reaped is not in the root's
+    ## `rusage`: a `timeout` that fired, a SIGTERMed `git` carried a second of
+    ## CPU for an hour of clippy.
+    ##
+    ## Read once, before `close` removes the leaf, and apart from the memory
+    ## counters: every cgroup v2 leaf has `cpu.stat`, with or without a
+    ## memory controller. A leaf that cannot be read leaves the totals as the
+    ## `rusage` has them, and the reason in `leafCpuProblem`.
+    ##
+    ## NOT WITH THE MEMORY CAP MODE OFF, which measures nothing: such a tree
+    ## has a leaf of its own only for its CPU cap (`memoryUnmeasured`).
+    if not child.memoryCapWanted or child.info.cgroupPath.len == 0 or
+        not child.cgroupTarget.leafName.startsWith(CapLeafPrefix):
+      return
+    var leafUser, leafSys = 0'u64
+    if readLeafCpu(child.cgroupTarget, leafUser, leafSys,
+        completion.leafCpuProblem):
+      completion.raiseTotalsToLeaf(leafUser, leafSys)
+
   proc classifyMemoryCap(child: LaunchedProcess;
                          completion: var ProcessCompletion) =
     ## The memory-cap half of a completion: the leaf's own counters, read
@@ -2989,18 +3012,6 @@ when defined(linux):
     # `memoryPeakBytes` IS NOT FOLDED INTO `peakResidentMemoryBytes`. The
     # leaf's `memory.peak` counts the page cache its processes filled, so a
     # step that only reads a large file would be sized by that file.
-    # THE FINISH'S CPU IS THE TREE'S TOO: the leaf's `cpu.stat` counts every process that ran in it, reaped or not, so it
-    # bounds the totals from below. A root that ended before its tree was
-    # reaped (a `timeout` root that killed its child, a SIGTERMed `git`)
-    # carried a second of CPU for an hour of clippy.
-    var leafUser, leafSys = 0'u64
-    var cpuProblem = ""
-    if completion.totals.known and
-        readLeafCpu(child.cgroupTarget, leafUser, leafSys, cpuProblem):
-      completion.totals.cpuUserMicros =
-        max(completion.totals.cpuUserMicros, leafUser)
-      completion.totals.cpuSysMicros =
-        max(completion.totals.cpuSysMicros, leafSys)
     completion.capExceeded = verdict.capExceeded
     completion.capKilled = verdict.capKilled
     completion.capReached = verdict.capReached
@@ -3022,6 +3033,7 @@ proc buildCompletion(child: LaunchedProcess;
       child.processCount,
       child.telemetrySource)
     when defined(linux):
+      raiseCpuToLeaf(child, result)
       classifyMemoryCap(child, result)
       # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
       # process that ran there, a descendant re-parented away from the

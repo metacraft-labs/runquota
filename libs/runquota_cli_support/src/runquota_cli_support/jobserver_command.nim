@@ -3004,6 +3004,8 @@ proc runJobserverVerb(args: seq[string];
         printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
           lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded,
         killBytes = memoryCap.warnFirstKillBytes))
+        if completion.leafCpuProblem.len > 0:
+          stderr.writeLine("runquota jobserver: " & completion.leafCpuNote())
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,

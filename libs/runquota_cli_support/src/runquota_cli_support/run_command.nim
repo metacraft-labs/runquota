@@ -1242,6 +1242,8 @@ proc runRun*(args: seq[string];
       capBlock = completion.finishMemoryCap(memoryCap)
     elif overDeclared.len > 0:
       stderr.writeLine("runquota run: " & overDeclared)
+    if completion.leafCpuProblem.len > 0:
+      stderr.writeLine("runquota run: " & completion.leafCpuNote())
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,

@@ -1493,10 +1493,10 @@ proc readSmall(path: string): string =
   try: readFile(path) except IOError, OSError: ""
 
 const runquotaHideMemoryFile {.strdefine.} = ""
-  ## TESTS ONLY: the name of one memory interface file the launcher should
+  ## TESTS ONLY: the name of one interface file of a leaf the launcher should
   ## look for under a name that does not exist, so a test can stand for a
   ## kernel that lacks it (`memory.oom.group` before 4.19, `memory.peak`
-  ## before 5.19). Empty in every real build, where `memoryFile` is the
+  ## before 5.19) or for a `cpu.stat` that cannot be read. Empty in every real build, where `memoryFile` is the
   ## identity and costs nothing.
 
 proc memoryFile(name: string): string =
@@ -2281,7 +2281,7 @@ proc readLeafCpu*(target: CgroupTarget; userMicros, sysMicros: var uint64;
   userMicros = 0'u64
   sysMicros = 0'u64
   when defined(linux):
-    let path = target.leafPath / "cpu.stat"
+    let path = target.leafPath / memoryFile("cpu.stat")
     var text = ""
     var vanished = false
     if not readCgroupFile(path, text, problem, vanished):

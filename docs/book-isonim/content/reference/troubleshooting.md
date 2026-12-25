@@ -224,6 +224,23 @@ Incus proxy device forwards (one process per device, living as long as the
 container), or the client itself for a socket mounted into the container. A
 lost lease of that kind is released when that process exits.
 
+## The CPU of the command's cgroup could not be read
+
+```text
+runquota run: the CPU of the command's cgroup could not be read, so processes it did not wait for may be missing from the recorded figures: cannot open /sys/fs/cgroup/.../cpu.stat: Permission denied
+```
+
+The command ran normally. RunQuota compares the CPU its cgroup used with the
+CPU of the processes it waited for, to notice processes it left behind, and
+here it could not. The run is recorded `complete`, and for this run that means
+**not judged**, not that nothing is missing: its peak memory and CPU may be too
+low. An unreadable file does not show that something is missing, so the run is
+not recorded `degraded` either. This line is the only place the reason is
+kept, so keep the log if you size a lease from such a run. `runquota acquire`
+and `runquota jobserver` print it too, under their own names. A program that
+starts commands through the RunQuota library, without these launchers, prints
+nothing unless it does so itself.
+
 ## The published stats table says entries are stale
 
 ```text

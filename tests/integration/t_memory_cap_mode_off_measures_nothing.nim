@@ -20,13 +20,14 @@
 ## the mode (the off rows then have a leaf of their own); `applyMemoryCap` not
 ## passing `modeOff` on (the same); `modeOff` set whenever no cap applies (the
 ## "granted none" row is then unmeasured); `modeOff` left out for the host
-## file's mode (the host-file rows are then measured).
+## file's mode (the host-file rows are then measured); reading the CPU of
+## every leaf of a tree's own (the finish with a CPU cap is then marked).
 ##
 ## No mocks: the real launcher, real commands and real cgroups of a test-owned
 ## root (`delegatedMemoryTestRoot`). Linux only: elsewhere a tree has no cgroup.
 
 when defined(linux):
-  import std/[os, strutils, unittest]
+  import std/[os, strutils, times, unittest]
 
   import cgroup_test_root
   import runquota_core
@@ -37,6 +38,16 @@ when defined(linux):
 
   const Report = "cg=$(sed -n 's/^0:://p' /proc/self/cgroup); " &
     "[ -e \"/sys/fs/cgroup$cg/memory.max\" ] && m=1 || m=0; echo \"$cg $m\""
+
+  const BurnSeconds = 0.5
+
+  if paramCount() == 2 and paramStr(1) == "--burn":
+    # Its own CPU time, not the clock's, so a busy host changes nothing.
+    while cpuTime() < BurnSeconds: discard
+    writeFile(paramStr(2), "burnt")
+    # Still running, so nobody can have waited for it when the root ends.
+    sleep(3_000)
+    quit(0)
 
   type Row = object
     name: string
@@ -73,9 +84,10 @@ when defined(linux):
       Row(name: "the host file says off, the run names a size", grant: budget,
         hostMode: mcmOff, value: "4G", measured: true)]
 
-  proc launched(row: Row; root: string; capMilli = 0'u64):
+  proc launched(row: Row; root: string; capMilli = 0'u64;
+                command = @["/bin/sh", "-c", Report]):
       tuple[info: LaunchResult; done: ProcessCompletion] =
-    var spec = commandSpec(["/bin/sh", "-c", Report])
+    var spec = commandSpec(command)
     spec.cgroup = targetFor(CgroupRoot(state: crsExplicit, path: root),
       "mode", sessionPriorityNormal, reclaimed = false, capMilli = capMilli,
       launcherPid = getCurrentProcessId(), capSequence = 1)
@@ -141,6 +153,34 @@ when defined(linux):
         check done.stdout.strip().endsWith(" 0")
         check not done.memoryCapMeasured
         check removeTestRoot(root) == ""
+
+    for (row, marked) in [(rows[0], false), (rows[5], true)]:
+      test "a CPU cap, " & row.name & ": a finish that lacks CPU is " &
+          (if marked: "marked" else: "not judged"):
+        var reason = ""
+        let root = delegatedMemoryTestRoot(reason)
+        if root.len == 0:
+          echo "SKIPPED: " & reason
+          skip()
+        else:
+          # The root starts a busy process, does not wait for it and exits 0.
+          let marker = getTempDir() / ("rq-modeoff-" & $getCurrentProcessId())
+          removeFile(marker)
+          let (info, done) = row.launched(root, capMilli = 1000,
+            command = @["/bin/sh", "-c",
+              "\"$0\" --burn \"$1\" >/dev/null 2>&1 & " &
+              "i=0; while [ ! -e \"$1\" ] && [ $i -lt 400 ]; do " &
+              "sleep 0.05; i=$((i+1)); done", getAppFilename(), marker])
+          checkpoint "user " & $done.totals.cpuUserMicros & " us, sys " &
+            $done.totals.cpuSysMicros & " us; " & done.leafCpuProblem
+          check fileExists(marker)
+          check done.exited and done.exitCode == 0
+          check info.cgroupPath.isTreeLeafOf(info.cgroupPath.parentDir)
+          check done.leafCpuBeyondTotals == marked
+          check done.figuresCoverPartOfTree() == marked
+          check done.leafCpuProblem == ""
+          removeFile(marker)
+          check removeTestRoot(root) == ""
 else:
   import std/unittest
 
