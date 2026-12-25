@@ -50,6 +50,14 @@ type
     reason*: string
       ## Why no cap is applied (empty when one is): for the launcher's
       ## verbose output and the capability record, never an error.
+    fallback*: string
+      ## Why a cap in KILL mode fell back to advisory, or "": a `learned` or
+      ## `declared` grant whose kill figure the grant does not carry
+      ## (`killFigureBytes` is 0). The tree is then measured and warned
+      ## about, never killed. The launcher says this every time, and refuses
+      ## the run under `RUNQUOTA_STRICT`. Worded by what the grant lacks;
+      ## the launcher adds the daemon's protocol minor when that is the
+      ## cause.
     error*: string
       ## A value of `RUNQUOTA_MEMORY_CAP` that is none of the accepted ones.
       ## The launcher refuses to launch and prints this: a typo in a switch
@@ -190,6 +198,11 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
       result.capBytes = kill
     else:
       result.action = mcaAdvisory
+      result.fallback = "the grant's " &
+        (if grant.basis == mcbLearned: "learned" else: "declared") &
+            " cap of " &
+        $grant.capBytes & " bytes comes with no kill figure and no memory " &
+        "budget, so nothing can be enforced: the cap is advisory"
 
 proc applyMemoryCap*(spec: var CommandSpec; resolution: MemoryCapResolution) =
   ## Put the resolved cap on a launch. Nothing is applied for a resolution

@@ -562,6 +562,74 @@ proc printMemoryCapReport*(report: string) =
     stderr.write(report)
     flushFile(stderr)
 
+proc memoryCapFallbackNote(memoryCap: MemoryCapResolution;
+                           daemonMinor: uint16): string =
+  ## A kill-mode cap that fell back to advisory (`fallback`), with the
+  ## daemon's protocol minor named when that is why the grant lacks the
+  ## kill figure: a daemon below `WarnFirstMinor` sends none. "" when the
+  ## cap did not fall back.
+  if memoryCap.fallback.len == 0:
+    return ""
+  result = memoryCap.fallback
+  if daemonMinor < WarnFirstMinor:
+    result.add("; the daemon speaks protocol minor " & $daemonMinor &
+      ", older than the kill figure (minor " & $WarnFirstMinor &
+      "): a newer daemon sends it")
+
+proc memoryControllerProblem(root: CgroupRoot): string =
+  ## Linux: why the memory controller cannot reach a tree placed under
+  ## `root`, or "". A root inside a caller's limited cgroup L (`holder`) is
+  ## made ready by the launch, which enables `memory` below L where L has
+  ## it (`prepareHolder`), so L's own controllers decide; any other root,
+  ## its own or, before it exists, its parent's (`probeMemory`).
+  when defined(linux):
+    if root.holder.len > 0:
+      var listed = ""
+      try:
+        listed = readFile(root.holder / "cgroup.controllers")
+      except IOError, OSError:
+        discard
+      if "memory" notin listed.splitWhitespace():
+        return "the memory controller is not available in " & root.holder &
+          " (missing from its cgroup.controllers)"
+      return ""
+    let probe = probeMemory(root)
+    if probe.available: "" else: probe.problem
+  else:
+    ""
+
+proc memoryCapRefusal(memoryCap: MemoryCapResolution; fallbackNote: string;
+                      placement: TreePlacement; root: CgroupRoot): string =
+  ## Why `RUNQUOTA_STRICT` refuses this run's memory cap, or "": a cap
+  ## in kill mode that nothing would enforce.
+  ##
+  ## * It fell back to advisory: the grant carries no kill figure
+  ##   (`fallbackNote`, `memoryCapFallbackNote`).
+  ## * Linux: the tree is placed, but the memory controller does not reach
+  ##   its leaf, so no `memory.max` can be written
+  ##   (`memoryControllerProblem`).
+  ##
+  ## Not refused here: a cap off or advisory by choice, a run whose cap is
+  ## lifted (`RUNQUOTA_MEMORY_CAP=off`), and a nested launcher (its
+  ## parent's cap holds it).
+  ##
+  ## NOT REFUSED YET: a kill-mode cap on a tree that is not placed at all
+  ## (no cgroup root). Nothing enforces it either; the launch says "memory
+  ## cap not enforced" and runs. Refusing it would also refuse every STRICT
+  ## run that has no placement today, so it comes as a change of its own,
+  ## once those runs are placed.
+  if fallbackNote.len > 0:
+    return fallbackNote
+  if memoryCap.error.len > 0 or memoryCap.capBytes == 0'u64 or
+      memoryCap.action != mcaKill:
+    return ""
+  when defined(linux):
+    if placement.target.placed:
+      let problem = memoryControllerProblem(root)
+      if problem.len > 0:
+        return "the tree's cgroup leaf can hold no memory limit: " & problem
+  ""
+
 proc capNotEnforced(why, effect, wayOut: string): bool =
   ## A `--cap` this run cannot enforce, said before the command starts.
   ## With `RUNQUOTA_STRICT` set it is a REFUSAL: one line naming the reason
@@ -1016,6 +1084,27 @@ proc runRun*(args: seq[string];
         else: "none: " & memoryCap.reason) &
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
         "; " & capMode.reason else: ""))
+
+  # A MEMORY CAP IN KILL MODE THAT NOTHING WILL ENFORCE is refused under
+  # RUNQUOTA_STRICT, before anything starts and with the lease given back,
+  # as an unenforceable `--cap` is (`memoryCapRefusal`). A cap that fell
+  # back to advisory is said every time, STRICT or not.
+  let capFallback = memoryCap.memoryCapFallbackNote(
+    client.capabilities.protocolMinor)
+  if capFallback.len > 0:
+    stderr.writeLine("runquota run: memory cap falls back to advisory: " &
+      capFallback)
+  if strictRequested():
+    let refusal = memoryCapRefusal(memoryCap, capFallback, placement,
+      cgroupRoot)
+    if refusal.len > 0:
+      stderr.writeLine("runquota run: " & StrictEnvVar & " is set and the " &
+        "memory cap cannot be enforced: " & refusal & "; not running the " &
+        "command. Run with " & MemoryCapEnvVar & "=advisory to have it " &
+        "measured only, or without " & StrictEnvVar & ".")
+      lease.release()
+      session.closeSession()
+      return StrictRefusalExitCode
 
   # A --cap THIS LAUNCH CANNOT ENFORCE (`capNotEnforced`). With no cgroup
   # target the launch could not hold the tree to the width, and under
