@@ -34,10 +34,15 @@
 ## ``PeerIdentity``, which ``runquota_ipc`` fills from the kernel (a Unix
 ## socket) or from the peer process's token (a named pipe).
 
-import std/[options, tables]
+import std/[options, sequtils, sets, tables]
 
 import runquota_ipc
 import runquota_observation_store
+
+const DefaultOwnerReadRetryMillis* = 30_000'i64
+  ## The least time between two reads of an owner table that failed. A Hello
+  ## may ask for a retry but never shortens this, so no client can make the
+  ## daemon read without end.
 
 type
   KnownOwner* = object
@@ -59,6 +64,38 @@ type
       ## count is what makes "it never happened" checkable.
     records*: uint64
       ## ``users`` upserts handed out: first sightings plus renames.
+    unread*: bool
+      ## THE OWNER TABLE COULD NOT BE READ, so this ledger does not know who
+      ## holds which id. Until a read works (``recover``): every owner is
+      ## unrecorded, no ``users`` row is written, and no row that names an
+      ## owner is queued (``mayRecord``) -- a known owner's included, because
+      ## without the read a known owner cannot be told from a different
+      ## principal on its id.
+    unreadFailure*: ReadFailure
+      ## Why, as a kind; status shows this and never the database's text.
+    rowsDropped*: uint64
+      ## Rows that named an owner and were dropped because the ledger was
+      ## unread (``dropForUnread``).
+    readRetries*: uint64
+      ## Reads of the owner table tried after the first one failed.
+    lastReadAttemptMillis*: int64
+      ## On the MONOTONIC clock (the daemon's ``monoMillis``), so a wall
+      ## clock stepped back or forward neither stops retries nor makes them
+      ## come sooner.
+    readInFlight*: bool
+      ## A retry is running (``beginRetry`` .. ``finishRetry``): one at a
+      ## time.
+    refusedPrincipals*: HashSet[string]
+      ## Principals that a read after an unread spell showed to collide with
+      ## the stored holder of their id. Each is refused at its next request
+      ## (``isRefused``); leases it already holds run to their end.
+    unreadAlternates*: Table[int64, seq[OwnerPrincipal]]
+      ## Principals seen on an id WHILE UNREAD after another principal was
+      ## seen on it. Without the table neither sighting outranks the other,
+      ## so neither is refused at its Hello; the read decides
+      ## (``finishRetry``): a principal the table does not name for the id is
+      ## refused. With no row for the id the first sighting keeps it, as it
+      ## would have outside an unread spell.
 
   OwnerDecision* = object
     refusal*: string
@@ -78,7 +115,48 @@ proc toIpcKind*(kind: PrincipalKind): OwnerPrincipalKind =
 
 proc initOwnerLedger*(): OwnerLedger =
   OwnerLedger(known: initTable[int64, KnownOwner](), collisionsRefused: 0,
-    records: 0)
+    records: 0, unread: false, unreadFailure: rfNone,
+    refusedPrincipals: initHashSet[string](),
+    unreadAlternates: initTable[int64, seq[OwnerPrincipal]]())
+
+proc principalKey(principal: OwnerPrincipal): string =
+  $principal.kind & ":" & principal.principal
+
+proc markUnread*(ledger: var OwnerLedger; failure: ReadFailure;
+                 atMonoMillis: int64) =
+  ## The owner table could not be read; see ``unread``. Every owner already
+  ## known becomes unrecorded: nothing about who holds an id is trusted
+  ## until a read has worked.
+  ledger.unread = true
+  ledger.unreadFailure = failure
+  ledger.lastReadAttemptMillis = atMonoMillis
+  for ownerId in toSeq(ledger.known.keys):
+    ledger.known[ownerId].recorded = false
+
+proc mayRecord*(ledger: OwnerLedger): bool =
+  ## Whether a row that names an owner may be queued at all.
+  not ledger.unread
+
+proc dropForUnread*(ledger: var OwnerLedger) =
+  ## A row that named an owner was dropped because the ledger is unread.
+  inc ledger.rowsDropped
+
+proc retryDue*(ledger: OwnerLedger; atMonoMillis, intervalMillis: int64): bool =
+  ## Whether a read of the owner table may start now: the ledger is unread,
+  ## no read is running, and ``intervalMillis`` have passed since the last
+  ## (at exactly ``intervalMillis`` it may). Monotonic milliseconds.
+  ledger.unread and not ledger.readInFlight and
+    atMonoMillis - ledger.lastReadAttemptMillis >= intervalMillis
+
+proc beginRetry*(ledger: var OwnerLedger; atMonoMillis: int64) =
+  ## Claims the one retry; call only when ``retryDue``.
+  ledger.readInFlight = true
+  ledger.lastReadAttemptMillis = atMonoMillis
+  inc ledger.readRetries
+
+proc isRefused*(ledger: OwnerLedger; principal: OwnerPrincipal): bool =
+  ## A principal a read showed to collide (see ``refusedPrincipals``).
+  principalKey(principal) in ledger.refusedPrincipals
 
 proc seed*(ledger: var OwnerLedger; rows: openArray[UserRow]) =
   ## Loads what the store already knows, once, at startup.
@@ -119,13 +197,30 @@ proc decide*(ledger: var OwnerLedger; principal: OwnerPrincipal;
              captureEnabled: bool): OwnerDecision =
   ## What a Hello from ``principal`` requires. See the module header.
   result = OwnerDecision(refusal: "", statement: "")
+  if ledger.isRefused(principal):
+    result.refusal = "owner id " & $principal.ownerId &
+      " is held by another principal in the owner table; refusing " &
+      $principal.kind & " " & principal.principal &
+      " rather than let two accounts share one scope"
+    return
   let present = ledger.known.hasKey(principal.ownerId)
   let known =
     if present: ledger.known[principal.ownerId]
     else: KnownOwner(principal: principal, name: none(string),
       recorded: false)
-  if present and (known.principal.kind != principal.kind or
-      known.principal.principal != principal.principal):
+  let other = present and (known.principal.kind != principal.kind or
+    known.principal.principal != principal.principal)
+  if other and ledger.unread:
+    # WHILE UNREAD NO SIGHTING OUTRANKS ANOTHER: the first Hello on an id
+    # must not lock out the principal the table will name. Both are served,
+    # nothing is written for either, and the read decides
+    # (``unreadAlternates``, ``finishRetry``).
+    var alternates = ledger.unreadAlternates.getOrDefault(principal.ownerId)
+    if not alternates.anyIt(principalKey(it) == principalKey(principal)):
+      alternates.add(principal)
+    ledger.unreadAlternates[principal.ownerId] = alternates
+    return
+  if other:
     inc ledger.collisionsRefused
     result.refusal = "owner id " & $principal.ownerId &
       " is already held by " & $known.principal.kind & " " &
@@ -139,7 +234,9 @@ proc decide*(ledger: var OwnerLedger; principal: OwnerPrincipal;
   if name.isSome:
     remembered.observedName = name
   ledger.known[principal.ownerId] = remembered
-  if not captureEnabled:
+  if not captureEnabled or ledger.unread:
+    # Unread: remembered with its name, UNRECORDED, and nothing is written;
+    # ``recover`` decides it once the table has been read.
     return
   let renamed = name.isSome and known.name != name
   if known.recorded and not renamed:
@@ -177,7 +274,7 @@ proc pending*(ledger: OwnerLedger; ownerId: int64; atUnixMillis: int64):
   ## nothing is owed (recorded, or an owner this ledger never saw). Queue it,
   ## then ``confirm`` it, exactly like a ``decide`` statement.
   result.statement = ""
-  if not ledger.known.hasKey(ownerId):
+  if ledger.unread or not ledger.known.hasKey(ownerId):
     return
   let entry = ledger.known[ownerId]
   if entry.recorded:
@@ -193,3 +290,48 @@ proc unrecorded*(ledger: OwnerLedger): seq[int64] =
   for ownerId, entry in ledger.known.pairs:
     if not entry.recorded:
       result.add(ownerId)
+
+proc finishRetry*(ledger: var OwnerLedger; read: UsersRead) =
+  ## The end of a read ``beginRetry`` claimed. A failed read leaves the
+  ## ledger unread (its kind updated). A read that worked RECOVERS it:
+  ## every owner remembered meanwhile is checked against the table as at its
+  ## Hello. One whose id the table gives to another principal is refused
+  ## from now on (``refusedPrincipals``) and counted; nothing is written
+  ## for it, and the stored principal is the one kept. Every other owner
+  ## stays unrecorded, so its row is owed and ``pending`` hands it out
+  ## ahead of its next row.
+  ledger.readInFlight = false
+  if not read.ok:
+    ledger.unreadFailure = read.failure
+    return
+  var stored = initTable[int64, UserRow]()
+  for row in read.rows:
+    stored[row.ownerUid] = row
+  # THE ALTERNATES FIRST, against the holder the table names, or with no
+  # row against the first sighting, while that is still known.
+  for ownerId, alternates in ledger.unreadAlternates.pairs:
+    let holder =
+      if stored.hasKey(ownerId):
+        principalKey(OwnerPrincipal(ownerId: ownerId,
+          kind: toIpcKind(stored[ownerId].principalKind),
+          principal: stored[ownerId].principal))
+      elif ledger.known.hasKey(ownerId):
+        principalKey(ledger.known[ownerId].principal)
+      else: ""
+    for alternate in alternates:
+      if principalKey(alternate) != holder:
+        ledger.refusedPrincipals.incl(principalKey(alternate))
+        inc ledger.collisionsRefused
+  ledger.unreadAlternates.clear()
+  for ownerId in toSeq(ledger.known.keys):
+    let seen = ledger.known[ownerId]
+    if stored.hasKey(ownerId):
+      let row = stored[ownerId]
+      if toIpcKind(row.principalKind) != seen.principal.kind or
+          row.principal != seen.principal.principal:
+        ledger.refusedPrincipals.incl(principalKey(seen.principal))
+        inc ledger.collisionsRefused
+        ledger.known.del(ownerId)
+  ledger.unread = false
+  ledger.unreadFailure = rfNone
+  ledger.seed(read.rows)

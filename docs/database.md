@@ -526,6 +526,43 @@ lost with it: the writer puts it back at the front of its next pass, for up
 to five passes, and only then counts it in `owner_records_lost` and hands the
 owner back to the daemon, which owes it a row again.
 
+**When `users` cannot be read.** The daemon reads `users` once, when it opens
+the store, to seed the ledger it judges every Hello against. A read that fails
+— a damaged page, an unreadable file, a lock held past the busy timeout, or a
+row that does not decode — is not taken for an empty table. Until a read works:
+
+- leases are granted as always; admission does not read `users`;
+- a Hello is accepted and its owner remembered, but no `users` row is written,
+  and every row that names an owner is dropped and counted in
+  `owner_rows_dropped`, a known owner's included: without the table the daemon
+  cannot tell a known owner from a different principal on its id;
+- a Hello from a second principal on an id already seen is accepted too:
+  without the table neither outranks the other, so the first to connect does
+  not lock out the one the table names;
+- what is scoped to an owner answers unavailable, with the reason: the stats
+  subjects executions, extension rows and export, the sizing export, a fleet
+  consent change, and a benchmark record (`runquota bench record`), which
+  would write a row naming its owner. A distribution, a ranking, a sizing
+  profile and a sizing replay are aggregates and are still answered;
+- the daemon reads the table again, off its lock, at most once every 30
+  seconds on a monotonic clock and one read at a time; a request may ask for
+  a read but never makes one come sooner;
+- the `observations` inspection subject shows `owner_table: "unread"`, the
+  kind of failure in `owner_table_failure`, `owner_table_retries`, and
+  `store_healthy: false`. Kinds and counts only: the database's own text,
+  which can name the file, is in the daemon's log.
+
+Once a read works, every owner remembered meanwhile is judged as at its Hello.
+One whose id the table gives to a different principal, or, where the table
+has no row for the id, any principal but the first seen on it, gets no row and
+is counted in `owner_collisions_refused`. From its next request on, every
+request it makes is refused, whatever its kind, on the connection it already
+holds and at any later Hello, except ending a lease: the leases it already
+holds run to their end, and nothing they finish is recorded. A request already
+under way when the read refuses its principal is refused too, before it writes,
+creates or answers anything. Every other owner gets its row, and recording
+resumes. Rows dropped meanwhile are not recovered.
+
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name
 the daemon resolves for a connecting principal differs from the stored one, the
@@ -909,7 +946,7 @@ Two consumers share one interface, differing in aggregation rather than in
 mechanism: a **resource distribution** over a stats key, for admission, and
 **rows and rankings**, for the human and agent surfaces.
 
-Four rules shape every answer:
+Five rules shape every answer:
 
 - **Host qualification.** Every response carries the host profile identity of
   the rows it summarises, and rows from two hardware profiles are never pooled
@@ -926,6 +963,11 @@ Four rules shape every answer:
 - **Client estimates are not second-guessed.** An estimate supplied with a lease
   request is used unmodified — never clamped against the daemon's learned table.
   The learned estimate is the fallback when none is supplied.
+- **As of its own read.** A stats or sizing answer reads the store as of its
+  own read, not as of the moment the question was asked. The daemon drains
+  the observation writer when the question arrives and then reads outside
+  its lock, so a row recorded between the question and the read may be in
+  the answer, and a row recorded after the read is not.
 
 The reader boundary is enforced by inspection rather than by review:
 `tests/unit/t_observation_store_reader_boundary.nim` walks `libs/` and `apps/` —

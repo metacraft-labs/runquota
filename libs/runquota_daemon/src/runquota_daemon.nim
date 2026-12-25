@@ -731,6 +731,79 @@ type
       ## every row it writes; empty when detection established none.
     identityReport*: string
     users*: seq[UserRow]
+    usersRead*: bool
+      ## The owner table was read. False with ``capture`` on means the read
+      ## FAILED, which is not the same as a table with no rows: the owner
+      ## ledger then starts unread (``OwnerLedger.unread``).
+    usersFailure*: ReadFailure
+
+const OwnerReadPauseEnvVar* = "RUNQUOTA_TEST_OWNER_READ_PAUSE"
+  ## TEST ONLY. Names a file `P`. ``ownerReadPausePoint`` then creates
+  ## `P.reached` and waits until `P` exists, so a test can change the store
+  ## between the open-time check and the first read of the owner table, the
+  ## one window in which that read can fail while the store opened. Unset,
+  ## the pause point does nothing. The wait is bounded (60 s): a test that
+  ## never releases it gets a daemon that goes on by itself.
+
+const OwnerReadRetryEnvVar* = "RUNQUOTA_TEST_OWNER_READ_RETRY_MS"
+  ## TEST ONLY. The least time between two reads of an owner table that
+  ## failed, in milliseconds, in place of ``DefaultOwnerReadRetryMillis``,
+  ## so a test of the spacing does not take 30 s a round.
+
+const RoutePauseEnvVar* = "RUNQUOTA_TEST_ROUTE_PAUSE"
+  ## TEST KNOB, gated like ``OwnerReadPauseEnvVar``: holds the first
+  ## extension declaration that passes the frame loop's gate BETWEEN the gate
+  ## and its route, so a test can make a refusal fall in that window
+  ## (``routeRefusal``). Writes ``<path>.reached``, waits for ``<path>`` at
+  ## most 60 s, then continues on its own.
+
+var routePauseUsed: Atomic[bool]
+
+proc routePausePoint() =
+  let path = getEnv(RoutePauseEnvVar)
+  if path.len == 0 or routePauseUsed.exchange(true):
+    return
+  stderr.writeLine("runquotad: test knob " & RoutePauseEnvVar & " is set: " &
+    "pausing one declaration between the gate and its route")
+  writeFile(path & ".reached", "")
+  var waited = 0
+  while not fileExists(path) and waited < 60_000:
+    sleep(20)
+    waited += 20
+
+proc ownerReadPausePoint() =
+  ## See ``OwnerReadPauseEnvVar``.
+  let gate = getEnv(OwnerReadPauseEnvVar)
+  if gate.len == 0:
+    return
+  stderr.writeLine("runquotad: test knob " & OwnerReadPauseEnvVar &
+    " is set: pausing before the first read of the owner table")
+  writeFile(gate & ".reached", $getCurrentProcessId() & "\n")
+  var waited = 0
+  while not fileExists(gate) and waited < 60_000:
+    sleep(20)
+    waited += 20
+
+var ownerLedgerUnread: Atomic[bool]
+  ## Mirrors ``owners.unread`` so that a connection worker can see, without
+  ## the daemon lock, whether a retry of the owner-table read may be due.
+var ownerPrincipalsRefused: Atomic[bool]
+  ## Set once a read after an unread spell refused a principal
+  ## (``owners.refusedPrincipals``): from then on every frame asks
+  ## ``collidedPrincipalRefusal`` before any route does any work. Until then
+  ## nothing can be refused, and no frame pays for the lock.
+
+proc ownerReadRetryMillis*(): int64 =
+  ## See ``OwnerReadRetryEnvVar``.
+  let knob = getEnv(OwnerReadRetryEnvVar)
+  if knob.len > 0:
+    try:
+      let millis = parseBiggestInt(knob)
+      if millis > 0:
+        return millis
+    except ValueError:
+      discard
+  DefaultOwnerReadRetryMillis
 
 proc openCapture*(config: DaemonConfig; createParent: bool;
                   bootId: string): CaptureSetup =
@@ -898,7 +971,17 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
         result.store.ensureHostHardware(identity.hostId, hardware)
       startObservationWriter(result.store.path,
         config.observationQueueCapacity)
-      result.users = result.store.readUsers()
+      ownerReadPausePoint()
+      let usersRead = result.store.readUsersChecked()
+      result.users = usersRead.rows
+      result.usersRead = usersRead.ok
+      result.usersFailure = usersRead.failure
+      if not usersRead.ok:
+        # The database's own text, which can name the file, goes to the log
+        # only; status shows the kind.
+        stderr.writeLine("runquotad: observation store: the owner table " &
+          "could not be read (" & $usersRead.failure & "): " & usersRead.error &
+          "; no row that names an owner is recorded until a read works")
       # Ambient load sampling. Host-wide totals only: the
       # daemon is a lease authority and does not inspect client process
       # trees, so `self_*` comes from what clients report about themselves
@@ -1001,6 +1084,9 @@ proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64)
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow)
   ## Defined with the rest of the run bookkeeping, below.
 
+proc monoMillis(): int64
+  ## Defined with the clocks below; declared here for ``installCapture``.
+
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## Hands the result of ``openCapture`` to the daemon. The caller holds
   ## whatever lock guards ``daemon``. From here on
@@ -1014,7 +1100,15 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # while the store was still being verified was judged against only the
   # owners seen by THIS daemon; see `docs/database.md`, "When the endpoint
   # appears".
-  daemon.owners.seed(setup.users)
+  #
+  # A READ THAT FAILED IS NOT AN EMPTY TABLE. Seeding from it would let any
+  # principal take any id; the ledger starts unread instead and is
+  # recovered by a later read (`retryOwnerRead`).
+  if setup.store.captureEnabled and not setup.usersRead:
+    daemon.owners.markUnread(setup.usersFailure, monoMillis())
+    ownerLedgerUnread.store(true)
+  else:
+    daemon.owners.seed(setup.users)
   # AND EVERY OWNER IT SAW BEFORE THEN IS STILL OWED ITS ROW. A Hello
   # answered while the store was being verified remembered its principal
   # but could write nothing; that connection may now register sessions and
@@ -1125,6 +1219,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
     observationRunsOwed: initTable[string, string](),
+    observationRunsHeld: initTable[string, Option[OwnerPrincipal]](),
     observationRunOwners: initTable[string, Option[int64]](),
     observationRunLosses: initTable[uint64, int64](),
     observationRunExtensionRowTally:
@@ -5042,6 +5137,28 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # nowhere a caller could ask.
     "\"store_report\":" &
       jsonEscape(observationStoreReport(daemon.observationStore)) & "," &
+    # WHETHER THE STORE CAN BE READ, which `store_status` cannot say: a store
+    # that is open may still fail its reads. KINDS AND COUNTS ONLY; the
+    # database's own text, which can name the file, is in the daemon's log.
+    # `store_healthy` is false while the owner table cannot be read or the
+    # latest read failed. While `owner_table` is `unread`, every row that
+    # names an owner is dropped and counted in `owner_rows_dropped`, and
+    # the table is read again at most every 30 s (`owner_table_retries`).
+    "\"store_healthy\":" & $(not daemon.owners.unread and
+      (daemon.observationStore.isNil or
+        daemon.observationStore.lastReadFailure == rfNone)) & "," &
+    "\"store_read_failures\":" &
+      $(if daemon.observationStore.isNil: 0'i64
+      else: daemon.observationStore.readFailures) & "," &
+    "\"store_read_failure\":" & jsonEscape($(
+      if daemon.observationStore.isNil: rfNone
+      else: daemon.observationStore.lastReadFailure)) & "," &
+    "\"owner_table\":" & jsonEscape(
+      if daemon.owners.unread: "unread" else: "read") & "," &
+    "\"owner_table_failure\":" & jsonEscape($daemon.owners.unreadFailure) &
+      "," &
+    "\"owner_rows_dropped\":" & $daemon.owners.rowsDropped & "," &
+    "\"owner_table_retries\":" & $daemon.owners.readRetries & "," &
     "\"write_stats_disabled\":" & $(daemon.config.writeStatsDisabled) & "," &
     "\"fleet\":" & daemon.fleetJson() & "," &
     "\"accepted\":" & $daemon.observationsAccepted & "," &
@@ -5212,6 +5329,20 @@ const
     ## frame limit with room for the envelope; a larger export is read in
     ## pages (`offset`).
 
+const OwnerScopedStatsSubjects* = {statsSubjectExecutions,
+    statsSubjectExtensionRows, statsSubjectExport}
+  ## The stats subjects whose rows are scoped to their owner. While the owner
+  ## table cannot be read (``owners.unread``) they answer unavailable: the
+  ## daemon cannot vouch for whose rows are whose. A distribution and a
+  ## ranking are aggregates over a key and stay.
+
+proc ownerTableUnavailable*(failure: ReadFailure): Diagnostic =
+  ## The answer to an owner-scoped question while the owner table cannot be
+  ## read. The kind only; the database's text stays in the daemon's log.
+  diagnostic(diagUnavailable,
+    "owner-scoped answers are unavailable: the owner table cannot be read (" &
+      $failure & ")", "try again later; runquota status shows why")
+
 type SizingSnapshot = object
   ## Everything a sizing answer needs from the daemon, taken under
   ## `sharedDaemon.lock` in microseconds; the answer itself
@@ -5228,6 +5359,10 @@ type SizingSnapshot = object
   writeBytesPerSec: int64
   openRunIds: HashSet[string]
   takenAtUnixMillis: int64
+  ownersUnread: bool
+    ## The owner table cannot be read (``owners.unread``): an export, which
+    ## is rows scoped to their owner, is not answered.
+  ownersUnreadFailure: ReadFailure
 
 proc sizingSnapshot(daemon: RunQuotaDaemon): SizingSnapshot =
   result.captureOn = daemon.observationCaptureEnabled()
@@ -5243,6 +5378,8 @@ proc sizingSnapshot(daemon: RunQuotaDaemon): SizingSnapshot =
     if daemon.observationRunIds.hasKey(id):
       result.openRunIds.incl(daemon.observationRunIds[id])
   result.takenAtUnixMillis = unixMillisNow()
+  result.ownersUnread = daemon.owners.unread
+  result.ownersUnreadFailure = daemon.owners.unreadFailure
 
 proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
                   msg: QuerySizingMessage; refusal: var string;
@@ -5270,6 +5407,12 @@ proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
   if snap.verifying:
     notReady = "observation store not ready: it is still being verified; " &
       "ask again shortly"
+    return ""
+  # AN EXPORT IS ROWS, each its owner's: while the owner table cannot be
+  # read nobody can vouch for whose they are. A profile and a replay are
+  # aggregates and are answered.
+  if msg.what == swExport and snap.ownersUnread:
+    notReady = ownerTableUnavailable(snap.ownersUnreadFailure).message
     return ""
   let q =
     if msg.quantilePpm == 0'u32: DefaultSizingQuantile
@@ -5368,17 +5511,23 @@ proc answerSizing(snap: SizingSnapshot; context: ConnectionContext;
       body.add(line)
     body & "]}"
 
+proc lastErrorOrEmpty(store: ObservationStore): string =
+  if store.isNil: "" else: store.lastError
+
+proc foldAnswerHandle(daemon: var RunQuotaDaemon; handle: ObservationStore;
+                      captureOn: bool; lastErrorBefore: string)
+
 proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                   msg: QuerySizingMessage; refusal: var string;
                   notReady: var string): string =
   ## The same answer for a caller that already owns the daemon
-  ## (`handleConnection`, the single-owner entry): the snapshot and the
-  ## answer in one step. The shared daemon answers through
-  ## `handleSizingQuery`, off the lock, with the same two procs.
-  answerSizing(daemon.sizingSnapshot(), context, msg, refusal, notReady)
-
-proc lastErrorOrEmpty(store: ObservationStore): string =
-  if store.isNil: "" else: store.lastError
+  ## (`handleConnection`, the single-owner entry): the snapshot, the answer
+  ## and the fold in one step. The shared daemon answers through
+  ## `handleSizingQuery`, off the lock, with the same three procs.
+  let snap = daemon.sizingSnapshot()
+  let lastErrorBefore = snap.store.lastErrorOrEmpty()
+  result = answerSizing(snap, context, msg, refusal, notReady)
+  daemon.foldAnswerHandle(snap.store, snap.captureOn, lastErrorBefore)
 
 type StatsSnapshot = object
   ## What a stats answer needs from the daemon, copied under the lock, so the
@@ -5581,15 +5730,17 @@ proc answerStats(snap: StatsSnapshot; context: ConnectionContext;
         "the transport did not report peer credentials",
         "a uid-scoped query is answered empty rather than widened")
 
-proc foldStatsHandle(daemon: var RunQuotaDaemon; snap: StatsSnapshot;
-                     lastErrorBefore: string) =
-  ## WHAT THE ANSWER'S OWN HANDLE LEARNED GOES BACK TO THE DAEMON'S STORE,
+proc foldAnswerHandle(daemon: var RunQuotaDaemon; handle: ObservationStore;
+                      captureOn: bool; lastErrorBefore: string) =
+  ## WHAT AN ANSWER'S OWN HANDLE LEARNED GOES BACK TO THE DAEMON'S STORE,
   ## under the lock, as a declaration's does (`declareClientExtension`): its
   ## registry reads, the registry entries it read (the higher version wins),
-  ## a new error, and a status that fell from `open` while the daemon's
-  ## store still says `open`. Under the lock the answer used the daemon's
-  ## own handle, so none of this was lost; off it, nothing else carries it.
-  let handle = snap.store
+  ## a new error, a status that fell from `open` while the daemon's store
+  ## still says `open`, its failed reads, and the kind of its latest read
+  ## when it read at all. Under the lock an answer used the daemon's own
+  ## handle, so none of this was lost; off it, nothing else carries it. Every
+  ## answer read off the lock comes back through here: stats
+  ## (`handleStatsQuery`) and sizing (`handleSizingQuery`).
   let store = daemon.observationStore
   if handle.isNil or store.isNil:
     return
@@ -5600,9 +5751,16 @@ proc foldStatsHandle(daemon: var RunQuotaDaemon; snap: StatsSnapshot;
       store.rememberExtension(row)
   if handle.lastError.len > 0 and handle.lastError != lastErrorBefore:
     store.lastError = handle.lastError
-  if snap.captureOn and handle.status != ssOpen and store.status == ssOpen:
+  if captureOn and handle.status != ssOpen and store.status == ssOpen:
     store.status = handle.status
     store.report = handle.report
+  store.readFailures += handle.readFailures
+  if handle.readsAttempted > 0:
+    store.lastReadFailure = handle.lastReadFailure
+
+proc foldStatsHandle(daemon: var RunQuotaDaemon; snap: StatsSnapshot;
+                     lastErrorBefore: string) =
+  daemon.foldAnswerHandle(snap.store, snap.captureOn, lastErrorBefore)
 
 proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
@@ -6542,19 +6700,29 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   daemon.cpuEstimateTeachers.mgetOrPut(key, @[]).addOwner(
     ownerIdOf(lease.peer))
 
-proc queueRunRow(daemon: var RunQuotaDaemon; row: RunRow) =
+proc queueRunRow(daemon: var RunQuotaDaemon; row: RunRow;
+                 principal: Option[OwnerPrincipal]) =
   ## Queues a run's ``runs`` row, or keeps it OWED when the writer refuses
   ## it at the door (a full queue, the allocator), to be offered again
   ## ahead of the run's next row (``runRowQueued``). An owed row is counted
   ## dropped once, when it is forgotten unwritten (``forgetOwedRun``), not at
   ## every refusal: one that reaches the store in the end was never lost.
   let statement = runInsertStatement(row)
+  # A RUN THAT NAMES AN OWNER IS HELD WHILE THE OWNER LEDGER IS UNREAD: the
+  # daemon cannot tell whether that owner is who the owner table says holds
+  # its id (`owners.unread`). Held, owed and unwritten; ``runRowQueued``
+  # then keeps every row of the run out of the writer.
+  if row.ownerUid.isSome and daemon.owners.unread:
+    daemon.observationRunsOwed[row.runId] = statement
+    daemon.observationRunsHeld[row.runId] = principal
+    return
   if not enqueueRunStatement(statement, row.runId, countRefusal = false):
     daemon.observationRunsOwed[row.runId] = statement
 
 proc forgetOwedRun(daemon: var RunQuotaDaemon; runId: string) =
   ## The run is over, and a row still owed for it never will be written:
   ## counted dropped, daemon-wide, once.
+  daemon.observationRunsHeld.del(runId)
   if daemon.observationRunsOwed.hasKey(runId):
     daemon.observationRunsOwed.del(runId)
     noteObservationsDropped()
@@ -6591,6 +6759,21 @@ proc runRowQueued(daemon: var RunQuotaDaemon; runId: string): bool =
     else:
       # Its run has ended: nothing will name it again.
       noteObservationsDropped()
+  if daemon.observationRunsHeld.hasKey(runId):
+    # HELD WHILE THE OWNER LEDGER WAS UNREAD (`queueRunRow`). Still unread:
+    # the caller's row names an owner nobody can vouch for, and is dropped
+    # and counted. Read since: a principal the read showed to collide gets
+    # nothing written, ever; any other has its run written now, after its
+    # owner's row.
+    if daemon.owners.unread:
+      daemon.owners.dropForUnread()
+      return false
+    let principal = daemon.observationRunsHeld[runId]
+    if principal.isSome and daemon.owners.isRefused(principal.get):
+      daemon.observationRunsOwed.del(runId)
+      daemon.owners.dropForUnread()
+      return false
+    daemon.observationRunsHeld.del(runId)
   if not daemon.observationRunsOwed.hasKey(runId):
     return true
   # ITS OWNER'S `users` ROW FIRST: a run row is owed because a batch was
@@ -6673,7 +6856,7 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     # no executions is still its owner's: sizing scopes candidate runs by
     # it. Its `users` row is queued ahead of this one (above).
     ownerUid: owner
-  ))
+  ), principal)
 
 proc noteRunLoss(daemon: var RunQuotaDaemon; sessionId: uint64;
                  count = 1'i64) =
@@ -7426,7 +7609,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
     droppedObservations: int64(msg.droppedObservations) + int64(contradictory),
     # From peer credentials, like the rows' own `owner_uid` below.
     ownerUid: ownerIdOf(context.peer)
-  ))
+  ), ownerPrincipalOf(context.peer))
   var refused = 0'i64
   for record in msg.records:
     # THE RUN'S ROW AHEAD OF EVERY RECORD THAT NAMES IT. A record whose run
@@ -10216,8 +10399,65 @@ proc applyGrowth(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
       encodeGrowthExpectation(daemon.growthExpectation(change.commandStatsId)))
 
+proc collidedPrincipalRefusal(daemon: RunQuotaDaemon;
+    context: ConnectionContext; kind: RqspMessageKind): Option[Diagnostic] =
+  ## A PRINCIPAL THE OWNER TABLE SHOWED TO COLLIDE, after an unread spell in
+  ## which its Hello could not be checked, is refused from its next request
+  ## on. Ending a lease is not refused: the leases it holds run to their end
+  ## (nothing it finishes is recorded; `runRowQueued`). Every route that
+  ## answers a request asks this, the off-lock ones included
+  ## (`handleStatsQuery`).
+  let requester = ownerPrincipalOf(context.peer)
+  if requester.isSome and daemon.owners.isRefused(requester.get) and
+      kind notin {rqReleaseLease, rqLeaseFinished}:
+    return some(diagnostic(diagDenied,
+      "owner id " & $requester.get.ownerId & " is held by another " &
+        "principal in the owner table; refusing " & $requester.get.kind &
+        " " & requester.get.principal,
+      "owner ids are hashes of the principal (runquota_core/owner_id) and " &
+        "a collision is refused, never merged"))
+  none(Diagnostic)
+
+proc statsRefusal(daemon: RunQuotaDaemon; context: ConnectionContext;
+                  msg: StatsQueryMessage): Option[Diagnostic] =
+  ## What refuses a stats query before it is answered: a collided principal,
+  ## or an owner-scoped subject while the owner table cannot be read.
+  result = daemon.collidedPrincipalRefusal(context, rqStatsQuery)
+  if result.isNone and daemon.owners.unread and
+      msg.subject in OwnerScopedStatsSubjects:
+    result = some(ownerTableUnavailable(daemon.owners.unreadFailure))
+
+const UnreadRefusedKinds* = {rqRecordBenchmark}
+  ## Off-lock routes refused outright while the owner table cannot be read
+  ## (``routeRefusal``): a benchmark row names its owner. A consent change
+  ## and a sizing export are refused by their own routes, with the same
+  ## reason, as part of what they look at.
+
+proc routeRefusal*(daemon: RunQuotaDaemon; context: ConnectionContext;
+                   kind: RqspMessageKind): Option[Diagnostic] =
+  ## WHAT EVERY OFF-LOCK ROUTE ASKS, under the lock, in the same hold in
+  ## which it takes what its effect needs. The frame loop's gate is a first
+  ## line only: a refusal can fall between it and the route.
+  ##
+  ## WHY ONE HOLD IS ENOUGH. A refusal falls only when a read recovers an
+  ## unread ledger (``finishRetry``, under this lock), and a ledger never
+  ## becomes unread again. A route that sees the table READ and its principal
+  ## not refused can therefore not be refused later; a route that sees it
+  ## UNREAD is refused here if it is a benchmark record
+  ## (``UnreadRefusedKinds``); a route that answers from a read made off the
+  ## lock asks again under the lock before the answer leaves (sizing and
+  ## stats, at their fold), and the growth route before it applies.
+  result = daemon.collidedPrincipalRefusal(context, kind)
+  if result.isNone and daemon.owners.unread and kind in UnreadRefusedKinds:
+    result = some(ownerTableUnavailable(daemon.owners.unreadFailure))
+
 proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
                    context: var ConnectionContext; frame: RqspFrame) =
+  let collided = daemon.collidedPrincipalRefusal(context,
+    frame.header.messageKind)
+  if collided.isSome:
+    connection.sendError(frame.header.requestId, collided.get)
+    return
   case frame.header.messageKind
   of rqRegisterSession:
     var msg: RegisterSessionMessage
@@ -11347,6 +11587,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid StatsQuery payload"))
       return
+    let refusal = daemon.statsRefusal(context, msg)
+    if refusal.isSome:
+      connection.sendError(frame.header.requestId, refusal.get)
+      return
     connection.sendResponse(
       rqStatsResponse,
       frame.header.requestId,
@@ -11510,6 +11754,58 @@ type
       ## after it is ended at once rather than served.
 
 var sharedDaemon: SharedDaemon
+
+proc retryOwnerRead() =
+  ## READS THE OWNER TABLE AGAIN, OFF THE DAEMON LOCK, when the first read
+  ## failed (``owners.unread``). Asked for by every request a connection
+  ## makes, Hello included; the ledger grants at most one read per
+  ## ``ownerReadRetryMillis`` and one at a time (``retryDue``), so no client
+  ## can make the daemon read without end. The lock is held only to claim
+  ## the read and to fold its result back, never for the read itself: no
+  ## lease decision waits behind it.
+  if not ownerLedgerUnread.load:
+    return
+  var handle: ObservationStore = nil
+  acquire(sharedDaemon.lock)
+  try:
+    let now = monoMillis()
+    if sharedDaemon.daemon.observationStore.captureEnabled and
+        sharedDaemon.daemon.owners.retryDue(now, ownerReadRetryMillis()):
+      sharedDaemon.daemon.owners.beginRetry(now)
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+  finally:
+    release(sharedDaemon.lock)
+  if handle.isNil:
+    return
+  # THE CLAIM IS ALWAYS GIVEN BACK: a read that raised is a failed read, and
+  # ``finishRetry`` runs whatever happened, so ``readInFlight`` cannot stay
+  # set and stop every later retry.
+  var read = UsersRead(ok: false, failure: rfUnreadable, error: "")
+  try:
+    read = handle.readUsersChecked()
+  except CatchableError as error:
+    read = UsersRead(ok: false, failure: rfUnreadable, error: error.msg)
+  finally:
+    if not read.ok:
+      stderr.writeLine("runquotad: observation store: the owner table " &
+        "still cannot be read (" & $read.failure & "): " & read.error)
+    acquire(sharedDaemon.lock)
+    try:
+      # WHAT THE READ'S OWN HANDLE LEARNED GOES BACK TO THE DAEMON'S STORE,
+      # as for every answer read off the lock (``foldAnswerHandle``): its
+      # failed reads and the kind of its latest, so status says healthy
+      # again after a read that worked, and not before.
+      sharedDaemon.daemon.foldAnswerHandle(handle, true, "")
+      sharedDaemon.daemon.owners.finishRetry(read)
+      if sharedDaemon.daemon.owners.refusedPrincipals.len > 0:
+        ownerPrincipalsRefused.store(true)
+      if read.ok:
+        ownerLedgerUnread.store(false)
+        # Every owner seen meanwhile and not refused is owed its row now.
+        for ownerId in sharedDaemon.daemon.owners.unrecorded():
+          sharedDaemon.daemon.recordOwedOwner(ownerId)
+    finally:
+      release(sharedDaemon.lock)
 var connectionQueue: ConnectionQueue
 
 # ---------------------------------------------------------------------------
@@ -12315,8 +12611,11 @@ proc handleFleetRequest(connection: var LocalConnection;
   var deferWhileLeased = false
   var leaseLive = false
   var storeStatus = ssDisabled
+  var refusal = none(Diagnostic)
   acquire(sharedDaemon.lock)
   try:
+    refusal = sharedDaemon.daemon.routeRefusal(context,
+      frame.header.messageKind)
     # `[fleet] defer-while-leased`: whether any lease holds the host now. A
     # queued request holds nothing yet; a supervisor-lost lease still does.
     deferWhileLeased = sharedDaemon.daemon.config.fleetDeferWhileLeased
@@ -12337,6 +12636,9 @@ proc handleFleetRequest(connection: var LocalConnection;
       agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
   finally:
     release(sharedDaemon.lock)
+  if refusal.isSome:
+    connection.sendError(frame.header.requestId, refusal.get)
+    return
   if handle.isNil and storeStatus == ssVerifying:
     # THE STORE IS STILL BEING OPENED: `serve` binds the endpoint before the
     # store's open-time check ends, and hands the store over only after it
@@ -12500,18 +12802,32 @@ proc handleExpectGrowth(connection: var LocalConnection;
     var change: GrowthChange
     var store: EstimateStore
     connection.collecting = true
+    # The route is asked in BOTH holds (`routeRefusal`): the store write
+    # between them is an estimate figure, which no owner scopes, and the
+    # change to the lease is applied only if the principal is still served.
     acquire(sharedDaemon.lock)
     let planned =
       try:
-        store = sharedDaemon.daemon.estimateStore.writeHandle()
-        sharedDaemon.daemon.planGrowth(connection, context, frame, change)
+        let refusal = sharedDaemon.daemon.routeRefusal(context,
+          frame.header.messageKind)
+        if refusal.isSome:
+          connection.sendError(frame.header.requestId, refusal.get)
+          false
+        else:
+          store = sharedDaemon.daemon.estimateStore.writeHandle()
+          sharedDaemon.daemon.planGrowth(connection, context, frame, change)
       finally:
         release(sharedDaemon.lock)
     if planned:
       let failure = storeGrowth(store, change)
       acquire(sharedDaemon.lock)
       try:
-        sharedDaemon.daemon.applyGrowth(connection, frame, change, failure)
+        let late = sharedDaemon.daemon.routeRefusal(context,
+          frame.header.messageKind)
+        if late.isSome:
+          connection.sendError(frame.header.requestId, late.get)
+        else:
+          sharedDaemon.daemon.applyGrowth(connection, frame, change, failure)
       finally:
         release(sharedDaemon.lock)
   finally:
@@ -12545,8 +12861,17 @@ proc handleShareConsent(connection: var LocalConnection;
   var fleetPresent = false
   var owners: FleetOwners
   var names: seq[Option[string]] = @[]
+  var ownersUnread = false
+  var unreadFailure = rfNone
+  var collided = none(Diagnostic)
   acquire(sharedDaemon.lock)
   try:
+    ownersUnread = sharedDaemon.daemon.owners.unread
+    unreadFailure = sharedDaemon.daemon.owners.unreadFailure
+    # In the same hold as the snapshot (`routeRefusal` explains why one hold
+    # is enough); while unread the change is refused just below.
+    collided = sharedDaemon.daemon.collidedPrincipalRefusal(context,
+      frame.header.messageKind)
     if sharedDaemon.daemon.observationCaptureEnabled:
       handle = sharedDaemon.daemon.observationStore.declarationHandle()
     elif not sharedDaemon.daemon.observationStore.isNil:
@@ -12561,24 +12886,48 @@ proc handleShareConsent(connection: var LocalConnection;
       names.add(known[owner.ownerId].observedName)
   finally:
     release(sharedDaemon.lock)
+  if collided.isSome:
+    connection.sendError(frame.header.requestId, collided.get)
+    return
   if not fleetPresent:
     connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
       "this host does not ship to the fleet store",
       "the host file has no [fleet] table"))
+    return
+  # WHETHER THIS OWNER IS LISTED CANNOT BE DECIDED WITHOUT THE OWNER TABLE:
+  # it may be listed only under the name stored there. So a consent change
+  # is refused while that table cannot be read, never recorded on a guess.
+  if ownersUnread:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "fleet consent unavailable: the owner table cannot be read (" &
+        $unreadFailure & ")", "try again later; runquota status shows why"))
     return
   # Listed by uid, principal, or ANY name this owner is known by: the
   # daemon's, the one it last resolved, and the store's `users.name`, which
   # is what the export classifies by. A rename must not let a listed owner
   # record an erasure only the configuration or the operator may make.
   if not handle.isNil:
-    try:
-      for row in handle.runQuery("select " & selectText("name") & " from " &
-          "users where owner_uid = ? and name is not null;", [SqlValue(
-          kind: svInt, intValue: owner.ownerId)]):
-        if row.len > 0:
-          names.add(some(decodeText(row[0])))
-    except CatchableError:
-      discard
+    let read = handle.runQueryChecked("select " & selectText("name") &
+      " from users where owner_uid = ? and name is not null;", [SqlValue(
+      kind: svInt, intValue: owner.ownerId)])
+    var readable = read.ok
+    if readable:
+      try:
+        for row in read.rows:
+          if row.len == 0:
+            readable = false
+          else:
+            names.add(some(decodeText(row[0])))
+      except CatchableError:
+        readable = false
+    if not readable:
+      # A FAILED OR PARTIAL READ IS NOT "NO STORED NAME": the name it would
+      # have found may be the one the owner is listed under.
+      let failure = if read.ok: rfPartial else: read.failure
+      connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+        "fleet consent unavailable: the owner table cannot be read (" &
+          $failure & ")", "try again later; runquota status shows why"))
+      return
   names.add(none(string))
   var listed = false
   for name in names:
@@ -12660,6 +13009,19 @@ proc handleRecordBenchmark(connection: var LocalConnection;
   if not decodeRecordBenchmark(frame.payload, msg):
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
       "invalid RecordBenchmark payload"))
+    return
+  # A BENCHMARK ROW NAMES ITS OWNER: while the owner table cannot be read it
+  # is refused, before anything else is looked at, and so is a collided
+  # principal (`routeRefusal`, which says why this one hold is enough).
+  var refusal = none(Diagnostic)
+  acquire(sharedDaemon.lock)
+  try:
+    refusal = sharedDaemon.daemon.routeRefusal(context,
+      frame.header.messageKind)
+  finally:
+    release(sharedDaemon.lock)
+  if refusal.isSome:
+    connection.sendError(frame.header.requestId, refusal.get)
     return
   let principal = ownerPrincipalOf(context.peer)
   if principal.isNone:
@@ -12782,14 +13144,35 @@ proc handleSizingQuery(connection: var LocalConnection;
   takeStoreSlot(sakSizing)
   try:
     var snap: SizingSnapshot
+    var routeRefused = none(Diagnostic)
     acquire(sharedDaemon.lock)
     try:
+      routeRefused = sharedDaemon.daemon.routeRefusal(context,
+        frame.header.messageKind)
       snap = sharedDaemon.daemon.sizingSnapshot()
     finally:
       release(sharedDaemon.lock)
+    if routeRefused.isSome:
+      connection.sendError(frame.header.requestId, routeRefused.get)
+      return
+    let lastErrorBefore = snap.store.lastErrorOrEmpty()
     var refusal = ""
     var notReady = ""
     let json = answerSizing(snap, context, msg, refusal, notReady)
+    # ASKED AGAIN BEFORE THE ANSWER LEAVES: the answer was computed off the
+    # lock, and while the table was unread a refusal may have fallen since.
+    var late = none(Diagnostic)
+    acquire(sharedDaemon.lock)
+    try:
+      sharedDaemon.daemon.foldAnswerHandle(snap.store, snap.captureOn,
+        lastErrorBefore)
+      late = sharedDaemon.daemon.routeRefusal(context,
+        frame.header.messageKind)
+    finally:
+      release(sharedDaemon.lock)
+    if late.isSome:
+      connection.sendError(frame.header.requestId, late.get)
+      return
     if notReady.len > 0:
       connection.sendError(frame.header.requestId, diagnostic(
         diagUnavailable, notReady))
@@ -12816,6 +13199,17 @@ proc handleStatsQuery(connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "invalid StatsQuery payload"))
     return
+  # THE OWNER CHECKS `handleRequest` MAKES, which this route does not pass
+  # through: asked under the lock, before a slot is taken.
+  var refusal: Option[Diagnostic]
+  acquire(sharedDaemon.lock)
+  try:
+    refusal = sharedDaemon.daemon.statsRefusal(context, msg)
+  finally:
+    release(sharedDaemon.lock)
+  if refusal.isSome:
+    connection.sendError(frame.header.requestId, refusal.get)
+    return
   takeStoreSlot(sakStats)
   try:
     var snap: StatsSnapshot
@@ -12826,11 +13220,17 @@ proc handleStatsQuery(connection: var LocalConnection;
       release(sharedDaemon.lock)
     let lastErrorBefore = snap.store.lastErrorOrEmpty()
     let answer = answerStats(snap, context, msg)
+    # ASKED AGAIN BEFORE THE ANSWER LEAVES, as for sizing.
+    var late = none(Diagnostic)
     acquire(sharedDaemon.lock)
     try:
       sharedDaemon.daemon.foldStatsHandle(snap, lastErrorBefore)
+      late = sharedDaemon.daemon.statsRefusal(context, msg)
     finally:
       release(sharedDaemon.lock)
+    if late.isSome:
+      connection.sendError(frame.header.requestId, late.get)
+      return
     connection.sendResponse(rqStatsResponse, frame.header.requestId,
       encodeStatsResponse(answer))
   finally:
@@ -12869,6 +13269,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
     # OUTSIDE THE LOCK: reading the peer's token and resolving its name may
     # block, and nothing else on the host may wait behind that.
     let helloPeer = localConnection.observeHelloPeer()
+    retryOwnerRead()
     localConnection.collecting = true
     acquire(sharedDaemon.lock)
     let helloOk =
@@ -12893,19 +13294,44 @@ proc handleSharedConnection(accepted: AcceptedConnection;
         # OUTSIDE THE LOCK: a query's drain may wait on a retention pass,
         # and nothing else on the host may wait behind that.
         drainBeforeAnswering(frame)
+        retryOwnerRead()
+        # A PRINCIPAL THE OWNER TABLE SHOWED TO COLLIDE is refused HERE, for
+        # every request kind, before any route below does any work, on the
+        # daemon lock or off it, today's routes and any added later. Ending a
+        # lease still passes (`collidedPrincipalRefusal`).
+        if ownerPrincipalsRefused.load:
+          var collided = none(Diagnostic)
+          acquire(sharedDaemon.lock)
+          try:
+            collided = sharedDaemon.daemon.collidedPrincipalRefusal(context,
+              frame.header.messageKind)
+          finally:
+            release(sharedDaemon.lock)
+          if collided.isSome:
+            localConnection.sendError(frame.header.requestId, collided.get)
+            continue
         if frame.header.messageKind == rqDeclareExtension:
           # OUTSIDE THE LOCK: a declaration that creates or migrates a table
           # may wait on a retention pass, and nothing else on the host may
           # wait behind that. Only the snapshot of the store is taken under
-          # the lock.
+          # the lock, and in the same hold the route is asked whether this
+          # principal may declare at all (`routeRefusal`).
+          routePausePoint()
           var handle: ObservationStore = nil
           var captureOn = false
+          var refusal = none(Diagnostic)
           acquire(sharedDaemon.lock)
           try:
-            handle = sharedDaemon.daemon.observationStore.declarationHandle()
-            captureOn = sharedDaemon.daemon.observationCaptureEnabled
+            refusal = sharedDaemon.daemon.routeRefusal(context,
+              frame.header.messageKind)
+            if refusal.isNone:
+              handle = sharedDaemon.daemon.observationStore.declarationHandle()
+              captureOn = sharedDaemon.daemon.observationCaptureEnabled
           finally:
             release(sharedDaemon.lock)
+          if refusal.isSome:
+            localConnection.sendError(frame.header.requestId, refusal.get)
+            continue
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
         if frame.header.messageKind in {rqExportSince, rqAckExport,

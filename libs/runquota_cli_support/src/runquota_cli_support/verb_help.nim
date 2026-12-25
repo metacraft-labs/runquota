@@ -156,7 +156,10 @@ const
     "    shipper's state is its 'fleet' field\n" &
     InspectionDetails &
     "  output: {\"observations\": {...}} with capture_enabled, store_path,\n" &
-    "    store_status, store_report, write_stats_disabled, fleet, accepted,\n" &
+    "    store_status, store_report, store_healthy, store_read_failures,\n" &
+    "    store_read_failure, owner_table, owner_table_failure,\n" &
+    "    owner_rows_dropped, owner_table_retries,\n" &
+    "    write_stats_disabled, fleet, accepted,\n" &
     "    rejected, queued, dropped, write_failures, last_write_error,\n" &
     "    lost_leases_reaped, run_ends_written, run_ends_lost,\n" &
     "    extension_rows, estimate_rows_written, measurements and further\n" &

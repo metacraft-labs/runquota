@@ -84,25 +84,57 @@ proc recordUser*(store: ObservationStore; ownerUid: int64;
   store.runStatement(userUpsertStatement(ownerUid, kind, principal, name,
     now))
 
-proc readUsers*(store: ObservationStore): seq[UserRow] =
-  ## Every owner, by ``owner_uid``.
+type UsersRead* = object
+  ## The owner table, or why it could not be read. A table with no rows is
+  ## ``ok`` with no ``rows``; a read that failed, or returned a row that does
+  ## not decode, is not ``ok``, and ``rows`` is then empty.
+  ok*: bool
+  rows*: seq[UserRow]
+  failure*: ReadFailure
+  error*: string
+
+proc readUsersChecked*(store: ObservationStore): UsersRead =
+  ## Every owner, by ``owner_uid``, or a failure. A PARTIAL READ IS A FAILED
+  ## READ: one row that does not decode fails the whole read, because the
+  ## caller seeds the record of who holds which id from it, and a missing
+  ## owner there is an owner whose id anyone could then claim.
   let sql = "select " & [
     selectInt("owner_uid"), selectText("principal_kind"),
     selectText("principal"), selectText("name"),
     selectInt("first_seen_at_unix_millis"),
     selectInt("name_updated_at_unix_millis")
   ].join(" || '|' || ") & " from users order by owner_uid;"
-  for row in store.runQuery(sql):
+  let read = store.runQueryChecked(sql)
+  if not read.ok:
+    return UsersRead(ok: false, failure: read.failure, error: read.error)
+  var rows: seq[UserRow] = @[]
+  for row in read.rows:
     if row.len != 6:
-      continue
-    result.add(UserRow(
-      ownerUid: parseBiggestInt(row[0]),
-      principalKind: parseEnum[PrincipalKind](decodeText(row[1])),
-      principal: decodeText(row[2]),
-      name: if row[3].isNullField: none(string) else: some(decodeText(row[3])),
-      firstSeenAtUnixMillis: parseBiggestInt(row[4]),
-      nameUpdatedAtUnixMillis:
-      if row[5].isNullField: none(int64) else: some(parseBiggestInt(row[5]))))
+      let failed = store.failedRead(rfPartial, "a users row has " & $row.len &
+        " fields, not 6")
+      return UsersRead(ok: false, failure: failed.failure,
+        error: failed.error)
+    try:
+      let name =
+        if row[3].isNullField: none(string) else: some(decodeText(row[3]))
+      rows.add(UserRow(
+        ownerUid: parseBiggestInt(row[0]),
+        principalKind: parseEnum[PrincipalKind](decodeText(row[1])),
+        principal: decodeText(row[2]),
+        name: name,
+        firstSeenAtUnixMillis: parseBiggestInt(row[4]),
+        nameUpdatedAtUnixMillis:
+        if row[5].isNullField: none(int64) else: some(parseBiggestInt(row[5]))))
+    except ValueError:
+      let failed = store.failedRead(rfPartial, "a users row does not decode")
+      return UsersRead(ok: false, failure: failed.failure,
+        error: failed.error)
+  UsersRead(ok: true, rows: rows, failure: rfNone, error: "")
+
+proc readUsers*(store: ObservationStore): seq[UserRow] =
+  ## Every owner, by ``owner_uid``; nothing when the read failed. The
+  ## daemon reads through ``readUsersChecked``, which says which it was.
+  store.readUsersChecked().rows
 
 proc userRow*(store: ObservationStore; ownerUid: int64): Option[UserRow] =
   ## The row for ``ownerUid``, if there is one.

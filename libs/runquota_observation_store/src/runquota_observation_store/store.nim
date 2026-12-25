@@ -32,6 +32,31 @@ export schema.spineSchemaVersion, schema.spineTableNames,
 const libraryName* = "runquota_observation_store"
 
 type
+  ReadFailure* = enum
+    ## WHY A READ FAILED, as a kind: what status may show. The database's own
+    ## text can carry a path, and stays in the daemon's log.
+    rfNone = "none"
+    rfNotOpen = "not-open"
+      ## The store is not open (capture off, disabled, still verified).
+    rfBusy = "busy"
+      ## Another connection held the database past the busy timeout.
+    rfDamaged = "damaged"
+      ## SQLite found the file malformed: a damaged page, or not a database.
+    rfUnreadable = "unreadable"
+      ## The file could not be opened or read (permissions, I/O).
+    rfPartial = "partial"
+      ## The read returned, but a row in it could not be decoded. A read
+      ## that is only partly right is a failed read, never a shorter answer.
+
+  StoreRead* = object
+    ## A read that says whether it worked. ``rows`` is complete when ``ok``
+    ## and empty otherwise: NO ROWS and A FAILED READ are different answers.
+    ok*: bool
+    rows*: seq[seq[string]]
+    failure*: ReadFailure
+    error*: string
+      ## SQLite's own text, for the daemon's log only.
+
   ObservationStore* = ref object
     path*: string
     status*: StoreStatus
@@ -51,6 +76,15 @@ type
       ## observed execution, and the two produce byte-identical stores. Only
       ## a count can tell them apart from outside the daemon, and the
       ## regression test asserts on this rather than on a stopwatch.
+    readFailures*: int64
+      ## Reads that failed (``readRows``), since this handle was opened.
+    lastReadFailure*: ReadFailure
+      ## The kind of the most recent read: ``rfNone`` once a read has worked
+      ## again. Status shows it, never the database's text.
+    readsAttempted*: int64
+      ## Reads that reached SQLite (``readRows``), failed or not, since this
+      ## handle was opened. A handle with none says nothing about the
+      ## latest read, so its ``lastReadFailure`` is not folded back.
     knownExtensions*: Table[string, ExtensionRegistryRow]
       ## What THIS PROCESS has established about the registry, by reading
       ## it. Not a cache in front of the database in general: see
@@ -958,8 +992,49 @@ proc appendBatch*(store: ObservationStore; runs: openArray[RunRow];
 # Readers. Used by the round-trip gate and by clients reading history.
 # ---------------------------------------------------------------------------
 
+proc readFailureOf*(error: string): ReadFailure =
+  ## The kind of a failed read, from SQLite's text.
+  let lowered = error.toLowerAscii
+  if "is locked" in lowered or "busy" in lowered:
+    rfBusy
+  elif "malformed" in lowered or "not a database" in lowered or
+      "corrupt" in lowered:
+    rfDamaged
+  else:
+    rfUnreadable
+
+proc failedRead*(store: ObservationStore; failure: ReadFailure;
+                 error: string): StoreRead =
+  ## Records a read that failed for a reason the caller found itself -- a
+  ## row it could not decode (``rfPartial``) -- exactly as ``readRows``
+  ## records one SQLite reported.
+  if not store.isNil:
+    inc store.readFailures
+    store.lastReadFailure = failure
+  StoreRead(ok: false, rows: @[], failure: failure, error: error)
+
+proc readRows*(store: ObservationStore; sql: string;
+               params: openArray[SqlValue] = []): StoreRead =
+  ## One read that SAYS WHETHER IT WORKED. A store that is not open answers
+  ## ``rfNotOpen`` and counts nothing: that is a state, not a failure.
+  if store.isNil or store.status notin {ssOpen}:
+    return StoreRead(ok: false, rows: @[], failure: rfNotOpen, error: "")
+  inc store.readsAttempted
+  # ONE STATEMENT READS ON A POOLED CONNECTION, as in ``query`` below.
+  let outcome =
+    if params.len > 0 or sql.count(';') <= 1:
+      querySqlite(store.path, sql, params)
+    else: runSqlite(store.path, sql)
+  if not outcome.ok:
+    return store.failedRead(readFailureOf(outcome.error), outcome.error.strip())
+  store.lastReadFailure = rfNone
+  StoreRead(ok: true, rows: splitRows(outcome.output), failure: rfNone,
+    error: "")
+
 proc query(store: ObservationStore; sql: string;
            params: openArray[SqlValue] = []): seq[seq[string]] =
+  ## The rows, or none when the read failed. A caller that must tell the
+  ## two apart uses ``readRows``; the failure is counted either way.
   if store.isNil or store.status notin {ssOpen}:
     return @[]
   # ONE STATEMENT READS ON A POOLED CONNECTION, with or without bound
@@ -967,13 +1042,7 @@ proc query(store: ObservationStore; sql: string;
   # reads through them once per dirty key. A multi-statement script (a
   # caller's own ``begin; ...; commit``) runs as a script, on a connection
   # of its own.
-  let outcome =
-    if params.len > 0 or sql.count(';') <= 1:
-      querySqlite(store.path, sql, params)
-    else: runSqlite(store.path, sql)
-  if not outcome.ok:
-    return @[]
-  splitRows(outcome.output)
+  store.readRows(sql, params).rows
 
 proc readHosts*(store: ObservationStore): seq[HostRow] =
   let sql = "select " & selectText("host_id") & " || '|' || " &
@@ -1230,6 +1299,11 @@ proc runCountingStatement*(store: ObservationStore; sql: string): int64 =
     parseBiggestInt(lines[^1].strip())
   except ValueError:
     -1
+
+proc runQueryChecked*(store: ObservationStore; sql: string;
+                      params: openArray[SqlValue] = []): StoreRead =
+  ## ``runQuery`` for a caller that must not take a failed read for no rows.
+  store.readRows(sql, params)
 
 proc runQuery*(store: ObservationStore; sql: string;
                params: openArray[SqlValue] = []): seq[seq[string]] =

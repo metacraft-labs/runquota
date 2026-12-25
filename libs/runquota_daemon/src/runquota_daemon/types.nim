@@ -996,6 +996,12 @@ type
     observationRunIds*: Table[uint64, string]
       ## Session id to the ``runs`` row it opened.
     observationRunsOwed*: Table[string, string]
+    observationRunsHeld*: Table[string, Option[OwnerPrincipal]]
+      ## Runs whose ``runs`` row names an owner and was held back, owed and
+      ## unwritten, because the owner ledger was unread (``owners.unread``),
+      ## with the principal that owns each. After a good read the row is
+      ## written ahead of the run's next row, unless that principal was
+      ## refused, in which case nothing of the run is ever written.
       ## Run id to the ``runs`` statement still OWED to the store: refused
       ## by the writer queue when it was offered, or given up by the writer
       ## after its batches rolled back (``takeAbandonedRuns``). Queued again
