@@ -35,7 +35,8 @@ signal".
 A client registers a session — a name and a version — before it takes any
 leases, and every lease is scoped to it. If a client vanishes, its session goes
 with it and the daemon reclaims the leases it was holding. A lease whose child
-was already running is held as `supervisor_lost` until that child is gone
+was already running is held as `supervisor_lost` until that child is gone, and
+on Linux until the command's own cgroup, where it has one, is empty
 (`runquota status` counts these as `supervisor_lost_leases`), because an
 orphaned child may still be using its reservation. That holds across a
 daemon restart too: the daemon records every running lease in a lease file,

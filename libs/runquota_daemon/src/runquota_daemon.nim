@@ -1928,6 +1928,9 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
     className: lease.className,
     label: lease.label,
     entries: lease.fileEntries)
+  if lease.witness.path.len > 0:
+    result.entries.add(LeaseEntry(kind: WitnessEntryKind,
+      bytes: lease.witness.encodeWitness))
   for demand in lease.resources.namedPools:
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
 
@@ -2075,6 +2078,16 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     else:
       (previousRun, record.leaseId)
   let origin = "lease " & $originLease & " of run " & runIdText(originRun)
+  # THE WITNESS, read back into the row; what it names is checked against its
+  # inode each time it is asked.
+  var witness = LeaseWitness()
+  var witnessProblem = ""
+  var carried: seq[LeaseEntry] = @[]
+  for entry in record.entries:
+    if entry.kind != WitnessEntryKind:
+      carried.add(entry)
+    elif not decodeWitness(entry.bytes, witness):
+      witnessProblem = "the lease file's entry for it holds no cgroup"
   LeaseRow(
     id: leaseId(id),
     sessionId: sessionId(0),
@@ -2102,7 +2115,9 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     cpuCurrentMilli: record.cpuMilli,
     recharged: true,
     rechargedFrom: origin,
-    fileEntries: record.entries,
+    witness: witness,
+    witnessProblem: witnessProblem,
+    fileEntries: carried,
     fileEntryProblem: record.entryProblem,
     originRunId: originRun,
     originLeaseId: originLease)
@@ -2304,7 +2319,8 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon): string =
   var affected = 0
   var named: seq[string] = @[]
   for lease in daemon.leases.values:
-    if lease.fileEntryProblem.len == 0 and lease.fileEntries.len == 0:
+    if lease.fileEntryProblem.len == 0 and lease.fileEntries.len == 0 and
+        lease.witness.path.len == 0:
       continue
     let leftOut = daemon.leaseRecordOf(lease).entriesLeftOut
     if leftOut.len == 0 and lease.fileEntryProblem.len == 0:
@@ -4267,6 +4283,8 @@ proc otherOwnerResourceJson(daemon: RunQuotaDaemon;
   pools.add("]")
   result = result.replace("\"named_pools\":[]", "\"named_pools\":" & pools)
 
+proc witnessJson(lease: LeaseRow): string
+
 proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
                 onlySession = sessionId(0)): string =
   ## Every lease, or one session's. ANOTHER OWNER'S LEASE is shown by
@@ -4326,6 +4344,9 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # daemon could not read the child's start time (pid-only judgement).
       "\"child_process_id\":" & $lease.childProcessId & "," &
       "\"child_start_stamp\":" & $lease.childStartStamp & "," &
+      # AND WHAT ELSE IT WAITS FOR: the cgroup of the whole tree, which can
+      # still hold processes when the child is gone.
+      "\"witness\":" & lease.witnessJson & "," &
       # TRUE WHEN THE CLIENT RUNS IN ANOTHER PID NAMESPACE (a container's
       # client on the host daemon): `child_process_id` is then the
       # connection's peer process, watched in the child's place, not the pid
@@ -7845,10 +7866,51 @@ proc lostChildVerdict(lease: LeaseRow): ChildVerdict =
   ##
   ## A zero pid means the lease never reached ``LeaseRunning``, so no child
   ## was ever reported and there is nothing to outlive the supervisor.
-  childVerdict(lease.childProcessId, lease.childStartStamp)
+  ##
+  ## A child that is gone may have left processes running. Where the client
+  ## registered a witness for the tree, the lease is held until that is empty;
+  ## without one the child is all the daemon can ask about.
+  lostChildVerdict(lease.childProcessId, lease.childStartStamp, lease.witness)
+
+proc witnessJson(lease: LeaseRow): string =
+  ## What a lost lease waits for, and the witness that can say so.
+  ## ``waiting_for`` is "" for a lease whose client is there.
+  let waitingFor =
+    if lease.state != leaseStateSupervisorLost: ""
+    else:
+      case lease.lostChildVerdict
+      of cvAlive: "child"
+      of cvWitnessPopulated: "witness"
+      of cvWitnessUnreadable: "unreadable_witness"
+      of cvNoChild, cvExited, cvPidReused: "nothing"
+  "{\"path\":" & jsonEscape(lease.witness.path) &
+    ",\"problem\":" & jsonEscape(lease.witnessProblem) &
+    ",\"waiting_for\":" & jsonEscape(waitingFor) & "}"
+
+proc registerLeaseWitness(daemon: RunQuotaDaemon; lease: var LeaseRow;
+                          path: string) =
+  ## Take the witness a client named with its child, if it can be one.
+  ##
+  ## NOT FOR A SUB-LEASE: it charges nothing to the host, so holding it
+  ## longer would protect nothing. NOT FOR A CLIENT IN ANOTHER PID NAMESPACE: the
+  ## process watched for it is its peer, which is in no tree of the lease.
+  if path.len == 0 or lease.parentLeaseId != 0'u64 or
+      lease.foreignPidNamespace:
+    return
+  if lease.peer.kind != peerIdentityProcess:
+    lease.witnessProblem = "the transport does not name the client's process"
+    return
+  var others: seq[string] = @[]
+  for id, other in daemon.leases.pairs:
+    if id != lease.id.value and other.witness.path.len > 0 and
+        other.state.isResourceActive:
+      others.add(other.witness.path)
+  lease.witness = registerWitness(path, lease.childProcessId,
+    lease.childStartStamp, lease.peer.processId, others, lease.witnessProblem)
 
 proc reapLostLeases(daemon: var RunQuotaDaemon): int =
-  ## Release every ``supervisor_lost`` lease whose child is gone.
+  ## Release every ``supervisor_lost`` lease whose child is gone and whose
+  ## witness, where it has one, holds nothing any more.
   ##
   ## This is the END that the supervisor-lost state never had. Without it a
   ## client killed mid-execution -- a Ctrl-C, an OOM kill, an agent that
@@ -7869,7 +7931,8 @@ proc reapLostLeases(daemon: var RunQuotaDaemon): int =
   ## therefore never reaped at all, and a single killed build pinned its
   ## reservation until the daemon restarted.
   ##
-  ## The cost is one liveness probe per lost lease per decision, and a host
+  ## The cost is one liveness probe per lost lease per decision, and one
+  ## small read more for a witness once the child is gone; a host
   ## whose clients exit cleanly has no lost leases to probe.
   var dead: seq[uint64] = @[]
   for lease in daemon.leases.values:
@@ -11144,6 +11207,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # `runquota_daemon/child_identity`). Read later, from the reaper, the
     # same pid may already belong to somebody else.
     lease.childStartStamp = processStartStamp(lease.childProcessId)
+    daemon.registerLeaseWitness(lease, msg.witnessPath)
     lease.processGroupId = msg.processGroupId
     lease.cleanupRegistered = msg.cleanupRegistered
     # IN THE LEASE FILE BEFORE THE ANSWER: a client that reads the answer

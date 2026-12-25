@@ -88,7 +88,8 @@ const
     "    candidate_id, label, command_stats_id, state, purpose, resources,\n" &
     "    io_class, io_class_learned, expected_memory_bytes,\n" &
     "    expected_memory_applied, state_dependent_peak, peak_memory_bytes,\n" &
-    "    process_count, child_process_id, parent_lease_id, recharged, width\n" &
+    "    process_count, child_process_id, witness {path, problem,\n" &
+    "    waiting_for}, parent_lease_id, recharged, width\n" &
     "    {min_milli, preferred_milli, granted_milli, target_milli, ...},\n" &
     "    reclaimed, virtual_machine, diagnostic {code, message, detail}};\n" &
     "    another owner's lease shows only id, other_owner, state, purpose,\n" &

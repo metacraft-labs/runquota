@@ -570,6 +570,10 @@ type
     childProcessId*: uint64
     processGroupId*: uint64
     cleanupRegistered*: bool
+    witnessPath*: string
+      ## The cgroup directory the client created for this lease's tree alone,
+      ## or "": what tells the daemon that the tree has ended when the client
+      ## is lost. Sent only to a daemon at ``LeaseWitnessMinor`` or above.
 
   LeaseRunningAckMessage* = object
     sessionId*: SessionId

@@ -38,11 +38,27 @@
 ## This is identity, not supervision: the daemon never waits on, signals, or
 ## enumerates the child's tree (`AGENTS.md`, "Boundaries"). It asks the kernel
 ## two questions about one pid, and only for a lease whose supervisor is gone.
+##
+## THE WITNESS (Linux). A child that exits can leave processes behind that
+## still use the reservation (`sh -c 'server & exit 0'`). A launcher that gave
+## the tree a cgroup of its own names it when it reports the child
+## (`LeaseRunningMessage.witnessPath`), and the kernel then says in one read
+## whether the tree has ended: `populated` in `cgroup.events`, which covers
+## every descendant cgroup and counts no zombie.
+## https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files
+##
+## The daemon never looks for a cgroup itself, and it does not take the
+## client's word: `registerWitness` accepts only a directory that holds the
+## child and holds neither the client nor the daemon, and that no other
+## lease's tree shares. Otherwise the lease could wait for something that is
+## not its own tree. That one bit is all that is read: no process is listed.
 
 when defined(windows):
   import std/winlean
 elif defined(linux) or defined(macosx):
   import std/posix
+  when defined(linux):
+    import std/strutils
   from shm_lease/anchor import processStartTime
 elif defined(posix):
   import std/posix
@@ -56,6 +72,22 @@ type
     cvExited ## the pid no longer names a live process
     cvPidReused ## the pid is live, but its start stamp is not the child's
     cvAlive ## the child is still running, or existence is unsettled
+    cvWitnessPopulated ## the child is gone; its tree's cgroup holds processes
+    cvWitnessUnreadable ## the child is gone; whether its cgroup holds any
+                          ## cannot be read
+
+  LeaseWitness* = object
+    ## The cgroup directory of one lease's tree; an empty `path` when there is
+    ## none. THE INODE IS WHAT IT IS BOUND TO: it tells the directory from a
+    ## later one of the same name, which a reused launcher pid can produce.
+    ## cgroupfs gives no inode number twice in one boot.
+    path*: string
+    inode*: uint64
+
+  WitnessReading* = enum
+    wrEmpty      ## no process is left in it, or the directory itself is gone
+    wrPopulated
+    wrUnreadable ## it is there, and what it holds cannot be told
 
 proc childGone*(verdict: ChildVerdict): bool =
   ## True when the reservation can be released: nothing that the lease
@@ -173,3 +205,156 @@ proc childVerdict*(processId, recordedStartStamp: uint64): ChildVerdict =
     cvAlive
   else:
     cvAlive
+
+const
+  WitnessEntryKind* = 1'u16
+    ## The kind of the lease-file entry that carries a witness: the inode
+    ## (u64, host byte order), then the path. A daemon that finds none judges
+    ## the lost lease by its child alone.
+  CgroupMount = "/sys/fs/cgroup"
+
+func isWitnessPath*(path: string): bool =
+  ## Whether `path` names a directory below the cgroup mount, spelled the
+  ## one way the kernel spells it (no empty, `.` or `..` component): two
+  ## spellings of one directory would defeat every comparison below.
+  const Prefix = CgroupMount & "/"
+  if path.len <= Prefix.len or path[0 ..< Prefix.len] != Prefix:
+    return false
+  var start = Prefix.len
+  for i in Prefix.len .. path.len:
+    if i == path.len or path[i] == '/':
+      if path[start ..< i] in ["", ".", ".."]:
+        return false
+      start = i + 1
+    elif path[i] in {'\0', '\n'}:
+      return false
+  true
+
+func holds(directory, cgroup: string): bool =
+  ## Whether `cgroup` is `directory` or below it.
+  cgroup.len >= directory.len and
+    cgroup[0 ..< directory.len] == directory and
+    (cgroup.len == directory.len or cgroup[directory.len] == '/')
+
+func cgroupOf*(procCgroup: string): string =
+  ## The cgroup v2 directory a `/proc/<pid>/cgroup` text names, below the
+  ## mount, or "" when it names none
+  ## (https://man7.org/linux/man-pages/man7/cgroups.7.html).
+  var start = 0
+  for i in 0 .. procCgroup.len:
+    if i == procCgroup.len or procCgroup[i] == '\n':
+      if i - start >= 4 and procCgroup[start ..< start + 4] == "0::/":
+        return CgroupMount &
+          (if i - start == 4: "" else: procCgroup[start + 3 ..< i])
+      start = i + 1
+
+func witnessRefusal*(path, child, client, daemon: string;
+                     others: openArray[string]): string =
+  ## Why `path` cannot be the witness of a lease whose child, client and
+  ## daemon run in the given cgroups, or "". `others` are the witnesses of the
+  ## other live leases.
+  if not path.isWitnessPath:
+    return "it is not a directory below " & CgroupMount
+  if not path.holds(child):
+    return "the lease's child is not in it"
+  for other in others:
+    if path.holds(other) or other.holds(path):
+      # Not which: it can be another user's.
+      return "it is shared with another lease"
+  if client.len == 0 or path.holds(client):
+    return "the client that registered it is in it, or cannot be placed"
+  if daemon.len == 0 or path.holds(daemon):
+    return "the daemon is in it, or cannot be placed"
+  ""
+
+when defined(linux):
+  proc readCgroupOf(process: string): string =
+    try: cgroupOf(readFile("/proc/" & process & "/cgroup"))
+    except CatchableError: ""
+
+  proc directoryInode(path: string; inode: var uint64): bool =
+    var info: Stat
+    if stat(cstring(path), info) != 0:
+      return false
+    inode = uint64(info.st_ino)
+    true
+
+proc read*(witness: LeaseWitness): WitnessReading =
+  ## Whether the lease's tree has ended. A directory that is gone holds
+  ## nothing, for the kernel removes only an empty one; the same name with
+  ## another inode is another tree's.
+  when defined(linux):
+    if witness.path.len == 0:
+      return wrEmpty
+    template absent(): bool =
+      var inode = 0'u64
+      if directoryInode(witness.path, inode): inode != witness.inode
+      else: errno in {ENOENT, ENOTDIR}
+    if absent():
+      return wrEmpty
+    try:
+      for line in readFile(witness.path & "/cgroup.events").splitLines():
+        if line == "populated 0": return wrEmpty
+        if line == "populated 1": return wrPopulated
+    except CatchableError:
+      discard
+    # Removed between the two reads, or really unreadable.
+    if absent(): wrEmpty else: wrUnreadable
+  else:
+    wrEmpty
+
+proc registerWitness*(path: string; childPid, childStamp, clientPid: uint64;
+                      others: openArray[string];
+                      problem: var string): LeaseWitness =
+  ## The witness a client names as it reports its child, or none, with
+  ## `problem` saying why it was refused. A child that has already ended is
+  ## neither: where it ran can no longer be checked, so the lease has no
+  ## witness and its child alone is judged.
+  problem = ""
+  when defined(linux):
+    let child = readCgroupOf($childPid)
+    # AFTER the read, so that the text is this child's and not that of a
+    # process that inherited its pid.
+    if childVerdict(childPid, childStamp) != cvAlive:
+      return
+    # A client that died as soon as it had reported the child is in no cgroup
+    # at all. It is the very client a witness is for, so it is no refusal.
+    let client =
+      if childVerdict(clientPid, 0) == cvExited: CgroupMount
+      else: readCgroupOf($clientPid)
+    problem = witnessRefusal(path, child, client, readCgroupOf("self"), others)
+    if problem.len > 0:
+      return
+    var inode = 0'u64
+    if directoryInode(path, inode):
+      result = LeaseWitness(path: path, inode: inode)
+      if result.read != wrUnreadable:
+        return
+    problem = "it cannot be read"
+    result = LeaseWitness()
+  else:
+    problem = "this platform has no cgroups"
+
+func encodeWitness*(witness: LeaseWitness): string =
+  result = newString(8)
+  copyMem(addr result[0], unsafeAddr witness.inode, 8)
+  result.add(witness.path)
+
+func decodeWitness*(bytes: string; witness: var LeaseWitness): bool =
+  ## The witness of a lease-file entry; false when the bytes hold none.
+  if bytes.len <= 8 or not bytes[8 .. ^1].isWitnessPath:
+    return false
+  copyMem(addr witness.inode, unsafeAddr bytes[0], 8)
+  witness.path = bytes[8 .. ^1]
+  true
+
+proc lostChildVerdict*(processId, recordedStartStamp: uint64;
+                       witness: LeaseWitness): ChildVerdict =
+  ## ``childVerdict``, and for a child that is gone, what the lease's witness
+  ## says of the rest of its tree. A witness only ever holds a lease longer.
+  result = childVerdict(processId, recordedStartStamp)
+  if result in {cvExited, cvPidReused}:
+    case witness.read
+    of wrEmpty: discard
+    of wrPopulated: result = cvWitnessPopulated
+    of wrUnreadable: result = cvWitnessUnreadable

@@ -26,7 +26,9 @@
 ## Boundaries
 
 - `runquotad` is a lease authority. It must not spawn, sandbox, monitor, or kill
-  client process trees.
+  client process trees. To judge a lost lease it may read whether the cgroup
+  its client registered as a containment witness still holds a process, and
+  nothing else.
 - Client-side process helpers live in `runquota_process` and `runquota_exec`.
 - Extension tables are owned by the product that declares them. RunQuota
   creates, migrates, prunes and merges them and must not interpret extension

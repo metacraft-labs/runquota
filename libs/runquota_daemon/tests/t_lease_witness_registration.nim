@@ -1,0 +1,106 @@
+## WHICH LEASE MAY HAVE A WITNESS (`registerLeaseWitness`), AND WHAT STATUS
+## SAYS OF ONE THAT THE LEASE FILE HAS NO ROOM FOR.
+##
+## Every case names this process's own cgroup, with this process as the child.
+## The daemon object lives in this process too, so the daemon's own rule
+## refuses that cgroup, with a reason: a lease that gets no reason was never
+## asked about it, and one that gets another reason was refused earlier.
+##
+## NO MOCKS: the real procedures, on a daemon object that serves no socket.
+
+when defined(linux):
+  import std/[json, os, strutils, tables, unittest]
+
+  import runquota_core
+  import runquota_ipc
+  import runquota_daemon {.all.}
+  import runquota_daemon/child_identity
+
+  let own = uint64(getCurrentProcessId())
+
+  proc testDaemon(): RunQuotaDaemon =
+    initDaemon(DaemonConfig(
+      daemonId: 1'u64,
+      cpuSlots: milliCpu(4000),
+      memoryBytes: bytes(1'u64 shl 32),
+      ioSlots: 8'u32,
+      machines: initTable[string, MachineCapacity](),
+      cpuShareGroups: initTable[string, CpuShareGroup](),
+      namedPoolCaps: initTable[string, uint32](),
+      version: "test",
+      pressureSource: pressureSourceUnavailable))
+
+  proc ownLease(id: uint64): LeaseRow =
+    LeaseRow(id: leaseId(id), label: "lease " & $id,
+      state: leaseStateRunning, childProcessId: own,
+      childStartStamp: processStartStamp(own),
+      peer: PeerIdentity(kind: peerIdentityProcess, processId: own))
+
+  suite "which lease may have a witness":
+    test "a host lease's cgroup is judged; a sub-lease's and a foreign one's not":
+      let path = cgroupOf(readFile("/proc/self/cgroup"))
+      if not path.isWitnessPath:
+        echo "SKIPPED: this test runs in the root cgroup"
+        skip()
+      else:
+        var daemon = testDaemon()
+        var host = ownLease(1)
+        daemon.registerLeaseWitness(host, path)
+        check host.witness.path == ""
+        check "client that registered it" in host.witnessProblem
+
+        var sub = ownLease(2)
+        sub.parentLeaseId = 1
+        daemon.registerLeaseWitness(sub, path)
+        check sub.witness.path == ""
+        check sub.witnessProblem == ""
+
+        var foreign = ownLease(3)
+        foreign.foreignPidNamespace = true
+        daemon.registerLeaseWitness(foreign, path)
+        check foreign.witness.path == ""
+        check foreign.witnessProblem == ""
+
+        var silent = ownLease(4)
+        daemon.registerLeaseWitness(silent, "")
+        check silent.witnessProblem == ""
+
+        var unnamed = ownLease(5)
+        unnamed.peer = PeerIdentity(kind: peerIdentityUnavailable)
+        daemon.registerLeaseWitness(unnamed, path)
+        check "does not name the client" in unnamed.witnessProblem
+
+    test "another live lease's cgroup is taken, an ended lease's is not":
+      let path = cgroupOf(readFile("/proc/self/cgroup"))
+      if not path.isWitnessPath:
+        echo "SKIPPED: this test runs in the root cgroup"
+        skip()
+      else:
+        for state in [leaseStateRunning, leaseStateSupervisorLost,
+            leaseStateFinished]:
+          checkpoint $state
+          var daemon = testDaemon()
+          var first = ownLease(1)
+          first.state = state
+          first.witness = LeaseWitness(path: path & "/inner", inode: 1)
+          daemon.leases[1] = first
+          var second = ownLease(2)
+          daemon.registerLeaseWitness(second, path)
+          check ("shared with another lease" in second.witnessProblem) ==
+            (state != leaseStateFinished)
+
+    test "status names a lease whose record has no room for its witness":
+      var daemon = testDaemon()
+      var lease = ownLease(1)
+      lease.witness = LeaseWitness(path: "/sys/fs/cgroup/short", inode: 1)
+      daemon.leases[1] = lease
+      check parseJson(daemon.leaseFileEntriesJson){"affected"}.getInt(-1) == 0
+      lease.witness.path = "/sys/fs/cgroup/" & repeat('x', 2000)
+      daemon.leases[1] = lease
+      let missing = parseJson(daemon.leaseFileEntriesJson)
+      check missing{"affected"}.getInt() == 1
+      check $missing{"leases"}[0]{"kinds_left_out"} == "[1]"
+else:
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable("t_lease_witness_registration", "Linux",
+    "a lease's witness is a cgroup v2 directory")

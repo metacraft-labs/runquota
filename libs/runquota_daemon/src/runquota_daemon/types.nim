@@ -19,6 +19,7 @@ import ./host_load
 import ./peer_namespaces
 import ./vm_records
 import ./host_config
+import ./child_identity
 
 export cpu_shape
 export vm_records
@@ -617,10 +618,18 @@ type
       ## run granted whose child was still recorded as running. It belongs
       ## to no session of this run, so no client can release, resize or
       ## sub-lease it; it ends only by the orphan policy's verdict.
+    witness*: LeaseWitness
+      ## The cgroup of this lease's tree, as its client registered it and the
+      ## daemon checked it; none for a sub-lease, whose parent carries the
+      ## charge, and for a client in another pid namespace. A lost lease is
+      ## held while it holds a process. Kept across a restart.
+    witnessProblem*: string
+      ## Why the lease has no witness although one was named, or "".
     fileEntries*: seq[LeaseEntry]
       ## The entries of the lease-file record this lease was recharged from,
-      ## written again with every record of it. A recharged lease's child
-      ## never changes, so what they say about it stays true.
+      ## less those this build reads, written again with every record of it. A
+      ## recharged lease's child never changes, so what they say about it
+      ## stays true.
     fileEntryProblem*: string
       ## Why that record's entries were not used, or "".
     rechargedFrom*: string

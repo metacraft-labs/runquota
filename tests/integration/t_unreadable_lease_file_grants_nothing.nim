@@ -70,6 +70,8 @@
 ##   there after two more daemons, each of which wrote its own file;
 ## * a record with an entry too long for the slots this daemon writes:
 ##   charged as without it, and status names the lease, the kind and why;
+## * a record whose witness entry names no cgroup: charged, judged by its
+##   child, and `runquota leases` says why it has no witness;
 ## * a record whose entry list is broken: charged in full all the same, and
 ##   status names the lease and what is wrong with the list;
 ## * NEGATIVE CONTROL (the milestone's): a file whose boot id is not the
@@ -418,6 +420,31 @@ when defined(posix):
       check scene.requestGranted(8000)
       check scene.leaseFileStatus(){"entries_missing", "affected"}.getInt(-1) ==
         0
+
+    test "a witness entry that names no cgroup is shown and not used":
+      var scene = newScene("rqlfn")
+      defer: scene.cleanup()
+      let child = startProcess("sleep", args = ["120"], options = {poUsePath})
+      defer: killAndClose(child)
+      var record = liveRecord(child.processID)
+      # Kind 1, sixteen bytes: an inode, and a path outside the cgroup mount.
+      record.entries = "\x01\x00\x10\x0012345678/tmp/abc"
+      scene.installLeaseFile(leaseFileBytes(FormatVersion, bootId(), [record]))
+      scene.startDaemon()
+      check scene.leaseFileStatus(){"recharged"}.getInt() == 1
+      let leases = scene.leasesJson()
+      checkpoint "leases: " & $leases
+      check leases{"leases"}.len == 1
+      if leases{"leases"}.len == 1:
+        let witness = leases{"leases"}[0]{"witness"}
+        check witness{"path"}.getStr("absent") == ""
+        check "holds no cgroup" in witness{"problem"}.getStr()
+        check witness{"waiting_for"}.getStr() == "child"
+      # Charged by its child alone, and that entry is not written again.
+      check "/tmp/abc" notin readFile(scene.leaseFilePath)
+      check scene.requestHeld(8000)
+      killAndClose(child)
+      check scene.requestGranted(8000)
 
     test "negative control: a lease file of another boot is discarded and " &
         "the daemon grants at once":

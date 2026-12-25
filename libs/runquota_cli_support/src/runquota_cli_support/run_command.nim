@@ -1102,7 +1102,8 @@ proc runRun*(args: seq[string];
     if capNote.len > 0:
       stderr.writeLine("runquota run: " & capNote)
     try:
-      lease.markRunning(childProcessId = child.info.processId)
+      lease.markRunning(childProcessId = child.info.processId,
+        witnessPath = child.info.witnessPath)
     except CatchableError:
       # The daemon did not answer the report: the command may be charged by
       # no lease file, so it is ended rather than left running unleased

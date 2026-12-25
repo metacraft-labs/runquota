@@ -163,14 +163,37 @@ admission decision after the child is gone (any `RequestLease`,
 `OfferCandidates` or `GrantNext`, so a client waiting in the queue is enough to
 trigger it).
 
+On Linux the lease also waits for what the child left running. When the client
+gave the command a cgroup of its own (a `cap-…` directory: `--cap`, or the
+memory cap that `runquota run` applies wherever it can place the tree), it
+registers that cgroup with the daemon as the lease's witness, and the lost
+lease is kept until the cgroup is empty. So a server or a background job that
+outlives its shell stays accounted for, also across a daemon restart. In
+`runquota leases --json`, `witness` says:
+
+- `path`: the cgroup; its `cgroup.procs` lists what is still running;
+- `waiting_for`, for a lost lease: `child`, `witness`, `unreadable_witness`
+  (the cgroup is there and what it holds cannot be read, so the lease is
+  kept), or `nothing` (it is released at the next admission decision);
+- `problem`: why a cgroup the client named is not used. The daemon accepts
+  only one that holds the child, and holds neither the client, nor the daemon,
+  nor another lease's tree.
+
+Without a witness only the child itself is watched: placement off or refused,
+macOS, Windows, a client in another pid namespace, a sub-lease, and a client
+or a daemon from before the witness, also when such a daemon ran in between.
+This concerns lost clients only: a client that is still there ends its lease
+when its command ends, whatever the command left behind.
+
 To see what a lost lease is waiting for, run `runquota leases --json`: each
 lease carries `child_process_id` and `child_start_stamp`, the identity the
 daemon recorded when the lease started running. The lease is released when that
 pid no longer exists **or now belongs to a different process** (a different
-start stamp), so a recycled pid does not keep it alive.
+start stamp), so a recycled pid does not keep it alive, and its witness, if it
+has one, is empty or gone.
 `runquota observations --json` counts the releases as `lost_leases_reaped`. A
 lost lease that stays while nothing is running under its `child_process_id`
-is a bug.
+or in its witness is a bug.
 
 A lease whose `foreign_pid_namespace` is `true` came from a client in another
 pid namespace, such as a build in a container reaching the host daemon

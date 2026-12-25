@@ -2780,7 +2780,13 @@ proc markStarting*(lease: var RunQuotaLease) =
   lease.state = leaseClientStarting
 
 proc markRunning*(lease: var RunQuotaLease; childProcessId = 0'u64;
-                  processGroupId = 0'u64; cleanupRegistered = false) =
+                  processGroupId = 0'u64; cleanupRegistered = false;
+                  witnessPath = "") =
+  ## Report the lease's child. `witnessPath` is the cgroup directory this
+  ## client created for the child's tree and for nothing else, or "" (see
+  ## `runquota_process.witnessPath`). It is not sent to a daemon that cannot
+  ## read it (`LeaseWitnessMinor`). The daemon checks it and shows a refusal
+  ## in `runquota leases --json`; a refusal is not an error here.
   if not lease.active:
     return
   let msg = LeaseRunningMessage(
@@ -2788,7 +2794,11 @@ proc markRunning*(lease: var RunQuotaLease; childProcessId = 0'u64;
     leaseId: lease.id,
     childProcessId: childProcessId,
     processGroupId: processGroupId,
-    cleanupRegistered: cleanupRegistered
+    cleanupRegistered: cleanupRegistered,
+    witnessPath:
+    if lease.session[].client[].capabilities.protocolMinor >=
+          LeaseWitnessMinor: witnessPath
+      else: ""
   )
   let requestId = lease.session[].client[].requestFrame(rqLeaseRunning,
       encodeLeaseRunning(msg))

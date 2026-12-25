@@ -2728,6 +2728,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         running: true,
         backend: backendProfile(),
         cgroupPath: placedLeaf,
+        witnessPath: (if placedTarget.isCapLeaf: placedLeaf else: ""),
         cgroupProblem: placementProblem,
         cgroupNote: placementNoteText,
         fallbackNice: fallbackNiceWanted,

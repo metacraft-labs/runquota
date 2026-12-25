@@ -2927,7 +2927,8 @@ proc runJobserverVerb(args: seq[string];
           MarkRunningDelayTestVar & "=" & $markDelay & " applied")
         sleep(markDelay)
       lease.markRunning(childProcessId = child.info.processId,
-        processGroupId = child.info.processGroupId)
+        processGroupId = child.info.processGroupId,
+        witnessPath = child.info.witnessPath)
       if resizable:
         var narrowing = selfNarrowingFor(client, options, preferredSlots)
         followLeaseWidth(child, lease, fifo, slots, options.verbose, job,
@@ -3150,7 +3151,8 @@ proc runJobserverVerb(args: seq[string];
         say("runquota jobserver: " & capNote)
       try:
         lease.markRunning(childProcessId = child.info.processId,
-          processGroupId = child.info.processGroupId)
+          processGroupId = child.info.processGroupId,
+          witnessPath = child.info.witnessPath)
       except CatchableError:
         # Lost before the command was reported running: nothing would hold
         # its lease or end it, so it is ended here, as on POSIX (the whole

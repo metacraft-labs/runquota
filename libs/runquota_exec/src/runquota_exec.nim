@@ -399,7 +399,8 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       lease.markRunning(
         childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId,
-        cleanupRegistered = true
+        cleanupRegistered = true,
+        witnessPath = child.info.witnessPath
       )
     except CatchableError:
       # THE DAEMON DID NOT ANSWER THE REPORT: the child may be in no lease

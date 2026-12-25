@@ -154,6 +154,10 @@ type
     cgroupPath*: string
       ## The leaf cgroup the child was created in, or "" when it was not
       ## placed.
+    witnessPath*: string
+      ## That leaf when this launch created it for this tree alone (a cap
+      ## leaf), or "": the lease's witness (`runquota_client.markRunning`).
+      ## A leaf shared with other trees says nothing about this one.
     cgroupProblem*: string
       ## Why a requested placement did not happen, or "".
     cgroupNote*: string

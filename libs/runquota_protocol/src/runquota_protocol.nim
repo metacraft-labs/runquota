@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 39'u16 else: 39'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 40'u16 else: 40'u16)
+  ## MINOR 40 (`LeaseWitnessMinor`) ON BOTH ARMS: `LeaseRunning` may name the
+  ## cgroup of the lease's tree. Only a Linux client has one to name; a
+  ## daemon elsewhere reads the field and uses none.
+  ##
   ## MINOR 39 (`PeakOriginMinor`) ON BOTH ARMS: a grant that carries the
   ## command's corroborated peak also says which run it came from, on every
   ## platform.
@@ -596,6 +600,13 @@ const PeakOriginMinor* = 39'u16
   ## gated as `CorroboratedPeakMinor` is: the daemon sets the bit only on a
   ## connection whose client announced this minor, only beside P, and only
   ## when the origin is recorded.
+const LeaseWitnessMinor* = 40'u16
+  ## The first daemon minor that reads `LeaseRunningMessage.witnessPath`.
+  ## Client to daemon only, and gated: an older daemon refuses a
+  ## `LeaseRunning` with bytes it does not know, so a client sends it none
+  ## and such a daemon judges a lost lease by its child alone, as before.
+const MaxWitnessPathLen* = 4096
+  ## Longer than any path a Linux system call takes (`PATH_MAX`).
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -1947,6 +1958,10 @@ proc encodeLeaseRunning*(msg: LeaseRunningMessage): string =
   w.writeU64(msg.childProcessId)
   w.writeU64(msg.processGroupId)
   w.writeBool(msg.cleanupRegistered)
+  # Absent rather than empty, so that without one the message is the one
+  # every earlier daemon reads.
+  if msg.witnessPath.len > 0:
+    w.writeString(msg.witnessPath)
   w.data
 
 proc decodeLeaseRunning*(payload: string; msg: var LeaseRunningMessage): bool =
@@ -1961,13 +1976,19 @@ proc decodeLeaseRunning*(payload: string; msg: var LeaseRunningMessage): bool =
   if not r.readU64(childProcessId): return false
   if not r.readU64(processGroupId): return false
   if not r.readBool(cleanupRegistered): return false
+  var witnessPath = ""
+  if r.remaining != 0:
+    if not r.readString(witnessPath): return false
+    if witnessPath.len == 0 or witnessPath.len > MaxWitnessPathLen:
+      return false
   if r.remaining != 0: return false
   msg = LeaseRunningMessage(
     sessionId: sessionId(sessionRaw),
     leaseId: leaseId(leaseRaw),
     childProcessId: childProcessId,
     processGroupId: processGroupId,
-    cleanupRegistered: cleanupRegistered
+    cleanupRegistered: cleanupRegistered,
+    witnessPath: witnessPath
   )
   true
 
