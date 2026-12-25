@@ -538,7 +538,10 @@ const
     "    --lane NAME              the session group the step runs in\n" &
     "    --verbose, -v            say what was granted and passed\n" &
     "  exit status: COMMAND's; 1 no lease; 2 usage error; 127 COMMAND\n" &
-    "    cannot start. --help after -- is COMMAND's, not runquota's\n"),
+    "    cannot start. --help after -- is COMMAND's, not runquota's\n" &
+    "  signals: SIGTERM and SIGHUP are passed to COMMAND. Started in the\n" &
+    "    background by a script (runquota run ... &), COMMAND keeps SIGINT\n" &
+    "    ignored, as it would without run: Ctrl-C does not end it, SIGTERM does\n"),
     VerbHelp(verb: "jobserver",
       synopsis:
     "  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &

@@ -266,6 +266,12 @@ type
 
   LaunchedProcess* = object
     pid*: int
+    beforeReap*: proc () {.nimcall, gcsafe, raises: [].}
+      ## POSIX: called once by the wait that reaps the root, after the root
+      ## has exited and BEFORE it is reaped (its pid is still taken), or
+      ## nil. A launcher that forwards signals by number sets
+      ## `stop_forwarding.endForwarding` here, so that no forward reaches
+      ## a process that reused the number.
     processGroupId*: int
       ## POSIX: the child's process group. That is the LAUNCHER's group
       ## when the launch made none (`ownsProcessGroup` false), so it is

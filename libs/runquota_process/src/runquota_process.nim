@@ -25,6 +25,8 @@ when defined(windows):
   # waitForCompletion can record peakResidentMemoryBytes on the ProcessCompletion.
   import runquota_host_windows
 import runquota_process/types as processTypes
+when defined(posix):
+  import runquota_process/stop_forwarding
 import runquota_process/enforcement
 import runquota_process/job_priority
 import runquota_process/qos_priority
@@ -1530,6 +1532,9 @@ when defined(posix):
       else:
         IoTotals(known: false)
 
+  var reapProbePid {.importc: "P_PID", header: "<sys/wait.h>".}: cint
+    ## `P_PID` of `idtype_t`, for the probe before the reap.
+
   proc reapChild(child: var LaunchedProcess; status: var cint;
                  options: cint): Pid =
     ## `waitpid` that also keeps what the kernel says the reaped tree used.
@@ -1542,6 +1547,26 @@ when defined(posix):
     ## children at once (a build engine) cannot attribute it to one of them.
     ## What neither can see is a descendant re-parented away before it was
     ## waited for; see `runquota_core/cpu_profile`.
+    if not child.beforeReap.isNil:
+      # FORWARDING ENDS WHILE THE ROOT'S NUMBER IS STILL TAKEN
+      # (`stop_forwarding`): look at the exit without consuming it, call the
+      # hook, and only then reap below. Not exited yet under WNOHANG: answer
+      # that, as the probe below does. A probe that failed for another
+      # reason still ends forwarding before the reap.
+      var info: SigInfo
+      zeroMem(addr info, sizeof(info))
+      var probed: cint
+      while true:
+        probed = waitid(reapProbePid, Id(child.pid), info,
+          WEXITED or WNOWAIT or (options and WNOHANG))
+        if probed == 0 or errno != EINTR:
+          break
+      if probed == 0 and info.si_pid != Pid(child.pid) and
+          (options and WNOHANG) != 0:
+        return Pid(0)
+      let hook = child.beforeReap
+      child.beforeReap = nil
+      hook()
     when defined(macosx):
       # EVERY FINISH: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
       # zombie's IO counters, then reap it below as always (Linux takes
@@ -2880,6 +2905,22 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     launchWindowsProcess(spec)
   else:
     raise newException(OSError, "runquota_process is only implemented on POSIX")
+
+when defined(posix):
+  proc launchForwarding*(spec: CommandSpec): LaunchedProcess =
+    ## `launchProcess`, for a launcher that forwards its stop signals
+    ## (`stop_forwarding`): the command becomes their target, and forwarding
+    ## ends before its root is reaped. THE ONE PLACE that sets the targets,
+    ## so no launch path can forget the hook. The group is a target only if
+    ## the command owns it: a group it shares is the launcher's own.
+    result = launchProcess(spec)
+    result.beforeReap = endForwarding
+    forwardStopTo(result.pid,
+      if result.ownsProcessGroup: result.processGroupId else: 0)
+else:
+  proc launchForwarding*(spec: CommandSpec): LaunchedProcess =
+    ## `launchProcess`: there is no stop signal to forward here.
+    launchProcess(spec)
 
 proc launchProcess*(program: string; args: openArray[string] = []): LaunchedProcess =
   var argv: seq[string] = @[program]

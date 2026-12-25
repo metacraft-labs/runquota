@@ -594,6 +594,9 @@ duration.
 **2** for bad arguments; **1** when the daemon refused or lost
 the lease so the command never ran; **127** when the command could not be
 started. The lease is released when the command ends, whatever its status.
+A command started in the background by a script (`runquota run ... &`)
+inherits SIGINT ignored and keeps it, exactly as it would without `run`:
+Ctrl-C does not end it, SIGTERM does.
 A daemon lost after the command started changes none of this: the command
 runs to its end, `run` exits with its status, and says once on stderr
 `runquota run: the daemon was lost after the command ran (<reason>); ...`.

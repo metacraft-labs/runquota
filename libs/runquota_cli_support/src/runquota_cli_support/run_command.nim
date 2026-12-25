@@ -56,6 +56,9 @@
 ## loss is said once on stderr (the run's statistics are lost with it).
 ## SIGTERM and SIGHUP sent to the wrapper are forwarded to the command;
 ## SIGINT is left to the terminal, which delivers it to the command itself.
+## A command started in the background by a script (`runquota run ... &`)
+## inherits SIGINT ignored and keeps it, as without `run`: Ctrl-C does not
+## end it; SIGTERM does.
 ## No daemon answering is NOT an error: the command runs unchanged and
 ## unbounded, as `acquire` does, because the absence of an authority is not a
 ## failure of the work. An endpoint that EXISTS and cannot be used (no
@@ -121,6 +124,8 @@ import runquota_core
 import runquota_exec
 import runquota_exec/waiting_client
 import runquota_process
+when defined(posix):
+  import runquota_process/stop_forwarding
 import runquota_protocol
 import runquota_cli_support/run_adapters
 import runquota_cli_support/launcher_enforcement
@@ -189,12 +194,9 @@ type
     command*: seq[string]
 
 when defined(posix):
-  var forwardTarget {.volatile.}: cint = 0
-    ## The pid of the child THIS process started, or 0. Plain integer
-    ## because a signal handler may touch nothing else.
-  var pendingTermination {.volatile.}: cint = 0
-    ## A SIGTERM or SIGHUP that arrived while there was no child to forward
-    ## it to, or 0.
+  # THE TARGET AND THE PENDING SIGNAL live in `stop_forwarding`, shared
+  # with `acquire`: forwarding ends before the command's root is reaped, so
+  # no forward reaches a process that reused its number.
 
   proc forwardTerminationSignal(signal: cint) {.noconv.} =
     ## SIGTERM and SIGHUP sent to the wrapper alone would otherwise end it
@@ -205,28 +207,22 @@ when defined(posix):
     ## places the tree and so can take a while): the launcher then starts no
     ## command at all, or forwards it the moment the child exists
     ## (`childStarted`). Dropping it, as this once did, left a launcher that
-    ## had been told to stop running its command to the end.
-    if forwardTarget > 0:
-      discard kill(Pid(forwardTarget), signal)
-    else:
-      pendingTermination = signal
+    ## had been told to stop running its command to the end. One that
+    ## arrives once the root has exited is kept too, and sent nowhere.
+    forwardStop(signal)
 
   proc pendingTerminationSignal*(): cint =
-    ## The SIGTERM or SIGHUP received before any child was started, or 0.
-    pendingTermination
+    ## The SIGTERM or SIGHUP that found no child to go to, or 0.
+    pendingStop()
 
   proc childStarted*(pid: int) =
     ## Make `pid` the target of forwarded signals, and send it one that
-    ## arrived before it existed. A signal handled between the two steps is
-    ## forwarded by the handler itself; one handled before them is seen
-    ## here.
-    forwardTarget = cint(pid)
-    let pending = pendingTermination
-    if pending != 0:
-      discard kill(Pid(pid), pending)
+    ## arrived before it existed. For tests: the launch itself goes through
+    ## `launchForwarding`, which also ends forwarding before the reap.
+    forwardStopTo(pid)
 
   proc childEnded*() =
-    forwardTarget = 0
+    endForwarding()
 
   proc terminationHandlerForTests*(signal: cint) =
     ## The handler itself, for tests that cannot time a real signal into
@@ -234,8 +230,7 @@ when defined(posix):
     forwardTerminationSignal(signal)
 
   proc resetTerminationForTests*() =
-    forwardTarget = 0
-    pendingTermination = 0
+    resetStopForTests()
 
   proc ignoreInterruptHere(signal: cint) {.noconv.} =
     ## SIGINT from a terminal already reaches the child, which shares this
@@ -479,10 +474,8 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
         " before the command started")
       return 128 + int(early)
   try:
-    var child = launchProcess(commandSpec(command, env = env,
+    var child = launchForwarding(commandSpec(command, env = env,
       stdio = inheritStdio, createProcessGroup = false))
-    when defined(posix):
-      childStarted(int(child.info.processId))
     let completion = child.waitForCompletion()
     when defined(posix):
       childEnded()
@@ -1075,7 +1068,7 @@ proc runRun*(args: seq[string];
       spec.applyPlacement(placement)
       spec.requirePlacement = requirePlacement
       spec.applyMemoryCap(memoryCap)
-      child = launchProcess(spec)
+      child = launchForwarding(spec)
     except CatchableError as failure:
       lease.finish(outcome = launchFailed())
       lease.release()
@@ -1083,8 +1076,6 @@ proc runRun*(args: seq[string];
       stderr.writeLine("runquota run: cannot start " & command[0] & ": " &
         failure.msg)
       return 127
-    when defined(posix):
-      childStarted(int(child.info.processId))
     when defined(macosx):
       # A PLATFORM LIMIT, NOT A REFUSAL: macOS has no hard CPU cap for a
       # process tree, so `--cap` is said and the command runs, also under
@@ -1128,7 +1119,7 @@ proc runRun*(args: seq[string];
       # no lease file, so it is ended rather than left running unleased
       # (`endChildOfUnansweredLease`). The error then reports as before.
       when defined(posix):
-        forwardTarget = 0
+        endForwarding()
       child.endChildOfUnansweredLease()
       child.close()
       raise
