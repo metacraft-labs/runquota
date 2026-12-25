@@ -1136,7 +1136,17 @@ run bounded to 10 s) for up to `SECONDS`: on exit 0 the probe prints
 run, and nothing once it no longer exists. A new process is reported to the
 daemon, which watches it from then on, and the registration is kept; nothing
 printed, or the grace running out, releases it. A probe that fails is asked
-again within the grace.
+again within the grace, but a probe that fails for the WHOLE grace releases
+the registration although the VM may still run: choose `SECONDS` longer than
+the VM's manager needs to start the VM (or to answer at all). Stdin ending
+before a pid arrived asks the probe the same way, since the provider may
+have started the VM and ended before reporting it; without a probe it
+releases at once. A report of the VM's process that the daemon refuses, the
+first or one after a restart, keeps the registration, at its full shape,
+until that process has exited (the command watches it), and the command then
+exits 1. The daemon's output names each VM a holder releases, with the last
+process it reported (`runquotad: virtual machine NAME (lease N) released by
+its holder; ...`).
 
 A SIGTERM or SIGINT ends the command *without* releasing: the daemon then
 keeps the reservation exactly as long as the VM process lives, because that

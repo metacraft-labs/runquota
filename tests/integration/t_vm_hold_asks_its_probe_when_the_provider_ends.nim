@@ -12,6 +12,11 @@
 ## restart in place; gone, or not running when the grace ends, releases.
 ## Without a probe it releases at once, as before.
 ##
+## The holder detaches its streams before it asks the probe, so a release
+## that follows can be told only by the daemon: its output names each VM
+## a holder released, with the process it reported. The last suite reads
+## that output once the daemon has stopped.
+##
 ## NO MOCKS of RunQuota. The shipped CLI and a real private `runquotad` on a
 ## scratch socket (`private_daemon_fixture`). The probe is a `/bin/sh`
 ## script printing what a scratch file says, and the "VM" is a real child
@@ -48,6 +53,8 @@ when defined(linux):
   let daemon = launchOwned(root, socket, daemonEnv,
     daemonArgs(root, socket, ["--cpu-milli", "8000",
       "--memory-bytes", $(8'u64 * GiB)]))
+
+  var runningVmPid = 0
 
   proc probeArgs(answer: string): seq[string] =
     ## The probe prints the file `answer`: a pid (running), `0` (stopped),
@@ -94,6 +101,7 @@ when defined(linux):
         "released when that process ends":
       let vm = startProcess("sleep", args = ["60"], options = {poUsePath})
       defer: vm.close()
+      runningVmPid = vm.processID
       let answer = root / "running-answer"
       writeFile(answer, $vm.processID & "\n")
       let p = startHold("vmrun", probeArgs(answer))
@@ -140,7 +148,32 @@ when defined(linux):
       check epochTime() - closedAt >= float(GraceSec) - 0.5
       check not vmLeaseHeld("vmstop")
 
+  # The daemon's output, read before `stopOwned`, which closes its streams:
+  # ended politely first, so all it wrote is there.
+  if daemon.running:
+    daemon.terminate()
+    discard daemon.waitForExit(10_000)
+  let daemonOutput = daemon.output
   stopOwned(daemon)
+
+  suite "the daemon names each VM its holder released":
+    test "the probe's VM with the process it reported; the others with " &
+        "none reported":
+      let lines = daemonOutput.splitLines()
+      proc releaseOf(name: string): string =
+        for line in lines:
+          if line.startsWith("runquotad: virtual machine " & name &
+              " (lease "):
+            return line
+      for name in ["vmctl", "vmgone", "vmstop"]:
+        checkpoint name
+        check releaseOf(name).endsWith(
+          ") released by its holder; no process was reported")
+      check runningVmPid != 0
+      check releaseOf("vmrun").endsWith(
+        ") released by its holder; its last reported process was " &
+        $runningVmPid)
+
   removeDir(root)
 
 when not defined(linux):

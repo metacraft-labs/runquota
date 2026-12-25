@@ -9990,8 +9990,28 @@ proc requireOwnedLease(daemon: RunQuotaDaemon; context: ConnectionContext;
   lease = daemon.leases[id.value]
   true
 
+proc vmReleaseLine(daemon: RunQuotaDaemon; id: uint64): string =
+  ## The line a VM's release by its holder leaves on the daemon's output, or
+  ## "" for a lease that is no VM's. A holder that has detached its streams
+  ## (`runquota vm hold` once the VM started, or once it asks its probe)
+  ## can say nothing itself, so this is where such a release shows: which
+  ## VM, and the last process it reported, if any. A holder whose report was
+  ## refused keeps the lease until that process has exited, so a release
+  ## never leaves an unreported process running.
+  if not daemon.virtualMachines.hasKey(id):
+    return ""
+  let vm = daemon.virtualMachines[id]
+  let process =
+    if vm.processId == 0'u64: "no process was reported"
+    else: "its last reported process was " & $vm.processId
+  "runquotad: virtual machine " & vm.name & " (lease " & $id &
+    ") released by its holder; " & process
+
 proc releaseLease(daemon: var RunQuotaDaemon; id: LeaseId) =
   if daemon.leases.hasKey(id.value):
+    let vmLine = daemon.vmReleaseLine(id.value)
+    if vmLine.len > 0:
+      stderr.writeLine(vmLine)
     daemon.removeLeaseFromTable(id.value)
     discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
 

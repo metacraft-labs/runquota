@@ -321,7 +321,11 @@ const
     "    --vsock-cid CID          its vsock context id (with --pid)\n" &
     "    --started-from-stdin     read '<pid> [<vsock-cid>]' on stdin\n" &
     "    --restart-grace SECONDS  keep the hold this long across a restart\n" &
-    "                             that PROBE (after --) confirms\n" &
+    "                             that PROBE (after --) confirms, and when\n" &
+    "                             stdin ends before a pid; choose it longer\n" &
+    "                             than the VM's manager needs to start it.\n" &
+    "                             A probe failing for the whole grace\n" &
+    "                             RELEASES, although the VM may still run\n" &
     "  exit status: 0 the VM's process exited; 1 no lease or the daemon was\n" &
     "    lost; 2 usage error, or not Linux\n" &
     "  output: 'granted LEASE' once the shape is held, then 'started' once\n" &

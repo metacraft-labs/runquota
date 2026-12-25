@@ -26,18 +26,29 @@
 ## is reported to the daemon (`VirtualMachineStarted` again: the new process
 ## becomes the watched child) and holding goes on; nothing, or the grace
 ## running out, releases. A probe that fails is retried within the grace, so
-## an unanswered question keeps the reservation rather than dropping it.
+## an unanswered question keeps the reservation for the grace -- but A PROBE
+## THAT FAILS FOR THE WHOLE GRACE RELEASES, although the VM may still run.
+## Choose SECONDS longer than the VM's manager needs to start the VM again
+## (or to answer at all, if it can be slow), or a restart that takes longer
+## ends the registration of a VM that runs on. The daemon's output names
+## each VM a holder releases, with the last process it reported. A report
+## the daemon refuses keeps the lease, at its full shape, until the process
+## it named has exited: the holder watches it itself.
 ##
 ## THE DAEMON NEVER STOPS THE VM, AND NEITHER DOES THIS. A SIGTERM or SIGINT
 ## ends this process without releasing: the lease is then supervisor-lost,
 ## and the daemon holds the reservation exactly as long as the VM process
 ## lives, because that process is the lease's watched child. Stdin ending
-## before a pid arrived releases at once (the provider did not start the
-## VM).
+## before a pid arrived releases at once without a probe (the provider did
+## not start the VM); with one it asks the probe within the grace, as after
+## a restart, because the provider may have started the VM and ended before
+## reporting it.
 ##
 ## EXIT STATUS
 ##   0  the VM process exited and the lease was released (or no VM started);
-##   1  no daemon, a refusal, or the daemon went away while holding;
+##   1  no daemon, a refusal, or the daemon went away while holding; a
+##      refused report of the VM's process (the first, or after a restart)
+##      keeps the lease until that process has exited, then exits 1;
 ##   2  bad arguments.
 
 import std/[net, os, osproc, streams, strutils, times]
@@ -289,27 +300,42 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
           return 2
     let kind = if cid != 0'u32: vmLinkVsock else: vmLinkNone
     var linkKind = kind
+    # A REFUSED REPORT DOES NOT END THE HOLD. The VM's process may run, and
+    # the lease is what counts it (at its full shape while the daemon knows
+    # no process of it): it is kept, and the process watched HERE, until
+    # nothing of the VM runs. The exit status then says a report was
+    # refused (1).
+    var refused = false
     try:
       lease.markVirtualMachineStarted(pid, kind, cid)
     except RunQuotaClientError:
       if kind == vmLinkNone:
         stderr.writeLine("runquota vm hold: " & client.lastDiagnostic.message)
-        lease.release()
-        return 1
-      # THE LINK ADDRESS WAS REFUSED (another registration holds the CID):
-      # the VM still runs, so it is held WITHOUT a link, at its full shape,
-      # and said so.
-      stderr.writeLine("runquota vm hold: " & client.lastDiagnostic.message &
-        "; holding the VM without a link, counted at its full shape")
+        refused = true
+      else:
+        # THE LINK ADDRESS WAS REFUSED (another registration holds the CID):
+        # the VM still runs, so it is held WITHOUT a link, at its full shape,
+        # and said so.
+        stderr.writeLine("runquota vm hold: " &
+          client.lastDiagnostic.message &
+          "; holding the VM without a link, counted at its full shape")
+        linkKind = vmLinkNone
+        try:
+          lease.markVirtualMachineStarted(pid, vmLinkNone, 0'u32)
+        except RunQuotaClientError:
+          stderr.writeLine("runquota vm hold: " &
+            client.lastDiagnostic.message)
+          refused = true
+    if refused:
+      # No `started`: the provider learns the report failed. The lease stays
+      # until the process it named has exited.
+      stderr.writeLine("runquota vm hold: the VM's process " & $pid &
+        " could not be reported; the lease is kept, at its full shape, " &
+        "until that process has exited")
       linkKind = vmLinkNone
-      try:
-        lease.markVirtualMachineStarted(pid, vmLinkNone, 0'u32)
-      except RunQuotaClientError:
-        stderr.writeLine("runquota vm hold: " & client.lastDiagnostic.message)
-        lease.release()
-        return 1
-    echo "started"
-    flushFile(stdout)
+    else:
+      echo "started"
+      flushFile(stdout)
     detachStreams()
     let daemonFd = cint(client.connection.socket.getFd())
     var watched = pid
@@ -341,7 +367,11 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
         except RunQuotaClientError:
           discard
       if not reported:
-        break
+        # The new process runs and could not be reported: the lease is kept
+        # (the daemon still names the old process) and the new one watched
+        # here, as at a refused first report.
+        refused = true
+        nextCid = 0'u32
       watched = next
       cid = nextCid
       linkKind = if nextCid != 0'u32: nextKind else: vmLinkNone
@@ -350,4 +380,4 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
       session.closeSession()
     except CatchableError:
       return 1
-    0
+    if refused: 1 else: 0
