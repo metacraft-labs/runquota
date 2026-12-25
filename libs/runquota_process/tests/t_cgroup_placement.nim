@@ -129,9 +129,9 @@ when defined(linux):
   if paramCount() >= 3 and paramStr(1) == "--churn":
     # One of several concurrent launchers of the same group: launch
     # `count` short children into the group, one after the other, each in
-    # a leaf of its own (every placed tree is measured by its own leaf), each
-    # removing its leaf and the group directory when it is the last one
-    # out. Exit status: how many children were not placed, or did not run
+    # a leaf of its own (every placed tree is measured by its own leaf unless
+    # the memory cap mode is off), each removing its leaf and the group
+    # directory when it is the last one out. Exit status: how many children were not placed, or did not run
     # in their own leaf of the group (0 = every one was).
     let target = targetFor(CgroupRoot(state: crsExplicit, path: paramStr(2)),
       "churn", sessionPriorityNormal, reclaimed = false)

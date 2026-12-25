@@ -765,8 +765,8 @@ when defined(linux):
         check viaFork.stdout.strip() ==
           info.cgroupPath[CgroupMountPoint.len .. ^1]
         # An uncapped placed tree: a leaf of its own (every placed tree is
-        # measured by its own leaf), by `clone3` too, so no placed launch
-        # pays the migration's threadgroup lock. Mutation: keeping the fork
+        # measured by its own leaf unless the memory cap mode is off), by
+        # `clone3` too, so it does not pay the migration's threadgroup lock. Mutation: keeping the fork
         # for uncapped trees (this then sees a fork).
         var uncapped = commandSpec([app, "--report-cgroup"])
         uncapped.cgroup = targetFor(CgroupRoot(state: crsExplicit,

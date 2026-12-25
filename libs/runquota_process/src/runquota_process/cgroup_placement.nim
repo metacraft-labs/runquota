@@ -16,9 +16,15 @@
 ##
 ##   <root>/                      cgroup.subtree_control += cpu (+ memory)
 ##     group-<escaped name>/      cpu.weight from the group's priority
-##       shared/                  every uncapped tree of the group
-##       cap-<pid>-<n>/           one capped tree: cpu.max = its CPU grant,
-##                                and/or memory.max = its memory cap
+##       cap-<pid>-<n>/           one tree, capped or not: cpu.max = its CPU
+##                                grant and memory.max = its memory cap,
+##                                each only where it has one
+##       shared/                  only when a launch names it: holds the
+##                                trees whose memory cap mode is off and
+##                                that have no CPU cap, those of launches
+##                                below the `leaf` stage, which only the
+##                                overhead gate uses, and of older
+##                                launchers without a cap
 ##     reclaimed/                 cpu.weight 1
 ##       shared/, cap-<pid>-<n>/
 ##     memory-capped/             no CPU file written (`memoryOnlyPlacement`)
@@ -1897,8 +1903,8 @@ proc lockCgroupRoot*(root: string; exclusive: bool; create = true): cint =
   ## --priority` while it rewrites a group's weight.
   ##
   ## So a clean-up never removes a directory between another launcher's
-  ## preparation and its child's join (the group's `shared` leaf is used by
-  ## every tree of the group, and empties whenever one ends), and launchers
+  ## preparation and its child's join (the group's directory is used by every
+  ## tree of the group, and empties whenever the last of them ends), and launchers
   ## never wait for each other. And a weight is never overwritten by an
   ## older priority: a launcher reads the priority and writes the weight
   ## inside one shared hold, and `session set` writes only after the daemon
@@ -2270,7 +2276,7 @@ proc memoryEventsAreLocal*(): bool =
 
 proc readLeafCpu*(target: CgroupTarget; userMicros, sysMicros: var uint64;
                   problem: var string): bool =
-  ## The leaf's CPU, read ONCE with its memory counters, after the tree's
+  ## The leaf's CPU, read ONCE beside its memory counters, after the tree's
   ## root was reaped and before the leaf is removed: `user_usec` and
   ## `system_usec` from `cpu.stat`, which every cgroup v2 leaf has whether or
   ## not the cpu controller is enabled on it (the kernel's cgroup-v2.rst,

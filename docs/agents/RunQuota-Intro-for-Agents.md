@@ -133,7 +133,9 @@ runquota stats export KEY --limit 600 | jq -s '
          ok: map(select(.termination == "exited" and .exit_status == 0)) | length,
          failed: map(select(.termination != "exited" or .exit_status != 0)) | length})'
 
-# Peak memory, to size a lease or diagnose an OOM
+# Largest recorded peak, to diagnose an OOM or as a first guess for a lease.
+# A LOWER BOUND: a run whose command ended before its child processes were
+# waited for (killed, or a `timeout` that fired) recorded only part of its tree.
 runquota stats export KEY | jq -s 'map(.peak_rss_bytes // empty) | max'
 ```
 

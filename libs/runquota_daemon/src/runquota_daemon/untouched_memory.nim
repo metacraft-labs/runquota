@@ -12,10 +12,11 @@
 ## * in a RunQuota PLACEMENT LEAF (`<root>/group-<name>/shared`,
 ##   `<root>/group-<name>/cap-<pid>-<n>`, or the same below `reclaimed`; the
 ##   layout is the launcher's, `runquota_process`), the leaf's
-##   `memory.current`. A `cap-` leaf holds one tree; a `shared` leaf holds
-##   every uncapped tree of its group, so the leases placed in one shared
-##   leaf are judged together: the sum of their reservations less the
-##   leaf's figure;
+##   `memory.current`. A `cap-` leaf holds one tree, capped or not. A
+##   `shared` leaf can hold several (those whose memory cap mode is off,
+##   those of older launchers, and of the overhead gate's stages below
+##   `leaf`), so the leases placed in one shared leaf are judged together:
+##   the sum of their reservations less the leaf's figure;
 ## * otherwise, the sum of `VmRSS` over the child and its descendants.
 ##   The cgroup the child is in is then its launcher's, which also holds
 ##   processes outside the lease (the agent session that started it), and

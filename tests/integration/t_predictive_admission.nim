@@ -522,8 +522,10 @@ when defined(linux) or defined(macosx):
           # measured and join their directory's shared leaf.
           check run.second.cgroup == relativeRoot & "/" & ReclaimedDirName &
             "/" & SharedLeafName
-          check run.first.cgroup.startsWith(relativeRoot & "/" & GroupDirPrefix)
-          check run.first.cgroup.endsWith("/" & SharedLeafName)
+          # In its group's directory, not in the reclaimed subtree. The
+          # session names no group.
+          check run.first.cgroup == relativeRoot & "/group-interactive/" &
+            SharedLeafName
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:

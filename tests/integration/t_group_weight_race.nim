@@ -107,7 +107,7 @@ when defined(linux):
     stopFile: string
 
   proc startHolder(group: string; priority: SessionPriority): Holder =
-    ## A tree in `group`'s shared leaf that keeps the group's directory
+    ## A tree in a leaf of its own in `group` that keeps the group's directory
     ## alive until `stopHolder`; it ends on its own by then, or after 60 s.
     result.stopFile = scratch / ("stop-" & group)
     var spec = commandSpec(["/bin/sh", "-c",
