@@ -122,10 +122,8 @@
 
 import std/[dynlib, locks, os, strutils]
 
-import ./directory_trust, ./library_search
+import ./directory_trust, ./file_identity, ./library_search
 
-when defined(posix):
-  import std/posix
 
 const runquotaSqliteLibrary {.strdefine.} = ""
   ## The build-recorded library path; see the module header.
@@ -708,17 +706,6 @@ proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
 const poolCapacity = 8
 
 type
-  FileIdentity = object
-    known: bool
-    device: uint64
-    inode: uint64
-    writable: bool
-      ## Whether this process may write the file now (``access(W_OK)``). A
-      ## store made read-only while a connection is open would otherwise
-      ## keep accepting writes through the descriptor opened earlier, where
-      ## the tool, opening the path afresh on every run, failed -- and that
-      ## failure is how a store that stopped accepting writes degrades.
-
   PoolEntry = object
     db: Db
     path: ptr UncheckedArray[char]
@@ -742,15 +729,6 @@ var
     ## assert the per-build paths reuse rather than reopen.
 
 initLock(poolLock)
-
-proc fileIdentity(path: string): FileIdentity =
-  when defined(posix):
-    var info: Stat
-    if stat(cstring(path), info) == 0:
-      return FileIdentity(known: true, device: uint64(info.st_dev),
-        inode: uint64(info.st_ino),
-        writable: access(cstring(path), W_OK) == 0)
-  FileIdentity(known: false)
 
 proc samePath(entry: PoolEntry; path: string): bool =
   if entry.path.isNil or entry.pathLen != path.len:
@@ -782,15 +760,15 @@ proc acquireConnection(path: string; lease: var Lease): SqlOutcome =
         if pool[i].db.isNil or pool[i].busy or not pool[i].samePath(path):
           continue
         let current = pool[i].identity
-        if identity.known and current.known and
-            identity.device == current.device and
-            identity.inode == current.inode and
-            identity.writable == current.writable:
+        # The same file, writable alike (``file_identity``: on Windows too,
+        # where the identity is the volume serial and the 128-bit file id).
+        if sameIdentity(identity, current):
           pool[i].busy = true
           lease = Lease(db: pool[i].db, slot: i, identity: current)
           break
         # THE FILE CHANGED UNDER THIS CONNECTION -- deleted, replaced by
-        # another file of the same name, or made (un)writable. The tool opened the path afresh on
+        # another file of the same name, or made (un)writable -- or its
+        # identity cannot be read, which never matches. The tool opened the path afresh on
         # every run and so always wrote into the file the name names now; a
         # cached connection must do the same, not keep writing into an
         # unlinked inode.
