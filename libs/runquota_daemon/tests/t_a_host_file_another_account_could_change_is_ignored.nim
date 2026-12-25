@@ -592,6 +592,42 @@ suite "a Windows host file and its folder (pure rule)":
     check windowsHostFileRefusal(path, read, "S-1-5-21-1-2-3-500") ==
       path & ": it is owned by " & NetworkService
 
+suite "a macOS access list beside the mode (pure rule)":
+  const
+    writeData = 1'u32 shl 2
+    deleteRight = 1'u32 shl 4
+    deleteChild = 1'u32 shl 6
+    writeSecurity = 1'u32 shl 12
+    readData = 1'u32 shl 1
+    search = 1'u32 shl 3
+
+  test "no list, or only deny entries, passes":
+    check macAclRefusal("/etc/runquota", []) == ""
+    check macAclRefusal("/Users", [MacAclEntry(allow: false,
+      rights: deleteRight)]) == ""
+
+  test "an allow entry that only reads or searches passes":
+    check macAclRefusal("/etc/runquota", [MacAclEntry(allow: true,
+      rights: readData or search)]) == ""
+
+  test "an allow entry with a right that changes the name is refused":
+    for right in [writeData, deleteRight, deleteChild, writeSecurity]:
+      check macAclRefusal("/etc/runquota", [MacAclEntry(allow: false,
+        rights: right), MacAclEntry(allow: true, rights: readData or
+        right)]) == "/etc/runquota has an access list entry that lets an " &
+        "account change it"
+
+  test "every right the rule names is one that changes the name":
+    # Eight: write data, delete, append data, delete a child, write
+    # attributes, write extended attributes, write the list, change owner.
+    var count = 0
+    for bit in 0 .. 31:
+      if (macAclChangeRights and (1'u32 shl bit)) != 0:
+        inc count
+    check count == 8
+    check macAclChangeRights == 0x3574'u32
+    check (macAclChangeRights and (readData or search)) == 0
+
 when defined(windows):
   # NATIVE Windows only: the writer's real calls. Run on a Windows host; the
   # host-file case needs an elevated run (an owner other than the maker's).

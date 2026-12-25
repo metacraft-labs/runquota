@@ -51,6 +51,87 @@ when defined(posix):
 const MaxLinkHops = 40
   ## As the kernel's own limit on links in one path lookup.
 
+type MacAclEntry* = object
+  ## One entry of a macOS extended access list, as the rule needs it.
+  allow*: bool
+    ## An allow entry; a deny entry takes rights away and is never refused.
+  rights*: uint32
+    ## The entry's rights, as the bits of macOS's ``acl_perm_t``.
+
+const macAclChangeRights* = (1'u32 shl 2) or (1'u32 shl 4) or
+    (1'u32 shl 5) or (1'u32 shl 6) or (1'u32 shl 8) or (1'u32 shl 10) or
+    (1'u32 shl 12) or (1'u32 shl 13)
+  ## The macOS rights that change a file or a folder or what lies in it:
+  ## write data (add a file), delete, append data (add a folder), delete a
+  ## child, write attributes, write extended attributes, write the access
+  ## list, and change the owner.
+
+proc macAclRefusal*(name: string; entries: openArray[MacAclEntry]): string =
+  ## "" unless an entry of ``name``'s extended access list allows a right
+  ## that changes it. On macOS such a list stands beside the mode and is not
+  ## seen in it. Every allow entry with such a right is refused, whoever it
+  ## names: the trusted owners need none. Pure.
+  for entry in entries:
+    if entry.allow and (entry.rights and macAclChangeRights) != 0:
+      return name & " has an access list entry that lets an account " &
+        "change it"
+  ""
+
+when defined(macosx):
+  # Declared here, not from <sys/acl.h>: its enum pointer types would not
+  # match Nim's; the calls are those of libSystem.
+  proc acl_get_link_np(path: cstring; kind: cint): pointer {.importc,
+      cdecl.}
+  proc acl_get_entry(acl: pointer; entryId: cint;
+                     entry: ptr pointer): cint {.importc, cdecl.}
+  proc acl_get_tag_type(entry: pointer; tag: ptr cint): cint {.importc,
+      cdecl.}
+  proc acl_get_permset(entry: pointer; permset: ptr pointer): cint {.importc,
+      cdecl.}
+  proc acl_get_perm_np(permset: pointer; perm: cint): cint {.importc, cdecl.}
+  proc acl_free(item: pointer): cint {.importc, cdecl.}
+
+  proc readMacAcl*(path: string): tuple[entries: seq[MacAclEntry];
+                                        error: string] =
+    ## The extended access list of ``path`` itself (a link is not followed);
+    ## none when it has none or its file system keeps none.
+    const aclTypeExtended = 0x00000100'i32
+    const aclExtendedAllow = 1'i32
+    let acl = acl_get_link_np(cstring(path), aclTypeExtended)
+    if acl == nil:
+      if errno in [ENOENT, ENOTSUP, EOPNOTSUPP]:
+        return
+      result.error = $strerror(errno)
+      return
+    defer: discard acl_free(acl)
+    var entry: pointer
+    var which = 0'i32 # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY (-1)
+    while acl_get_entry(acl, which, addr entry) == 0:
+      which = -1
+      var tag: cint
+      var permset: pointer
+      if acl_get_tag_type(entry, addr tag) != 0 or
+          acl_get_permset(entry, addr permset) != 0:
+        result.error = $strerror(errno)
+        return
+      var rights = 0'u32
+      for bit in 0 .. 31:
+        let right = 1'u32 shl bit
+        if (macAclChangeRights and right) != 0 and
+            acl_get_perm_np(permset, cint(right)) == 1:
+          rights = rights or right
+      result.entries.add(MacAclEntry(allow: tag == aclExtendedAllow,
+        rights: rights))
+
+  proc macPathAclRefusal(path, name: string): string =
+    ## ``macAclRefusal`` of the list at ``path``, said as ``name``; a list
+    ## that cannot be read is refused.
+    let found = readMacAcl(path)
+    if found.error.len > 0:
+      return name & " has an access list that cannot be read (" &
+        found.error & ")"
+    macAclRefusal(name, found.entries)
+
 when defined(posix):
   type PosixJudged* = object
     refusal*: string
@@ -71,6 +152,8 @@ when defined(posix):
       return PosixJudged(refusal: why)
     template at(name: string): string =
       (if root == "/": name else: root & name)
+    template aclRefusal(name: string): string =
+      when defined(macosx): macPathAclRefusal(at(name), name) else: ""
     if not path.isAbsolute:
       refuse(path & " is not an absolute path")
     template owned(name: string; st: Stat): string =
@@ -80,6 +163,8 @@ when defined(posix):
     if lstat(at("/").cstring, st) != 0:
       refuse("/ cannot be read (" & $strerror(errno) & ")")
     var refusal = owned("/", st)
+    if refusal.len == 0:
+      refusal = aclRefusal("/")
     if refusal.len > 0:
       refuse(refusal)
     if (int(st.st_mode) and 0o022) != 0 and
@@ -105,6 +190,8 @@ when defined(posix):
       if lstat(at(next).cstring, st) != 0:
         refuse(next & " cannot be read (" & $strerror(errno) & ")")
       refusal = owned(next, st)
+      if refusal.len == 0:
+        refusal = aclRefusal(next)
       if refusal.len > 0:
         refuse(refusal)
       if S_ISLNK(st.st_mode):
