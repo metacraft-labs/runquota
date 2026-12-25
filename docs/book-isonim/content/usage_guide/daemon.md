@@ -1061,6 +1061,17 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   the file takes 4 MiB where it took 2 MiB. A `runquotad`
   from before entries reads such a file too, charges its leases, and drops the
   entries.
+- A registered **virtual machine**'s lease carries its VM in an entry: name,
+  shape, link kind, vsock CID and restart count. A restarted daemon rebuilds
+  the VM from it, unlinked and so charged its full shape, and the guest links
+  again by its CID. The entry is used only when it belongs to its lease: its
+  shape is the record's charge, the record names the VM's process, and no
+  other restored VM has its CID or its name under the same owner. Otherwise
+  the lease is charged as recorded, no guest can link to it, and
+  `lease_file.entries_missing` says why. The entry never changes what a lease
+  is charged. A daemon without it -- an older `runquotad`, or an entry left
+  out -- charges the VM as any lease at its recorded charge, the full shape,
+  and its guest cannot link until the VM is registered again.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status

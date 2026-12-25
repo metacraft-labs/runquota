@@ -110,3 +110,80 @@ proc virtualMachineJson*(row: VirtualMachineRow; nowMillis: int64;
     ",\"capability\":" &
       (if capability.len == 0: "null" else: jsonEscape(capability)) &
     "}"
+
+# ---------------------------------------------------------------------------
+# The VM's entry in its lease's record (kind 2 of the lease file's entry list)
+#
+# What a restarted daemon needs to rebuild this row and let the guest link
+# again. Little-endian, no padding: name length u8 (1..64), the name (no
+# control characters), shape_cpu_milli u32, link_kind u8 (0 none, 1 vsock),
+# vsock_cid u32 (0 with no link; 3..0xFFFFFFFE for vsock), restarts u32 --
+# at most 78 bytes. Memory, process, start stamp, label and session are in
+# the record itself. The link and the guest's reports are NOT stored: a
+# reloaded VM starts unlinked, at its full shape, and its guest links again
+# by its CID. A daemon without this entry -- an older file, an entry left
+# out, or an earlier release that rewrote the record -- charges the VM as
+# any lease at its recorded charge, which is the full shape, and no link
+# attaches to it.
+
+const
+  EntryVirtualMachine* = 2'u16
+    ## The lease-file entry kind of a VM's row (`encodeVmEntry`).
+
+const
+  VmEntryMaxName = 64
+  VmEntryFixed = 1 + 4 + 1 + 4 + 4
+
+func putU32(s: var string; v: uint32) =
+  for i in 0 .. 3: s.add char((v shr (8 * i)) and 0xFF'u32)
+
+func getU32(s: string; at: int): uint32 =
+  for i in 0 .. 3: result = result or (uint32(ord(s[at + i])) shl (8 * i))
+
+func validVmEntryName(name: string): bool =
+  if name.len < 1 or name.len > VmEntryMaxName: return false
+  for c in name:
+    if ord(c) < 0x20 or ord(c) == 0x7F: return false
+  true
+
+func validCid(kind: VmLinkKind; cid: uint32): bool =
+  case kind
+  of vmLinkNone: cid == 0'u32
+  of vmLinkVsock: cid >= 3'u32 and cid <= 0xFFFF_FFFE'u32
+
+func encodeVmEntry*(row: VirtualMachineRow): string =
+  ## "" when the row cannot be stored (a name the registry would not accept);
+  ## the caller then stores no entry, and a reload charges the full shape.
+  if not validVmEntryName(row.name) or not validCid(row.linkKind, row.vsockCid):
+    return ""
+  result = newStringOfCap(VmEntryFixed + row.name.len)
+  result.add char(row.name.len)
+  result.add row.name
+  result.putU32 row.shapeCpuMilli
+  result.add char(ord(row.linkKind))
+  result.putU32 row.vsockCid
+  result.putU32 uint32(min(row.restarts, uint64(high(uint32))))
+
+func decodeVmEntry*(bytes: string; row: var VirtualMachineRow): bool =
+  ## False on a wrong length or value; `row` is then unchanged. Only the
+  ## stored fields are set; the link fields stay at "not linked".
+  if bytes.len < 1 + VmEntryFixed: return false
+  let n = ord(bytes[0])
+  if bytes.len != n + VmEntryFixed: return false # VmEntryFixed holds the length byte
+  let name = bytes[1 .. n]
+  if not validVmEntryName(name): return false
+  var at = 1 + n
+  let shape = getU32(bytes, at); at += 4
+  let k = ord(bytes[at]); at += 1
+  if k notin {ord(vmLinkNone), ord(vmLinkVsock)}: return false
+  let kind = VmLinkKind(k)
+  let cid = getU32(bytes, at); at += 4
+  if not validCid(kind, cid): return false
+  let restarts = getU32(bytes, at)
+  row.name = name
+  row.shapeCpuMilli = shape
+  row.linkKind = kind
+  row.vsockCid = cid
+  row.restarts = uint64(restarts)
+  row.linkId = 0'u64
+  true

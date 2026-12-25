@@ -1933,6 +1933,13 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
       bytes: lease.witness.encodeWitness))
   for demand in lease.resources.namedPools:
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
+  # A VM's row, as its kind-2 entry, written from the row: the row is its
+  # only source (`rechargeRecord` takes the entry it read out of
+  # `fileEntries`).
+  if daemon.virtualMachines.hasKey(lease.id.value):
+    let bytes = encodeVmEntry(daemon.virtualMachines[lease.id.value])
+    if bytes.len > 0:
+      result.entries.add(LeaseEntry(kind: EntryVirtualMachine, bytes: bytes))
 
 proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
   if lease.fileSlot != 0 or not daemon.leaseFile.recording:
@@ -2084,6 +2091,9 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
   var witnessProblem = ""
   var carried: seq[LeaseEntry] = @[]
   for entry in record.entries:
+    if entry.kind == EntryVirtualMachine:
+      # Read by `restoreVirtualMachine`; written again from the VM's row.
+      continue
     if entry.kind != WitnessEntryKind:
       carried.add(entry)
     elif not decodeWitness(entry.bytes, witness):
@@ -2121,6 +2131,54 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     fileEntryProblem: record.entryProblem,
     originRunId: originRun,
     originLeaseId: originLease)
+
+proc restoreVirtualMachine(daemon: var RunQuotaDaemon; row: var LeaseRow;
+                           record: LeaseRecord) =
+  ## A recharged lease whose record carries a VM's entry gets its VM row
+  ## back, under the lease's NEW id: unlinked, so it is charged its full
+  ## shape (the record's charge), and found by its CID when its guest links
+  ## again. The lease's child (the VM's process, with its start stamp) is the
+  ## record's own, so the orphan policy releases the lease -- and with it
+  ## this row -- once that process is gone, as for any recharged lease.
+  ##
+  ## THE ENTRY MUST BIND TO ITS LEASE, or it is not used: the lease stays a
+  ## plain lease at its recorded charge, which no guest can link to, and
+  ## `vmEntryProblem` says why. The entry never changes the charge, in either
+  ## direction. It binds when it decodes, its shape IS the record's CPU
+  ## charge (a VM's record charges its full shape), the record names the
+  ## VM's process, and no VM restored before it has its CID, or its name
+  ## under the same owner. The binding uses no lease or run id: a reload
+  ## gives new ones.
+  let bytes = record.entryOf(EntryVirtualMachine)
+  if bytes.isNone: return
+  var vm = VirtualMachineRow()
+  if not decodeVmEntry(bytes.get, vm):
+    row.vmEntryProblem = "the VM entry cannot be read"
+    return
+  if vm.shapeCpuMilli != record.cpuMilli:
+    row.vmEntryProblem = "the VM entry's shape (" & $vm.shapeCpuMilli &
+      " milli-CPU) is not the record's charge (" & $record.cpuMilli & ")"
+    return
+  if record.childPid == 0'u64:
+    row.vmEntryProblem = "the record names no VM process"
+    return
+  let owner = ownerKeyOf(row.peer)
+  for other in daemon.virtualMachines.values:
+    if vm.linkKind == vmLinkVsock and other.linkKind == vmLinkVsock and
+        other.vsockCid == vm.vsockCid:
+      row.vmEntryProblem = "another restored VM has vsock CID " &
+        $vm.vsockCid
+      return
+    if other.ownerKey == owner and other.name == vm.name:
+      row.vmEntryProblem = "another restored VM of the same owner is " &
+        "named " & vm.name
+      return
+  vm.leaseId = row.id.value
+  vm.ownerKey = owner
+  vm.memoryBytes = record.memoryBytes
+  vm.started = true
+  vm.processId = record.childPid
+  daemon.virtualMachines[row.id.value] = vm
 
 proc startLeaseFile*(daemon: var RunQuotaDaemon) =
   ## Read what the previous daemon on this endpoint recorded, charge it, and
@@ -2185,7 +2243,10 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     var newIdOf = initTable[uint64, uint64]()
     var loaded: seq[(LeaseRow, LeaseRecord)] = @[]
     for record in load.records:
-      let row = daemon.rechargeRecord(record, load.previousRunId)
+      var row = daemon.rechargeRecord(record, load.previousRunId)
+      # The VM's row, from the entry `rechargeRecord` took out of the
+      # carried ones; this run's record writes it again from the row.
+      daemon.restoreVirtualMachine(row, record)
       # A duplicated id names its FIRST copy (`subLeaseTreeTops`).
       if not newIdOf.hasKey(record.leaseId):
         newIdOf[record.leaseId] = row.id.value
@@ -2321,16 +2382,20 @@ proc leaseFileEntriesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   var named: seq[string] = @[]
   for lease in daemon.leases.values:
     if lease.fileEntryProblem.len == 0 and lease.fileEntries.len == 0 and
-        lease.witness.path.len == 0:
+        lease.witness.path.len == 0 and lease.vmEntryProblem.len == 0 and
+        not daemon.virtualMachines.hasKey(lease.id.value):
       continue
     let leftOut = daemon.leaseRecordOf(lease).entriesLeftOut
-    if leftOut.len == 0 and lease.fileEntryProblem.len == 0:
+    if leftOut.len == 0 and lease.fileEntryProblem.len == 0 and
+        lease.vmEntryProblem.len == 0:
       continue
     inc affected
     if named.len < MostNamed and viewer.sees(ownerIdOf(lease.peer)):
       var problems: seq[string] = @[]
       if lease.fileEntryProblem.len > 0:
         problems.add(lease.fileEntryProblem)
+      if lease.vmEntryProblem.len > 0:
+        problems.add(lease.vmEntryProblem)
       if leftOut.len > 0:
         problems.add("no room in the lease's record")
       named.add("{\"lease_id\":" & $lease.id.value &

@@ -625,6 +625,11 @@ type
       ## held while it holds a process. Kept across a restart.
     witnessProblem*: string
       ## Why the lease has no witness although one was named, or "".
+    vmEntryProblem*: string
+      ## Why the VM entry (kind 2) of this recharged lease's record was not
+      ## used: it did not decode, or did not bind to the lease. The lease is
+      ## then charged as any lease at its recorded charge, and no guest can
+      ## link to it. "" when there was none or it was used.
     fileEntries*: seq[LeaseEntry]
       ## The entries of the lease-file record this lease was recharged from,
       ## less those this build reads, written again with every record of it. A
