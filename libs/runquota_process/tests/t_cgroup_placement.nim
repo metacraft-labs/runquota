@@ -547,9 +547,12 @@ when defined(linux):
         check prepareTarget(target, problem)
         writeFile(target.dirPath / "cgroup.subtree_control", "+memory")
         writeFile(target.leafPath / "cgroup.subtree_control", "+memory")
+        # The stage variable is this case's alone: it is removed whatever the
+        # launch does, so a later case never runs with it.
         putEnv(MemoryCapStageEnvVar, "controller")
-        let (leaf, why, output, status) = launchRequired(target)
-        delEnv(MemoryCapStageEnvVar)
+        let (leaf, why, output, status) =
+          try: launchRequired(target)
+          finally: delEnv(MemoryCapStageEnvVar)
         check leaf == ""
         check "the child could not join " & target.leafPath in why
         check output == ""
