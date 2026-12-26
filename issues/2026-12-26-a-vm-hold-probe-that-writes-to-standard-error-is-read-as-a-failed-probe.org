@@ -1,0 +1,64 @@
+#+TITLE: A VM hold's probe that writes to standard error is read as a failed probe
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: runquota @ aa1a5ec1
+  :area: libs/runquota_cli_support/src/runquota_cli_support/vm_command.nim
+  :END:
+
+* Observed
+
+  =runProbe= starts the provider's probe with =poStdErrToStdOut= and parses
+  the merged text: =output.splitWhitespace()=, the first field as the pid and
+  the second, if any, as the vsock CID. So anything the probe writes to
+  standard error is part of its answer.
+
+  - A probe that prints a warning on standard error and =<pid> <cid>= on
+    standard output gives a first field that is the warning's first word:
+    =parseBiggestUInt= fails and the run counts as =probeFailed=.
+  - A probe that prints only a warning, because the VM no longer exists and
+    its answer is empty, also counts as =probeFailed=, not =probeGone=.
+  - So does a probe that answers =0= (the VM exists but does not run) with a
+    warning.
+
+  A failed probe is asked again within the grace, and a probe that fails for
+  the whole grace releases the registration. A VM manager that warns on
+  standard error, for a deprecated option or a configuration notice, makes
+  every restart in place end in a release after the whole grace, although
+  the VM runs again.
+
+  The probe's output is also read only after it exits (the loop polls
+  =running()= first). With an answer of one short line that alone does not
+  stop a probe, but a probe that writes more than its pipe holds to standard
+  error waits in =write= until the 10 s bound and is killed.
+
+* Expected
+
+  The usage guide (=docs/book-isonim/content/usage_guide/cli.md=, the
+  =--restart-grace= paragraph) says: "on exit 0 the probe prints
+  =<pid> [<vsock-cid>]= while the VM runs, =0= while it exists but does not
+  run, and nothing once it no longer exists". It names what the probe
+  prints, not what it writes to standard error; a warning there is not part
+  of the answer.
+
+* Evidence
+
+  By reading, at =aa1a5ec1=: =vm_command.nim=, =runProbe= (the
+  =startProcess= with =poStdErrToStdOut=, the poll on =running()=, then
+  =outputStream.readAll()= and =splitWhitespace()=). Not run: no test makes
+  a probe write to standard error.
+
+* Suggested direction
+
+  Read the probe's standard output as its answer and its standard error
+  apart, kept for the message of a failed probe; read both while the probe
+  runs, bounded by the same 10 s. Test first: a probe that writes a warning
+  to standard error and =<pid> <cid>= to standard output is read as
+  running, with that pid and CID; one that warns and prints nothing is read
+  as gone (mutant: standard error merged into the answer again).
+
+* Related
+
+  None.
