@@ -16,11 +16,12 @@
 ## NO MOCKS. A real private `runquotad` with one CPU, one `runquota run`
 ## that holds it and 160 that wait. ISOLATION: `private_daemon_fixture`'s
 ## fresh 0700 directory and private endpoint policy; only processes this file
-## started are signalled. Linux only: the daemon's CPU time is read from
+## started are signalled. Linux and macOS: the daemon's CPU time is read from
 ## `/proc/<pid>/stat`
-## (https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html).
+## (https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) on Linux and
+## from `proc_pid_rusage` (`<libproc.h>`) on macOS.
 
-when defined(linux):
+when defined(linux) or defined(macosx):
   import std/[algorithm, monotimes, os, osproc, posix, strutils, times,
     unittest]
 
@@ -33,13 +34,59 @@ when defined(linux):
     StatusMedianMillis = 200.0
     HalfACore = 0.5
 
-  proc cpuSeconds(pid: int): float =
-    ## User and system time of `pid`. The fields are counted after the
-    ## command name, which may itself hold spaces and parentheses.
-    let stat = readFile("/proc" / $pid / "stat")
-    let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
-    (parseFloat(fields[11]) + parseFloat(fields[12])) /
-      float(sysconf(SC_CLK_TCK))
+  when defined(linux):
+    proc cpuSeconds(pid: int): float =
+      ## User and system time of `pid`. The fields are counted after the
+      ## command name, which may itself hold spaces and parentheses.
+      let stat = readFile("/proc" / $pid / "stat")
+      let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      (parseFloat(fields[11]) + parseFloat(fields[12])) /
+        float(sysconf(SC_CLK_TCK))
+  else:
+    type
+      RusageInfoV0 {.importc: "struct rusage_info_v0",
+                     header: "<sys/resource.h>", bycopy.} = object
+        ri_user_time {.importc.}: uint64
+        ri_system_time {.importc.}: uint64
+
+      MachTimebase {.importc: "mach_timebase_info_data_t",
+                     header: "<mach/mach_time.h>", bycopy.} = object
+        numer {.importc.}: uint32
+        denom {.importc.}: uint32
+
+    const RusageInfoV0Flavor = 0.cint # RUSAGE_INFO_V0
+
+    proc procPidRusage(pid, flavor: cint; buffer: pointer): cint {.
+      importc: "proc_pid_rusage", header: "<libproc.h>".}
+
+    proc machTimebaseInfo(info: ptr MachTimebase): cint {.
+      importc: "mach_timebase_info", header: "<mach/mach_time.h>".}
+
+    proc cpuSeconds(pid: int): float =
+      ## User and system time of `pid`, its own and not its children's, as
+      ## on Linux. The kernel counts them in Mach absolute-time ticks, which
+      ## the timebase turns into nanoseconds.
+      var usage: RusageInfoV0
+      doAssert procPidRusage(cint(pid), RusageInfoV0Flavor, addr usage) == 0,
+        "proc_pid_rusage of " & $pid & " failed"
+      var timebase: MachTimebase
+      doAssert machTimebaseInfo(addr timebase) == 0 and timebase.denom != 0
+      float(usage.ri_user_time + usage.ri_system_time) *
+        float(timebase.numer) / float(timebase.denom) / 1e9
+
+  when defined(macosx):
+    # A process may hold 256 descriptors by default on macOS (1024 on Linux),
+    # and 161 clients' pipes and the daemon's connections to them pass that.
+    # The soft limit is raised to the hard one, at most 4096, before the
+    # daemon and the clients start, so that they have it too.
+    block:
+      var limit: RLimit
+      doAssert getrlimit(RLIMIT_NOFILE, limit) == 0
+      let wanted = min(limit.rlim_max, 4096)
+      if limit.rlim_cur < wanted:
+        limit.rlim_cur = wanted
+        doAssert setrlimit(RLIMIT_NOFILE, limit) == 0,
+          "cannot raise the descriptor limit to " & $wanted
 
   proc millisSince(began: MonoTime): float =
     float((getMonoTime() - began).inMicroseconds) / 1000.0
@@ -120,5 +167,7 @@ when defined(linux):
   daemon.stopOwned()
   removeDir(root)
 else:
-  echo "t_many_waiting_clients_leave_the_daemon_responsive: SKIPPED (the " &
-    "daemon's CPU time is read from /proc)"
+  import ../support/reasoned_skip
+  platformUnavailable("t_many_waiting_clients_leave_the_daemon_responsive",
+    "Linux and macOS", "the daemon's CPU time is read from /proc on Linux " &
+    "and from proc_pid_rusage on macOS")

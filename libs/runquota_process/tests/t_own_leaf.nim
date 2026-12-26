@@ -85,6 +85,7 @@ suite "own leaf: pure rules":
 
 when defined(linux):
   import std/posix
+  import ../../../tests/support/host_true_command
   import runquota_core
   import cgroup_test_root
   var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
@@ -290,7 +291,7 @@ when defined(linux):
         let (exited, code) = runInOwnGroup(proc (): int =
           if not enterCaller(testRoot, "caller-" & $getpid() & ".scope"):
             return 30
-          var child = launchProcess(plainSpec(["/bin/true"], testRoot,
+          var child = launchProcess(plainSpec([trueCommand()], testRoot,
             "own-leaf-reuse"))
           if child.ownLeafInode == 0'u64:
             return 22

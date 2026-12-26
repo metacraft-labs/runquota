@@ -26,7 +26,7 @@
 ## `store_read_failure`; folding the kind of a handle that never read clears
 ## the failure at the refused question in the first case.
 
-when defined(linux):
+when defined(posix):
   import std/[json, os, osproc, strtabs, strutils, unittest]
 
   import runquota_client
@@ -177,3 +177,7 @@ when defined(linux):
     test "a failed read in a stats answer reaches status, and a good one clears it":
       checkFailureReachesStatus("rqarf-stats", "executions", askRanking(),
         noAnswer())
+else:
+  import ../support/reasoned_skip
+  platformUnavailable("t_answer_read_failure_reaches_status", "POSIX",
+    "the daemon fixture is POSIX")

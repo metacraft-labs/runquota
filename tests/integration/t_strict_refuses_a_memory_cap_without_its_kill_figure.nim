@@ -246,5 +246,5 @@ when defined(linux):
   daemon.stopOwned()
 else:
   import reasoned_skip
-  reasonedSkip(platformUnavailable,
-    "the kill-figure relay uses Linux poll on the RQSP sockets")
+  platformUnavailable("t_strict_refuses_a_memory_cap_without_its_kill_figure",
+    "Linux", "the kill-figure relay uses Linux poll on the RQSP sockets")

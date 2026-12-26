@@ -396,3 +396,8 @@ when defined(linux):
         check not done.figuresCoverPartOfTree()
         removeDir(repo)
         removeFile(marker)
+
+when not defined(linux):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable("t_tree_peak_on_a_signalled_end_linux", "Linux",
+    "the tree's peak and CPU are read from its own cgroup v2 leaf")

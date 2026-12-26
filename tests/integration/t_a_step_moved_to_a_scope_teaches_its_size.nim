@@ -80,8 +80,9 @@ when defined(linux):
           check learned >= uint64(JobMiB) * MiB
           check learned < 2'u64 * uint64(JobMiB) * MiB
 else:
-  import std/unittest
+  import ../support/reasoned_skip
 
   suite "a step that moves to a scope of its own":
     test "Linux only: elsewhere no cgroup measures a run":
-      skip()
+      skipBecause("Linux only: a systemd scope and a cgroup v2 leaf are " &
+        "what this case measures, and " & HostOsName & " has neither")

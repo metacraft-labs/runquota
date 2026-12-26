@@ -43,4 +43,7 @@ when defined(linux):
 
     removeDir(root)
 else:
-  echo "SKIPPED: Linux only (cgroup v2)"
+  import ../support/reasoned_skip
+  platformUnavailable("t_memory_controller_problem", "Linux",
+    "memoryControllerProblem judges a cgroup v2 holder, and returns nothing " &
+    "elsewhere")

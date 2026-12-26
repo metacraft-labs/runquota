@@ -691,11 +691,24 @@ when defined(posix):
         "touch '" & marker & "'"])
       checkpoint result.output
       check result.code == 0
-      check "warning: --cap not enforced: " in result.output
-      check "RUNQUOTA_CGROUP_ROOT=off" in result.output
-      check "the width is booked, but the command's tree is not held to it" in
-        result.output
-      check "Set RUNQUOTA_STRICT=1 to refuse instead." in result.output
+      when defined(macosx):
+        # macOS has no hard CPU cap for a process tree: `--cap` is a stated
+        # platform limit (`run_command`, "a platform limit"), not a warning
+        # STRICT would turn into a refusal, so it offers no STRICT way out.
+        check "runquota run: --cap not enforced: " in result.output
+        check "RUNQUOTA_CGROUP_ROOT=off" in result.output
+        check "macOS has no cgroups and no hard CPU cap for a process tree" in
+          result.output
+        check "a platform limit: the width is booked, the tree is not held " &
+          "to it, and the command runs also under RUNQUOTA_STRICT" in
+          result.output
+        check "Set RUNQUOTA_STRICT=1 to refuse instead." notin result.output
+      else:
+        check "warning: --cap not enforced: " in result.output
+        check "RUNQUOTA_CGROUP_ROOT=off" in result.output
+        check "the width is booked, but the command's tree is not held to it" in
+          result.output
+        check "Set RUNQUOTA_STRICT=1 to refuse instead." in result.output
       check fileExists(marker)
       check noLeases()
 
@@ -705,7 +718,16 @@ when defined(posix):
     # way out named. With a working cgroup nothing changes: that is
     # `t_priority_enforcement` and the systemd-unit proof of this change.
 
-    test "STRICT, --cap with no cgroup target: refused, no lease left":
+    # macOS: the same run is a platform limit, said, and the command runs
+    # under STRICT too (`docs/book-isonim/content/usage_guide/cli.md`, the
+    # `--cap` row: "also under `RUNQUOTA_STRICT`").
+    const strictNoTargetCase =
+      when defined(macosx):
+        "STRICT, --cap on macOS: a platform limit, said; the command runs"
+      else:
+        "STRICT, --cap with no cgroup target: refused, no lease left"
+
+    test strictNoTargetCase:
       # Mutation: the check before the launch removed (the command runs).
       let marker = root / "cap-strict-ran"
       let env = withVars(baseEnv, [("RUNQUOTA_CGROUP_ROOT", "off"),
@@ -713,13 +735,22 @@ when defined(posix):
       let result = runq(env, ["run", "--cap", "--", "sh", "-c",
         "touch '" & marker & "'"])
       checkpoint result.output
-      check result.code == StrictRefusalExitCode
-      check "RUNQUOTA_STRICT is set and --cap cannot be enforced: " in
-        result.output
-      check "RUNQUOTA_CGROUP_ROOT=off" in result.output
-      check "; not running the command. " in result.output
-      check "run without --cap" in result.output
-      check not fileExists(marker)
+      when defined(macosx):
+        # Mutation: the STRICT refusal applied on macOS (exit 1, no run).
+        check result.code == 0
+        check "runquota run: --cap not enforced: " in result.output
+        check "and the command runs also under RUNQUOTA_STRICT" in
+          result.output
+        check "; not running the command. " notin result.output
+        check fileExists(marker)
+      else:
+        check result.code == StrictRefusalExitCode
+        check "RUNQUOTA_STRICT is set and --cap cannot be enforced: " in
+          result.output
+        check "RUNQUOTA_CGROUP_ROOT=off" in result.output
+        check "; not running the command. " in result.output
+        check "run without --cap" in result.output
+        check not fileExists(marker)
       check noLeases()
 
     test "STRICT, --cap inside a jobserver bridge's tree: refused":

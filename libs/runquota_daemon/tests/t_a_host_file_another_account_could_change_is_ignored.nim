@@ -12,6 +12,7 @@ import runquota_core/directory_trust
 import runquota_daemon/host_config
 import runquota_daemon/host_file_trust
 import runquota_daemon/host_file_write
+import ../../../tests/support/reasoned_skip
 
 when defined(posix):
   import std/posix
@@ -298,7 +299,8 @@ when defined(posix):
       var st: Stat
       if lstat("/tmp", st) != 0 or st.st_uid != 0 or
           (int(st.st_mode) and 0o1777) != 0o1777:
-        skip()
+        # macOS: /tmp is a link (to /private/tmp), not the folder itself.
+        skipBecause("/tmp is not itself a folder root owns with mode 1777")
       else:
         check posixHostFolderJudged("/tmp", [0'u32, selfUid]).refusal ==
           "/tmp lets its group or others make entries in it (mode 1777)"

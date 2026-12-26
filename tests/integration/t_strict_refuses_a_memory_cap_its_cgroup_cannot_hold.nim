@@ -163,4 +163,5 @@ when defined(linux):
   daemon.stopOwned()
 else:
   import reasoned_skip
-  reasonedSkip(platformUnavailable, "cgroups exist only on Linux")
+  platformUnavailable("t_strict_refuses_a_memory_cap_its_cgroup_cannot_hold",
+    "Linux", "cgroups exist only on Linux")

@@ -231,44 +231,74 @@ suite "the leases a walk can match":
     check answer.leaseId == 2'u64
 
 suite "the walk runs outside the daemon lock":
-  test "every hop is read while the lock is free":
-    # Only the running leases' children are copied under the lock. A reader
-    # that tries the lock at each hop finds it free, and it is called.
-    # Mutations: the walk under the lock (a hop finds it held); no walk at
-    # all (no hop is read).
-    privateAccess(SharedDaemon)
-    initLock(sharedDaemon.lock)
-    sharedDaemon.daemon.leases[7] = LeaseRow(id: leaseId(7),
-      state: leaseStateRunning, peer: PeerIdentity(processId: 5, userId: Me),
-      childProcessId: 20, childStartStamp: 200)
-    var hops = 0
-    var held = 0
-    let reader: HopReader = proc (processId: uint64): ProcessHop {.closure,
-        gcsafe.} =
-      {.cast(gcsafe).}:
-        inc hops
-        if tryAcquire(sharedDaemon.lock):
-          release(sharedDaemon.lock)
-        else:
-          inc held
-        chain(processId)
-    # AT THE CALL SITE: the frame loop's own call, as a host-lease request
-    # makes it. A frame of any other kind walks nothing.
-    var context = ConnectionContext(peer: PeerIdentity(processId: 40,
-      userId: Me), peerStartStamp: 400)
-    context.walkBeforeTheLock(rqStatusRequest, reader)
-    check hops == 0
-    check context.insideAnswer.kind == iaPending
-    context.walkBeforeTheLock(rqRequestLease, reader)
-    check hops == 3
-    check held == 0
-    check context.insideAnswer.kind == iaInside
-    check context.insideAnswer.leaseId == 7'u64
-    hops = 0
-    context.walkBeforeTheLock(rqOfferCandidates, reader)
-    check hops == 3
-    check held == 0
-    sharedDaemon.daemon.leases.del(7)
+  when defined(linux):
+    test "every hop is read while the lock is free":
+      # Only the running leases' children are copied under the lock. A reader
+      # that tries the lock at each hop finds it free, and it is called.
+      # Mutations: the walk under the lock (a hop finds it held); no walk at
+      # all (no hop is read).
+      privateAccess(SharedDaemon)
+      initLock(sharedDaemon.lock)
+      sharedDaemon.daemon.leases[7] = LeaseRow(id: leaseId(7),
+        state: leaseStateRunning, peer: PeerIdentity(processId: 5, userId: Me),
+        childProcessId: 20, childStartStamp: 200)
+      var hops = 0
+      var held = 0
+      let reader: HopReader = proc (processId: uint64): ProcessHop {.closure,
+          gcsafe.} =
+        {.cast(gcsafe).}:
+          inc hops
+          if tryAcquire(sharedDaemon.lock):
+            release(sharedDaemon.lock)
+          else:
+            inc held
+          chain(processId)
+      # AT THE CALL SITE: the frame loop's own call, as a host-lease request
+      # makes it. A frame of any other kind walks nothing.
+      var context = ConnectionContext(peer: PeerIdentity(processId: 40,
+        userId: Me), peerStartStamp: 400)
+      context.walkBeforeTheLock(rqStatusRequest, reader)
+      check hops == 0
+      check context.insideAnswer.kind == iaPending
+      context.walkBeforeTheLock(rqRequestLease, reader)
+      check hops == 3
+      check held == 0
+      check context.insideAnswer.kind == iaInside
+      check context.insideAnswer.leaseId == 7'u64
+      hops = 0
+      context.walkBeforeTheLock(rqOfferCandidates, reader)
+      check hops == 3
+      check held == 0
+      sharedDaemon.daemon.leases.del(7)
+  else:
+    # ELSEWHERE THE WALK IS NOT BUILT (`insideLeaseAnswer` walks only when
+    # defined(linux)): no hop is read, not even through a reader a test
+    # gives, and a host-lease request's answer is unknown, for a stamp no
+    # hop could be read for. A frame of any other kind still walks nothing.
+    test "elsewhere no hop is read: unknown, stamp-unreadable":
+      privateAccess(SharedDaemon)
+      initLock(sharedDaemon.lock)
+      sharedDaemon.daemon.leases[7] = LeaseRow(id: leaseId(7),
+        state: leaseStateRunning, peer: PeerIdentity(processId: 5, userId: Me),
+        childProcessId: 20, childStartStamp: 200)
+      var hops = 0
+      let reader: HopReader = proc (processId: uint64): ProcessHop {.closure,
+          gcsafe.} =
+        {.cast(gcsafe).}:
+          inc hops
+          chain(processId)
+      var context = ConnectionContext(peer: PeerIdentity(processId: 40,
+        userId: Me), peerStartStamp: 400)
+      context.walkBeforeTheLock(rqStatusRequest, reader)
+      check hops == 0
+      check context.insideAnswer.kind == iaPending
+      for kind in [rqRequestLease, rqOfferCandidates]:
+        context.walkBeforeTheLock(kind, reader)
+        check hops == 0
+        check context.insideAnswer.kind == iaUnknown
+        check context.insideAnswer.reason == iuStampUnreadable
+        check context.insideAnswer.shownReason == iuStampUnreadable
+      sharedDaemon.daemon.leases.del(7)
 
 suite "reading one hop":
   # A stat line: pid, (comm), state, ppid, then fields 5..21, then

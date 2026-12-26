@@ -21,7 +21,7 @@
 ## A second test checks that without the variable the daemon does not pause.
 ##
 ## WHAT IS NOT HERE: a COLLISION. It needs two principals on one owner id,
-## which on Linux cannot exist (the principal of a uid is the uid itself),
+## which on POSIX cannot exist (the principal of a uid is the uid itself),
 ## and a test process has one uid. The ledger-level test
 ## (`t_owner_ledger_unread`) covers it with a forged SID principal.
 ##
@@ -31,7 +31,7 @@
 ## into an empty list does both; answering a sizing export or recording a
 ## benchmark while unread fails at their checks.
 
-when defined(linux):
+when defined(posix):
   import std/[json, os, osproc, posix, strtabs, strutils, times, unittest]
 
   import runquota_client
@@ -284,3 +284,7 @@ when defined(linux):
         if path.endsWith(".reached"):
           reached = true
       check not reached
+else:
+  import ../support/reasoned_skip
+  platformUnavailable("t_owner_table_unreadable_at_start", "POSIX",
+    "the daemon fixture is POSIX")

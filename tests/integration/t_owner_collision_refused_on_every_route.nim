@@ -9,7 +9,7 @@
 ## off it -- except ending a lease, so the leases it holds run to their end.
 ##
 ## THE COLLISION IS STAGED IN THE TABLE. A uid's principal is the uid itself,
-## so on Linux two principals cannot share an id; the test writes a `users`
+## so on POSIX two principals cannot share an id; the test writes a `users`
 ## row that gives THIS process's uid to a SID principal, past the table's
 ## check constraints, as a 62-bit collision would leave it. The row is
 ## written while the daemon is held at its owner-read pause point
@@ -48,7 +48,7 @@
 ## route's own question from the declaration's snapshot hold fails the
 ## second.
 
-when defined(linux):
+when defined(posix):
   import std/[os, osproc, posix, strtabs, strutils, unittest]
 
   import runquota_client
@@ -358,3 +358,8 @@ when defined(linux):
         checkpoint "held declaration: " & outcome
         check outcome.len == 0
         check tableCount(db, "m16window") == 0
+else:
+  import ../support/reasoned_skip
+  platformUnavailable("t_owner_collision_refused_on_every_route", "POSIX",
+    "the collision is staged on this process's uid, and the daemon fixture " &
+    "is POSIX")

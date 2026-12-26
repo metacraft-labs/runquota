@@ -22,9 +22,11 @@
 ##
 ## ANTI-VACUITY. A's answer must not fit the socket: its encoded length must
 ## exceed three times `net.core.wmem_default`, and stay under one frame (a
-## larger answer is refused with a short error). The ranking's limit is
-## chosen from a control ranking's size per entry. A must have begun
-## receiving before B asks, so B cannot have gone first.
+## larger answer is refused with a short error). On macOS, which has no
+## such setting, the bound is a local stream socket's send and receive
+## space together (`net.local.stream.sendspace` + `recvspace`). The
+## ranking's limit is chosen from a control ranking's size per entry. A
+## must have begun receiving before B asks, so B cannot have gone first.
 ##
 ## FALSIFYING MUTATIONS (the kit applies each; each must fail): giving the
 ## stats slot back after the write, as before; the same for sizing.
@@ -33,7 +35,7 @@
 ## store. ISOLATION: `private_daemon_fixture`'s fresh 0700 directory and
 ## private endpoint policy; only processes this file started are signalled.
 
-when defined(linux):
+when defined(linux) or defined(macosx):
   import std/[net, options, os, osproc, posix, strtabs, strutils, unittest]
 
   import runquota_client
@@ -122,8 +124,35 @@ when defined(linux):
       events: POLLIN)]
     poll(addr fds[0], 1, timeoutMs) == 1 and (fds[0].revents and POLLIN) != 0
 
-  proc wmemDefault(): int =
-    parseInt(readFile("/proc/sys/net/core/wmem_default").strip)
+  when defined(linux):
+    const BufferName = "wmem_default"
+
+    proc wmemDefault(): int =
+      parseInt(readFile("/proc/sys/net/core/wmem_default").strip)
+  else:
+    const BufferName = "net.local.stream sendspace + recvspace"
+
+    proc sysctlByNameT(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+
+    proc sysctlNumber(name: string): int =
+      ## A numeric sysctl, 4 or 8 bytes wide: the kernel says how many it
+      ## wrote, and the low ones come first (Apple's CPUs are little-endian).
+      var value = 0'u64
+      var size = csize_t(sizeof(value))
+      doAssert sysctlByNameT(name.cstring, addr value, addr size, nil, 0) == 0,
+        "sysctl " & name & " cannot be read"
+      doAssert size == 4 or size == 8, "sysctl " & name & " is " & $size &
+        " bytes wide"
+      if size == 4: int(value and 0xFFFF_FFFF'u64) else: int(value)
+
+    proc wmemDefault(): int =
+      ## macOS: the bytes a local stream socket holds before its writer
+      ## blocks: its send space and the peer's receive space together, the
+      ## same role Linux's default plays for the guard below.
+      sysctlNumber("net.local.stream.sendspace") +
+        sysctlNumber("net.local.stream.recvspace")
 
   suite "a store answer gives its slot back before writing":
     let root = scratchDir("rqslotw")
@@ -153,7 +182,7 @@ when defined(linux):
     let perEntry = encodeStatsResponse(controlAnswer).len div ControlLimit
     let bigLimit = min(Keys, TargetBytes div max(perEntry, 1))
     echo "    one entry " & $perEntry & " bytes; large ranking limit " &
-      $bigLimit & "; wmem_default " & $wmemDefault()
+      $bigLimit & "; " & BufferName & " " & $wmemDefault()
 
     test "a client that stops reading holds no stats slot":
       var a = connect(unixEndpoint(socket))
@@ -253,5 +282,7 @@ when defined(linux):
     stopOwned(daemon)
     removeDir(root)
 else:
-  echo "t_a_store_answer_gives_its_slot_back_before_writing: SKIPPED " &
-    "(Linux: it reads the socket buffer's default size)"
+  import ../support/reasoned_skip
+  platformUnavailable("t_a_store_answer_gives_its_slot_back_before_writing",
+    "Linux and macOS", "it reads the host's default socket buffer size, " &
+    "from /proc on Linux and from sysctl on macOS")
