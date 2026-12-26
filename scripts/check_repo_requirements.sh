@@ -109,7 +109,7 @@ require_contains .github/workflows/ci.yml 'run: nix develop --profile "$RUNNER_T
 require_contains .github/workflows/ci.yml 'run: nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test'
 require_contains .github/workflows/ci.yml "run: nix build .#default"
 require_contains .github/workflows/ci.yml "if: always()"
-require_contains .github/workflows/ci.yml "actions/upload-artifact@v4"
+require_contains .github/workflows/ci.yml "uses: actions/upload-artifact@"
 
 # THE WINDOWS GATE, PINNED HERE SO IT CANNOT BE QUIETLY DROPPED. Two
 # Windows-only compile errors reached `dev` while every job in this workflow

@@ -88,15 +88,15 @@ jobs:
     steps:
       - name: Mint installation token
         id: ci_token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Clone reprobuild beside this checkout
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           repo: metacraft-labs/reprobuild
           ref: ${{ inputs.consumer-ref || 'dev' }}
@@ -104,7 +104,7 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           submodules: "false"
       - name: Install Nix
-        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -112,7 +112,7 @@ jobs:
           attic-token: ${{ secrets.ATTIC_TOKEN }}
       # An installation token lasts an hour; refresh it right before the lane.
       - name: Refresh authentication before the lane
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -124,7 +124,7 @@ jobs:
         run: nix shell nixpkgs#just --command just test-downstream reprobuild
       - name: Upload lane logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: downstream-reprobuild
           path: build/downstream/reprobuild/
@@ -140,19 +140,19 @@ jobs:
     steps:
       - name: Mint installation token
         id: ci_token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Clone codetracer beside this checkout
         # With submodules: CodeTracer's package recipe evaluates its flake as
         # `git+file://...?submodules=1`. clone-repo's `submodules` input is a
         # boolean: it clones them (recursively, at every depth) only when the
         # value is exactly "true", so any other spelling clones none.
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           repo: metacraft-labs/codetracer
           ref: ${{ inputs.consumer-ref || 'dev' }}
@@ -160,14 +160,14 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           submodules: "true"
       - name: Install Nix
-        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
       - name: Refresh authentication before the lane
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -179,7 +179,7 @@ jobs:
         run: nix shell nixpkgs#just --command just test-downstream codetracer
       - name: Upload lane logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: downstream-codetracer
           path: build/downstream/codetracer/
@@ -198,15 +198,15 @@ jobs:
     steps:
       - name: Mint installation token
         id: ci_token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Clone reprobuild beside this checkout
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           repo: metacraft-labs/reprobuild
           ref: ${{ inputs.consumer-ref || 'dev' }}
@@ -218,7 +218,7 @@ jobs:
         run: ./scripts/downstream_lane_windows.ps1 -Consumer reprobuild -LogDir build/downstream/reprobuild-windows
       - name: Upload lane logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: downstream-reprobuild-windows
           path: build/downstream/reprobuild-windows/
@@ -234,18 +234,18 @@ jobs:
     steps:
       - name: Mint installation token
         id: ci_token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Clone codetracer beside this checkout
         # No submodules: the modules the leg compiles reach none of
         # CodeTracer's `libs/` submodules (checked with `nim check
         # --os:windows` against CodeTracer dev a7cddd8bc).
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           repo: metacraft-labs/codetracer
           ref: ${{ inputs.consumer-ref || 'dev' }}
@@ -257,7 +257,7 @@ jobs:
         run: ./scripts/downstream_lane_windows.ps1 -Consumer codetracer -LogDir build/downstream/codetracer-windows
       - name: Upload lane logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: downstream-codetracer-windows
           path: build/downstream/codetracer-windows/
