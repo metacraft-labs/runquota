@@ -77,6 +77,21 @@ proc macAclRefusal*(name: string; entries: openArray[MacAclEntry]): string =
         "change it"
   ""
 
+when defined(posix):
+  proc macAclListEnd*(errnoAfter: cint): string =
+    ## "" when the ``errno`` left by the ``acl_get_entry`` call that ended an
+    ## access-list walk says the list has no more entries; otherwise why the
+    ## walk failed, as the system says it. macOS ends the list with -1 and
+    ## ``EINVAL``; any other error is a list that was not read to its end,
+    ## and such a list is refused like one that cannot be read at all: a
+    ## walk cut short could have missed the entry that changes the file.
+    ## (``EINVAL`` is also a bad handle's error, which a walk of a list just
+    ## read cannot meet.)
+    if errnoAfter == EINVAL:
+      return ""
+    let said = $strerror(errnoAfter)
+    if said.len > 0: said else: "error " & $errnoAfter
+
 when defined(macosx):
   # Declared here, not from <sys/acl.h>: its enum pointer types would not
   # match Nim's; the calls are those of libSystem.
@@ -106,7 +121,13 @@ when defined(macosx):
     defer: discard acl_free(acl)
     var entry: pointer
     var which = 0'i32 # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY (-1)
-    while acl_get_entry(acl, which, addr entry) == 0:
+    while true:
+      # The end of the list and a failure both return -1: errno tells them
+      # apart, so it is cleared first and judged when the walk stops.
+      errno = 0
+      if acl_get_entry(acl, which, addr entry) != 0:
+        result.error = macAclListEnd(errno)
+        return
       which = -1
       var tag: cint
       var permset: pointer

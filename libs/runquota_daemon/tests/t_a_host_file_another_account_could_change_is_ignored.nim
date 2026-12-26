@@ -656,6 +656,63 @@ suite "a macOS access list beside the mode (pure rule)":
     check macAclChangeRights == 0x3574'u32
     check (macAclChangeRights and (readData or search)) == 0
 
+  when defined(posix):
+    test "a list walk that stops on an error, not at its end, is refused":
+      # The walk ends when acl_get_entry returns -1: with EINVAL that is the
+      # end of the list, and the list is judged; with any other error the
+      # rest of the list was never seen, and the file is refused.
+      check macAclListEnd(EINVAL) == ""
+      for failure in [ENOMEM, EBADF, EIO, cint(0)]:
+        check macAclListEnd(failure).len > 0
+
+when defined(macosx):
+  # The real calls on real lists, made with chmod +a: a walk that took the
+  # list's end for a failure would refuse every file that has a list.
+  import std/osproc
+
+  suite "a macOS access list, read from a real file":
+    let root = createTempDir("runquota-acl-", "")
+
+    proc saidIfCutShort(path, error: string) =
+      ## A real list that reads as a failure is the one way this suite goes
+      ## red if macOS does NOT end a list with -1 and EINVAL: say so, loudly.
+      if error.len > 0:
+        checkpoint("READ ERROR on a real access list of " & path & ": " &
+          error & ". macAclListEnd takes EINVAL as the end of a list; if " &
+          "this host ends lists otherwise, every file with a list is refused")
+
+    proc withEntry(name, entry: string): string =
+      result = root / name
+      writeFile(result, "")
+      if entry.len > 0:
+        let made = execCmdEx("/bin/chmod +a " & quoteShell(entry) & " " &
+          quoteShell(result))
+        doAssert made.exitCode == 0, "chmod +a: " & made.output
+
+    test "a file without a list reads as none":
+      let found = readMacAcl(withEntry("plain", ""))
+      check found.error == ""
+      check found.entries.len == 0
+
+    test "a list is read to its end, and its entries are judged":
+      let denied = withEntry("denied", "everyone deny delete")
+      let found = readMacAcl(denied)
+      saidIfCutShort(denied, found.error)
+      check found.error == ""
+      check found.entries.len == 1 and not found.entries[0].allow
+      check macAclRefusal(denied, found.entries) == ""
+      let open = withEntry("open", "everyone allow write")
+      let other = readMacAcl(open)
+      saidIfCutShort(open, other.error)
+      check other.error == ""
+      check other.entries.len == 1 and other.entries[0].allow
+      check macAclRefusal(open, other.entries) != ""
+
+    # The deny entry keeps the file from being deleted: lists off, then out.
+    for name in ["plain", "denied", "open"]:
+      discard execCmdEx("/bin/chmod -N " & quoteShell(root / name))
+    removeDir(root)
+
 when defined(windows):
   # NATIVE Windows only: the writer's real calls. Run on a Windows host; the
   # host-file case needs an elevated run (an owner other than the maker's).
