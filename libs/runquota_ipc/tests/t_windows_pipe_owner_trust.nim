@@ -13,13 +13,12 @@
 ## `LocalSystem` (`S-1-5-18`) and this process's own account.
 ##
 ## THE FAKE PIPE IS NOT RUNQUOTA'S OWN SERVER CODE. A real attacker would not
-## call `createServerPipe` either: this file declares its own
-## `CreateNamedPipeW` and builds the owning account with an SDDL string
-## (`ConvertStringSecurityDescriptorToSecurityDescriptorW`, `O:WD` --
-## `Everyone`, never this account and never `LocalSystem`), with a DACL
-## that grants `Everyone` full access so the test's own connect attempt is
-## never blocked by Windows's OWN access check before ever reaching the
-## code under test.
+## call `createServerPipe` either: `foreign_pipe_windows` calls
+## `CreateNamedPipeW` itself and gives the pipe to `Everyone`, never this
+## account and never `LocalSystem`, with a DACL that grants `Everyone` full
+## access so the test's own connect attempt is never blocked by Windows's OWN
+## access check before ever reaching the code under test. Making such a pipe
+## needs an elevated administrator; without that these cases FAIL and say so.
 ##
 ## NO MOCKS of the code under test: the real `connectEndpoint` /
 ## `connectDefault`, a real named pipe, real `GetSecurityInfo`.
@@ -28,60 +27,16 @@ when defined(windows):
 
   import runquota_client
   import runquota_ipc
-
-  proc createNamedPipeW(
-    lpName: WideCString; dwOpenMode, dwPipeMode, nMaxInstances,
-    nOutBufferSize, nInBufferSize, nDefaultTimeOut: int32;
-    lpSecurityAttributes: pointer): Handle {.
-    stdcall, dynlib: "kernel32.dll", importc: "CreateNamedPipeW".}
-  proc convertStringSecurityDescriptorToSecurityDescriptorW(
-    sddl: WideCString; revision: int32; descriptor: ptr pointer;
-    size: ptr int32): WINBOOL {.
-    stdcall, dynlib: "advapi32.dll",
-    importc: "ConvertStringSecurityDescriptorToSecurityDescriptorW".}
-
-  type
-    SecurityAttributes = object
-      length: int32
-      descriptor: pointer
-      inheritHandle: int32
-
-  const
-    PipeAccessDuplex = 0x00000003'i32
-    FirstPipeInstance = 0x00080000'i32
-    PipeTypeByte = 0'i32
-    PipeUnlimitedInstances = 255'i32
-    DefaultBufferSize = 4096'i32
-    # Owner Everyone (WD), DACL grants Everyone generic-all (GA): a pipe no
-    # legitimate RunQuota daemon would ever create, and open to any local
-    # account's connect attempt -- an attacker gains nothing by being
-    # choosier than this, and the test must reach the code under test's
-    # OWN refusal, not Windows's.
-    MaliciousOwnerSddl = "O:WDD:(A;;GA;;;WD)"
+  import foreign_pipe_windows
 
   proc uniqueFakePipeName(): string =
     r"\\.\pipe\runquota-owner-trust-test-" & $getCurrentProcessId() &
       "-" & $epochTime().int64
 
-  proc createMaliciousPipe(path: string): Handle =
-    var descriptor: pointer = nil
-    var size: int32 = 0
-    doAssert convertStringSecurityDescriptorToSecurityDescriptorW(
-      newWideCString(MaliciousOwnerSddl), 1'i32, addr descriptor,
-      addr size) != 0, "building the malicious pipe's security descriptor"
-    var attrs = SecurityAttributes(length: int32(sizeof(SecurityAttributes)),
-      descriptor: descriptor, inheritHandle: 0)
-    result = createNamedPipeW(newWideCString(path),
-      PipeAccessDuplex or FirstPipeInstance, PipeTypeByte,
-      PipeUnlimitedInstances, DefaultBufferSize, DefaultBufferSize, 0'i32,
-      addr attrs)
-    doAssert result != INVALID_HANDLE_VALUE,
-      "creating the malicious pipe: " & $osLastError()
-
   suite "a Windows client refuses a pipe owned by an untrusted account":
     test "connectEndpoint refuses it outright -- not ERROR_FILE_NOT_FOUND, no fallback":
       let path = uniqueFakePipeName()
-      let serverHandle = createMaliciousPipe(path)
+      let serverHandle = plantForeignPipe(path)
       defer: discard closeHandle(serverHandle)
       let endpoint = Endpoint(kind: endpointNamedPipe, path: path)
       var refused = false
@@ -110,7 +65,7 @@ when defined(windows):
       ## its own). The message must name the owner mismatch, or this test
       ## would stay green for the wrong reason.
       let path = uniqueFakePipeName()
-      let serverHandle = createMaliciousPipe(path)
+      let serverHandle = plantForeignPipe(path)
       defer: discard closeHandle(serverHandle)
       let endpoint = Endpoint(kind: endpointNamedPipe, path: path)
       var refusalMsg = ""

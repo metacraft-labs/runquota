@@ -29,7 +29,9 @@
 ##   polls for `<stopFlag>` to appear, then terminates it (`terminate`, then
 ##   `kill` if that is not enough -- the same cascade
 ##   `windows_daemon_fixture.stop` uses) and writes a short completion line
-##   to `<outFile>`. This is how a daemon the test needs to run under a
+##   to `<outFile>`. What `<exe>` prints meanwhile goes to
+##   `<outFile>.debug`, beside the helper's own lines: a daemon that cannot
+##   start says why there. This is how a daemon the test needs to run under a
 ##   DIFFERENT account than the elevated-administrator reader gets
 ##   launched: the elevated-administrator check (`elevatedAdministrator`)
 ##   is otherwise impossible to test in isolation from the "same account as
@@ -37,6 +39,7 @@
 ##   test with.
 import std/[os, osproc, strutils]
 import winlean
+import bounded_tool_windows
 
 type
   ServiceStatus = object
@@ -113,7 +116,14 @@ proc serviceMain(argc: uint32; argv: pointer) {.stdcall.} =
         options = {poStdErrToStdOut, poUsePath})
       debugLog("daemonize: started, waiting for stop flag " &
         gDaemonStopFlag)
+      proc passOutputOn() =
+        # Read while the process runs, so it never blocks on a full pipe.
+        var text = ""
+        readAvailable(process, text)
+        if text.len > 0:
+          debugLog("the process printed: " & text)
       while not fileExists(gDaemonStopFlag):
+        passOutputOn()
         if not process.running:
           debugLog("daemonize: the process exited on its own before " &
             "the stop flag appeared")
@@ -125,6 +135,7 @@ proc serviceMain(argc: uint32; argv: pointer) {.stdcall.} =
       if process.running:
         process.kill()
         discard process.waitForExit(10_000)
+      passOutputOn()
       process.close()
       writeFile(gOutFile, "daemonize: stopped\n")
       debugLog("daemonize: stopped")

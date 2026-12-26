@@ -25,25 +25,21 @@
 ## local group made and removed with `net localgroup`, and the daemon's
 ## own pipe handle, not a constructed stand-in.
 when defined(windows):
-  import std/[os, osproc, sequtils, strutils, unittest, winlean]
+  import std/[monotimes, os, sequtils, strutils, times, unittest, winlean]
 
   import runquota_ipc
   import runquota_host_windows/security as windowsSecurity
+  import bounded_tool_windows
   import windows_daemon_fixture
   import daemon_binary
   import pinned_cpu_pressure
-  from runquota_core/child_process import readToEnd
 
   const TestGroupPrefix = "rqm-pipe-group-test-"
 
   proc netLocalGroup(args: varargs[string]): int =
     var argSeq: seq[string] = @["localgroup"]
     for a in args: argSeq.add(a)
-    var process = startProcess("net.exe", args = argSeq,
-      options = {poStdErrToStdOut})
-    discard process.outputStream.readToEnd()
-    result = process.waitForExit()
-    process.close()
+    runStep("net localgroup " & args.join(" "), "net.exe", argSeq).code
 
   proc makeTestGroup(name: string): bool =
     netLocalGroup(name, "/add") == 0
@@ -63,6 +59,10 @@ when defined(windows):
   # account. Built once, in the preflight.
   var identityServiceBinary = ""
   var scratchDir = ""
+  var stagedCli = ""
+    ## The CLI's copy in the scratch dir: the checkout may be closed to the
+    ## accounts the services run as.
+  var helperReady = false
   var preflightOk = false
 
   proc grantEveryoneModify(path: string): bool =
@@ -81,12 +81,8 @@ when defined(windows):
     ## (the identity-service binary, each `outFile`/`.bat` script, each
     ## daemon's own output/stop-flag files) must live under a directory
     ## granted here, not bare `getTempDir()`.
-    var process = startProcess("icacls.exe",
-      args = [path, "/grant", "Everyone:(OI)(CI)M"],
-      options = {poStdErrToStdOut})
-    let output = process.outputStream.readToEnd()
-    let code = process.waitForExit()
-    process.close()
+    let (code, output) = runStep("icacls " & path, "icacls.exe",
+      [path, "/grant", "Everyone:(OI)(CI)M"])
     if code != 0:
       echo "  icacls grant on " & path & " failed: " & output
     code == 0
@@ -94,24 +90,77 @@ when defined(windows):
   proc scRun(args: varargs[string]): tuple[code: int, output: string] =
     var argSeq: seq[string] = @[]
     for a in args: argSeq.add(a)
-    var process = startProcess("sc.exe", args = argSeq,
-      options = {poStdErrToStdOut})
-    let text = process.outputStream.readToEnd()
-    result = (process.waitForExit(), text)
-    process.close()
+    runStep("sc " & args.join(" "), "sc.exe", argSeq)
+
+  proc askService(verb, name: string): string =
+    ## What the SCM says about the service; asked many times, so not announced.
+    runStep("sc " & verb & " " & name, "sc.exe", [verb, name],
+      announce = false).output
 
   proc serviceStopped(name: string): bool =
-    let (_, output) = scRun("query", name)
+    let output = askService("query", name)
     "STOPPED" in output or "does not exist" in output or "1060" in output
 
   proc deleteServiceIfPresent(name: string) =
     discard scRun("delete", name)
 
-  proc runAsAccount(name, account, outFile: string;
-                    commandParts: openArray[string]; waitSeconds = 60):
+  proc textOf(path: string): string =
+    ## What the file holds, or why it cannot be read.
+    try: readFile(path)
+    except CatchableError as error: "(" & error.msg & ")"
+
+  proc servicePid(name: string): string =
+    ## The process the SCM names for this service, or "" when it has none.
+    for line in askService("queryex", name).splitLines:
+      let parts = line.split(':')
+      if parts.len == 2 and parts[0].strip() == "PID":
+        let pid = parts[1].strip()
+        if pid != "0": return pid
+
+  proc awaitServiceStopped(step, name, outFile: string; limitSeconds: int) =
+    ## Waits until the service has stopped. After ``limitSeconds`` it ends the
+    ## service's own process and raises `StepTimeout`, with what the SCM and
+    ## the helper say. Deleting the service alone would leave its process
+    ## running and its name taken: every later `sc create` then fails.
+    let deadline = getMonoTime() + initDuration(seconds = limitSeconds)
+    while true:
+      try:
+        if serviceStopped(name): return
+      except StepTimeout as error:
+        # The question itself hung; the service still has to be ended below.
+        echo "  " & error.msg
+      if getMonoTime() >= deadline:
+        let state = askService("queryex", name)
+        let pid = servicePid(name)
+        if pid.len > 0:
+          discard runStep("taskkill " & name, "taskkill.exe",
+            ["/PID", pid, "/T", "/F"])
+        deleteServiceIfPresent(name)
+        raise newException(StepTimeout, "the step '" & step & "' (service " &
+          name & ") did not end within " & $limitSeconds & " s\n" & state &
+          "\noutput: " & textOf(outFile) & "\nhelper: " &
+          textOf(outFile & ".debug"))
+      sleep(100)
+
+  proc startService(name: string) =
+    ## A start that fails is printed here, never mixed into the command's own
+    ## output: a case that looks for "denied" must not find it there.
+    let (code, output) = scRun("start", name)
+    if code != 0:
+      echo "  sc start " & name & " ended with " & $code & ": " & output
+
+  proc createService(name, account, binPath: string) =
+    let (code, output) = scRun("create", name, "binPath=", binPath, "obj=",
+      account, "type=", "own", "start=", "demand")
+    if code != 0:
+      echo "  sc create " & name & " ended with " & $code & ": " & output
+
+  proc runAsAccount(step, name, account, outFile: string;
+                    commandParts: openArray[string]; limitSeconds = 60):
       string =
     ## `rq_identity_service run`: `cmd.exe /c <script>` as `account`,
-    ## waited on until it reports stopped. The actual command goes into a
+    ## waited on until it reports stopped; raises `StepTimeout` naming
+    ## ``step`` when it does not. The actual command goes into a
     ## tiny .bat FILE, not inline in the service's own `binPath` --
     ## `binPath` already needs quoting for the embedded `outFile` path
     ## (which contains no spaces here but is quoted defensively), and a
@@ -122,7 +171,9 @@ when defined(windows):
     ## the real refusal text a manual, carefully-quoted `sc.exe create`
     ## of the exact same command produces. One path, no embedded quotes
     ## for `sc.exe`'s own command line to mis-split.
+    announceStep(step)
     removeFile(outFile)
+    removeFile(outFile & ".debug")
     let scriptPath = outFile & ".bat"
     writeFile(scriptPath, commandParts.join(" ") & "\r\n")
     deleteServiceIfPresent(name)
@@ -139,12 +190,9 @@ when defined(windows):
     # quoting regardless.
     let binPath = identityServiceBinary & " run " & outFile & " " &
       scriptPath
-    discard scRun("create", name, "binPath=", binPath, "obj=", account,
-      "type=", "own", "start=", "demand")
-    discard scRun("start", name)
-    for _ in 0 ..< waitSeconds * 10:
-      if serviceStopped(name): break
-      sleep(100)
+    createService(name, account, binPath)
+    startService(name)
+    awaitServiceStopped(step, name, outFile, limitSeconds)
     deleteServiceIfPresent(name)
     if fileExists(outFile): readFile(outFile) else: ""
 
@@ -172,13 +220,9 @@ when defined(windows):
       if value.len > 0: value.add("\\0")
       value.add(key & "=" & val)
     let keyPath = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\" & name
-    var process = startProcess("reg.exe",
-      args = ["add", keyPath, "/v", "Environment", "/t", "REG_MULTI_SZ",
-        "/d", value, "/f"],
-      options = {poStdErrToStdOut})
-    let output = process.outputStream.readToEnd()
-    let code = process.waitForExit()
-    process.close()
+    let (code, output) = runStep("reg add " & keyPath, "reg.exe",
+      ["add", keyPath, "/v", "Environment", "/t", "REG_MULTI_SZ",
+        "/d", value, "/f"])
     if code != 0:
       echo "  reg add on " & keyPath & " failed: " & output
     code == 0
@@ -192,21 +236,37 @@ when defined(windows):
     var allArgs = @["daemonize", outFile, stopFlag, exePath]
     for a in args: allArgs.add(a)
     let binPath = identityServiceBinary & " " & allArgs.join(" ")
-    discard scRun("create", name, "binPath=", binPath, "obj=", account,
-      "type=", "own", "start=", "demand")
+    createService(name, account, binPath)
     if env.len > 0:
       discard setServiceEnvironment(name, env)
-    discard scRun("start", name)
+    startService(name)
 
-  proc stopDaemonService(name, stopFlag: string) =
-    try: writeFile(stopFlag, "stop\n")
-    except CatchableError: discard
-    for _ in 0 ..< 300:
-      if serviceStopped(name): break
-      sleep(100)
-    deleteServiceIfPresent(name)
+  proc stopDaemonService(name, stopFlag, outFile: string) =
+    ## Never raises: it runs from `defer`, where an error would hide the
+    ## case's own.
+    try:
+      writeFile(stopFlag, "stop\n")
+      awaitServiceStopped("stopping the daemon service", name, outFile, 30)
+      deleteServiceIfPresent(name)
+    except CatchableError as error:
+      echo "  " & error.msg
 
   suite "pipe_group_access_preflight":
+    test "a step that does not end is ended, and the error names it and shows its output":
+      ## The control of the time limits below: `ping` prints a line every
+      ## second for a minute, and its limit here is two seconds.
+      var message = ""
+      let begin = getMonoTime()
+      try:
+        discard runStep("a ping of one minute", "ping.exe",
+          ["-n", "60", "127.0.0.1"], limitSeconds = 2)
+      except StepTimeout as error:
+        message = error.msg
+      checkpoint message
+      check "a ping of one minute" in message
+      check "127.0.0.1" in message
+      check getMonoTime() - begin < initDuration(seconds = 30)
+
     test "the identity-service helper builds (needed for the non-member and LocalSystem cases)":
       let compiler = findExe("nim")
       check compiler.len > 0
@@ -219,15 +279,32 @@ when defined(windows):
         let args = @["c", "--os:windows", "--threads:on", "--hints:off",
           "--nimcache:build/nimcache/rq_identity_service_preflight",
           "--out:" & binaryPath, "tests/support/rq_identity_service.nim"]
-        let build = execProcess(compiler, args = args,
-          options = {poStdErrToStdOut})
+        let build = runStep("building rq_identity_service", compiler, args,
+          limitSeconds = 300).output
         if not fileExists(binaryPath):
           echo "  failed to build rq_identity_service:"
           echo build
         check fileExists(binaryPath)
         identityServiceBinary = binaryPath
         scratchDir = toolDir
-        preflightOk = granted and fileExists(binaryPath)
+        let cli = absolutePath(cliPath())
+        stagedCli = toolDir / extractFilename(cli)
+        copyFile(cli, stagedCli)
+        for dll in walkFiles(parentDir(cli) / "*.dll"):
+          copyFile(dll, toolDir / extractFilename(dll))
+        helperReady = granted and fileExists(binaryPath)
+
+    test "the CLI starts as NetworkService":
+      ## Without this, "Access is denied." in the cases below could come from
+      ## `cmd.exe`, which may not start the CLI, and not from the pipe.
+      if helperReady:
+        let output = runAsAccount("the CLI's version as NetworkService",
+          "RqPipeSecVersion", "NT AUTHORITY\\NetworkService",
+          scratchDir / "version.txt", [stagedCli, "--version"])
+        checkpoint "its answer: " & output
+        # `cmd.exe` prints the script's command first, so a whole line counts.
+        preflightOk = output.splitLines.anyIt(it.startsWith("runquota "))
+      check preflightOk
 
   suite "the daemon's named pipe carries the operator's decided security":
     test "the pipe's owner is this daemon's own account, not an elevated token's default":
@@ -337,11 +414,14 @@ when defined(windows):
         let outFile = scratchDir / ("rqpipesec-nonmember-" &
           $getCurrentProcessId() & ".txt")
         let command = @["set", "RUNQUOTA_SOCKET=" & daemon.pipe, "&&",
-          absolutePath(cliPath()), "status", "--json"]
-        let output = runAsAccount("RqPipeSecNonMember",
+          stagedCli, "status", "--json"]
+        let output = runAsAccount("the CLI as an account outside the group",
+          "RqPipeSecNonMember",
           "NT AUTHORITY\\NetworkService", outFile, command)
         checkpoint "NetworkService's attempt: " & output
-        check "denied" in output or "Access is denied" in output
+        # The IPC library's own words: the pipe was asked, and refused.
+        check "CreateFileW failed for " & daemon.pipe in output
+        check "denied" in output
 
     test "the real LocalSystem service's pipe passes the client's owner check":
       ## Closes the gap the owner-only test above cannot: `runquotad` run
@@ -388,19 +468,44 @@ when defined(windows):
           startDaemonService("RqPipeSecLocalSystem", "LocalSystem",
             daemonOut, stopFlag, absolutePath(daemonPath()), daemonArgs,
             [("RUNQUOTA_ENDPOINT_GROUP", groupName)])
-          defer: stopDaemonService("RqPipeSecLocalSystem", stopFlag)
+          defer: stopDaemonService("RqPipeSecLocalSystem", stopFlag, daemonOut)
           let readerOut = root / "reader-out.txt"
-          var output = ""
-          for _ in 0 ..< 100:
-            let command = @["set", "RUNQUOTA_SOCKET=" & pipe, "&&",
-              absolutePath(cliPath()), "status", "--json"]
-            output = runAsAccount("RqPipeSecLsReader",
-              "NT AUTHORITY\\NetworkService", readerOut, command, 20)
-            if "active_sessions" in output: break
+          let command = @["set", "RUNQUOTA_SOCKET=" & pipe, "&&",
+            stagedCli, "status", "--json"]
+          # The daemon needs a moment to create its pipe, so the reader tries
+          # again until it answers. All tries share one limit; the first and
+          # the last error are printed, because they need not be the same.
+          let deadline = getMonoTime() + initDuration(seconds = 180)
+          var output, firstError = ""
+          var tries = 0
+          var answered = false
+          while true:
+            inc tries
+            let left = int((deadline - getMonoTime()).inSeconds)
+            try:
+              output = runAsAccount("the CLI against the LocalSystem " &
+                "daemon, try " & $tries, "RqPipeSecLsReader",
+                "NT AUTHORITY\\NetworkService", readerOut, command,
+                limitSeconds = max(5, min(60, left)))
+              answered = "active_sessions" in output
+            except StepTimeout as error:
+              output = error.msg
+            if answered: break
+            if tries == 1:
+              firstError = output
+              echo "  the first try failed: " & firstError
+            if getMonoTime() >= deadline: break
             sleep(200)
-          checkpoint "NetworkService's attempt against the LocalSystem daemon: " &
-            output
-          check "active_sessions" in output
+          if not answered:
+            echo "  no try succeeded in 3 minutes, of " & $tries &
+              "; the last error: " & output
+          checkpoint "tries: " & $tries & "; the first error: " &
+            firstError & "; the last answer: " & output
+          if not answered:
+            checkpoint "the daemon's service: " &
+              askService("queryex", "RqPipeSecLocalSystem") &
+              "\nits helper: " & textOf(daemonOut & ".debug")
+          check answered
           check "owned by" notin output
 
 when not defined(windows):

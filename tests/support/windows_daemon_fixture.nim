@@ -17,6 +17,7 @@
 when defined(windows):
   import std/[monotimes, os, osproc, strtabs, strutils, tempfiles]
 
+  import bounded_tool_windows
   import daemon_binary
   import pinned_cpu_pressure
   from runquota_core/child_process import readToEnd
@@ -106,7 +107,10 @@ when defined(windows):
     for arg in extra: result.add(arg)
 
   proc daemonReady(env: StringTableRef): bool =
-    let r = runq(env, ["status", "--json"])
+    ## Limited, so a client that never returns cannot hold up the wait for the
+    ## daemon, which has a limit of its own.
+    let r = runStep("runquota status", cliPath(), ["status", "--json"],
+      limitSeconds = 30, env = env, announce = false)
     r.code == 0 and "cpu_budget_milli" in r.output
 
   proc awaitDaemon*(daemon: Daemon; budgetMillis = 30_000): bool =

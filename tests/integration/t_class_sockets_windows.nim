@@ -17,54 +17,12 @@
 ## other run collides with), asked to connect for a class it was never told
 ## to serve.
 when defined(windows):
-  import std/[os, osproc, strutils, unittest, winlean]
+  import std/[osproc, strutils, unittest, winlean]
 
   import runquota_client
   import runquota_ipc
+  import foreign_pipe_windows
   import windows_daemon_fixture
-
-  proc createNamedPipeW(
-    lpName: WideCString; dwOpenMode, dwPipeMode, nMaxInstances,
-    nOutBufferSize, nInBufferSize, nDefaultTimeOut: int32;
-    lpSecurityAttributes: pointer): Handle {.
-    stdcall, dynlib: "kernel32.dll", importc: "CreateNamedPipeW".}
-  proc convertStringSecurityDescriptorToSecurityDescriptorW(
-    sddl: WideCString; revision: int32; descriptor: ptr pointer;
-    size: ptr int32): WINBOOL {.
-    stdcall, dynlib: "advapi32.dll",
-    importc: "ConvertStringSecurityDescriptorToSecurityDescriptorW".}
-
-  type
-    SecurityAttributes = object
-      length: int32
-      descriptor: pointer
-      inheritHandle: int32
-
-  const
-    PipeAccessDuplex = 0x00000003'i32
-    FirstPipeInstance = 0x00080000'i32
-    PipeTypeByte = 0'i32
-    PipeUnlimitedInstances = 255'i32
-    DefaultBufferSize = 4096'i32
-    # Owner Everyone (WD), DACL grants Everyone generic-all (GA): what any
-    # local account can squat the class pipe's name with, same as
-    # `t_windows_pipe_owner_trust.nim`'s malicious pipe.
-    MaliciousOwnerSddl = "O:WDD:(A;;GA;;;WD)"
-
-  proc squatClassPipe(path: string): Handle =
-    var descriptor: pointer = nil
-    var size: int32 = 0
-    doAssert convertStringSecurityDescriptorToSecurityDescriptorW(
-      newWideCString(MaliciousOwnerSddl), 1'i32, addr descriptor,
-      addr size) != 0, "building the squatted class pipe's security descriptor"
-    var attrs = SecurityAttributes(length: int32(sizeof(SecurityAttributes)),
-      descriptor: descriptor, inheritHandle: 0)
-    result = createNamedPipeW(newWideCString(path),
-      PipeAccessDuplex or FirstPipeInstance, PipeTypeByte,
-      PipeUnlimitedInstances, DefaultBufferSize, DefaultBufferSize, 0'i32,
-      addr attrs)
-    doAssert result != INVALID_HANDLE_VALUE,
-      "creating the squatted class pipe: " & $osLastError()
 
   suite "connectForClass falls back to the shared pipe on Windows":
     test "a class pipe that was never created connects through the shared endpoint instead of being refused":
@@ -113,7 +71,7 @@ when defined(windows):
       let endpoint = Endpoint(kind: endpointNamedPipe, path: daemon.pipe)
       let classPipePath = classSocketPathFor(daemon.pipe, "ci",
         endpointNamedPipe)
-      let squatter = squatClassPipe(classPipePath)
+      let squatter = plantForeignPipe(classPipePath)
       defer: discard closeHandle(squatter)
       var refusalMsg = ""
       try:
