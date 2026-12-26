@@ -1,8 +1,8 @@
 ## Workflow admission is a source contract, so read the real workflow files.
 ## No mocks or CI runs are needed: GitHub applies these selectors before any
 ## job starts. Check complete event blocks, failing closed if their shape
-## changes, rather than counting branch names elsewhere (action @main refs
-## and PR head branches have different meanings).
+## changes, rather than counting branch names elsewhere (action refs and
+## PR head branches have different meanings).
 
 import std/[os, strutils, unittest]
 
@@ -48,11 +48,11 @@ suite "workflow admission":
   test "documentation retains the full build and deployment":
     let workflow = readFile(workflowDir / "docs-pages.yml")
     for required in [
-      "  build:", "actions/configure-pages@v5",
+      "  build:", "uses: actions/configure-pages@",
       "nix develop ./docs/book-isonim --command bash -c '",
       "nim c -r --hints:off -o:build/build src/build.nim",
-      "actions/upload-pages-artifact@v3", "path: docs/book-isonim/public",
-      "  deploy:", "needs: build", "actions/deploy-pages@v4",
+      "uses: actions/upload-pages-artifact@", "path: docs/book-isonim/public",
+      "  deploy:", "needs: build", "uses: actions/deploy-pages@",
     ]:
       checkpoint required
       check required in workflow
@@ -77,12 +77,12 @@ suite "workflow admission":
       if line.strip() == guard: inc guards
     check guards == 3
     # A step's guard is the line before its `uses:`.
-    for publishing in ["uses: actions/configure-pages@v5",
-                       "uses: actions/upload-pages-artifact@v3"]:
+    for publishing in ["uses: actions/configure-pages@",
+                       "uses: actions/upload-pages-artifact@"]:
       checkpoint publishing
       var guarded = false
       for i in 1 ..< lines.len:
-        if lines[i].strip() == publishing:
+        if lines[i].strip().startsWith(publishing):
           guarded = lines[i - 1].strip() == guard
       check guarded
     # The deploy job's guard is among its keys, before its `steps:`.

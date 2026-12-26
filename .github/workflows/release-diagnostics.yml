@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Record actual host and storage boundaries
         shell: bash
         run: |
@@ -34,7 +34,7 @@ jobs:
           lsblk -o NAME,TYPE,ROTA,MAJ:MIN
           ls -l /sys/dev/block
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Exercise repaired fixtures and hardware detection
@@ -58,8 +58,8 @@ jobs:
     runs-on: [self-hosted, windows, arm64]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           github-token: ${{ github.token }}
           run-id: 36435050729
@@ -67,7 +67,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Use the action runtime for the real executable smoke test
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: core.exportVariable('RELEASE_NODE', process.execPath)
       # These are the native-tested d6d65ad artifacts. This diagnostic job
@@ -75,7 +75,7 @@ jobs:
       - name: Validate MSI payloads and diagnose retained files
         shell: pwsh
         run: ./scripts/release/verify-windows.ps1 -Dist dist -Version 0.1.0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: release-diagnostics-msi

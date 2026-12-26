@@ -56,13 +56,13 @@ jobs:
     env:
       RELEASE_TARGET: windows-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -71,7 +71,7 @@ jobs:
       # The tooling revision release.yml builds releases with, so this MSI
       # is built the way a released one is.
       - name: Check out the pinned release tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: 2af8feb5fbdc1decdcab58d4bd4721cfa2e40c69
@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
 
       - name: Set tool paths
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             core.exportVariable('RELEASE_NODE', process.execPath);
@@ -113,7 +113,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-fleet-ship-logs
           path: test-logs/
