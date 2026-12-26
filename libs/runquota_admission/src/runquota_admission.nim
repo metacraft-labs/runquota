@@ -21,12 +21,14 @@
 ##    * `starvation` -- a request that has waited at least
 ##      `AdmissionPolicy.maxWaitMillis` goes before the requests the keys
 ##      after it would rank, oldest first. The caller HOLDS capacity for it:
-##      when such a request does not fit the free capacity, nothing behind
-##      it is granted, so the slots that free up go to it and not to a
-##      request that arrived later. (A request stopped by something freed
-##      capacity does not cure, such as memory pressure, is passed over
-##      instead; that is the caller's decision.) Left out of the order, no
-##      request is starved and nothing is held.
+##      the first starved request a pass cannot grant becomes the held
+##      request, capacity released while it is held goes to it, and a
+##      request behind it is granted only within what does not delay it
+##      (the daemon's backfill allowance and room, `fitsBackfillRoom`). (A
+##      request stopped by something freed capacity does not cure, such as
+##      memory pressure, is passed over instead; that is the caller's
+##      decision.) Left out of the order, no request is starved and nothing
+##      is held.
 ##    * `priority` -- the group's priority, higher first;
 ##    * `cache-deadline` -- the group's prompt-cache deadline, earliest
 ##      first; a group with no deadline sorts after every group with one;
@@ -37,8 +39,8 @@
 ##
 ##    Every order ends with `arrival`, listed or not, so it is total.
 ##
-## A request that does not fit is skipped and the next one tried (backfill),
-## unless it is held under `starvation`.
+## A request that does not fit is skipped and the next one tried (backfill);
+## behind a request held under `starvation`, only within the hold's limits.
 ##
 ## WHY THE DEFAULT IS FIRST COME FIRST SERVED AND NOT AN EQUAL SPLIT. Dividing
 ## the host equally between busy groups slows every concurrent build; serving
