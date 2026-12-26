@@ -58,6 +58,7 @@ when defined(linux):
   import std/json
 
   import daemon_binary
+  import own_processes
   import private_daemon_fixture
   import runquota_client
   import user_namespaces
@@ -135,27 +136,37 @@ when defined(linux):
     except CatchableError:
       discard
 
-  proc childrenOf(parent: int): seq[int] =
-    for kind, dir in walkDir("/proc"):
-      let name = extractFilename(dir)
-      if name.len > 0 and name.allCharsInSet(Digits) and
-          statusField(parseInt(name), "PPid") == $parent:
-        result.add(parseInt(name))
-
   proc groupsOfHolder(hook: int): string =
     ## The `Groups` of the process that holds the lease for `hook`. The hook
     ## starts a watcher, which keeps its rights, and the watcher forks the
     ## holder, which drops them. Both have the same command line, and other
     ## hooks may run on the host, so the holder is found by its descent: the
     ## one child of the hook's one child. Anything else is named, never
-    ## guessed.
+    ## guessed. Both are alive while this asks: the hook waits for the next
+    ## request, and the holder for the lock this process holds.
     let watchers = childrenOf(hook)
-    if watchers.len != 1:
-      return "the hook has " & $watchers.len & " children, not 1"
-    let holders = childrenOf(watchers[0])
-    if holders.len != 1:
-      return "the watcher has " & $holders.len & " children, not 1"
-    statusField(holders[0], "Groups")
+    if not watchers.known:
+      return "the kernel does not list the hook's children"
+    if watchers.pids.len != 1:
+      return "the hook has " & $watchers.pids.len & " children, not 1"
+    let holders = childrenOf(watchers.pids[0])
+    if not holders.known:
+      return "the kernel does not list the watcher's children"
+    if holders.pids.len != 1:
+      return "the watcher has " & $holders.pids.len & " children, not 1"
+    statusField(holders.pids[0], "Groups")
+
+  proc clientTheHookFound(transcript: string): string =
+    ## The process id the hook names as its requester's ("client pid N", in
+    ## the line that says for whom it asks); empty when it names none. The
+    ## hook reads that process's real ids and environment, so it must be the
+    ## client this test forked and no other.
+    const Named = "(client pid "
+    let at = transcript.find(Named)
+    if at < 0: return ""
+    for c in transcript[at + Named.len .. ^1]:
+      if c notin Digits: break
+      result.add(c)
 
   proc hookCase(root: string; env: StringTableRef; uid, gid, gate: int) =
     ## The shipped hook, run as root of the namespace with this process as
@@ -245,7 +256,8 @@ when defined(linux):
           $parseJson(text)["capacity"]["host"]["cpu_granted_milli"].getInt()
         else: "status failed: " & text.replace('\n', ' ')
     echo "case hook answer=", answer, " groups=[", holderGroups,
-      "] granted=", granted, " transcript=", transcript
+      "] granted=", granted, " client=", client, " found=",
+      clientTheHookFound(transcript), " transcript=", transcript
     discard flockCall(lockFd, cint(8))
     discard posix.close(lockFd)
     try:
@@ -478,6 +490,9 @@ when defined(linux):
         check hookLine.field("answer") == "decline"
         check hookLine.field("groups") == memberLine.field("gate")
         check hookLine.field("granted") == "1000"
+        # Another process of the client's uid was not taken for it.
+        check hookLine.field("client").len > 0
+        check hookLine.field("found") == hookLine.field("client")
 
     test "a_non_member_keeps_no_group_and_cannot_connect":
       whenPrerequisites(problem):
