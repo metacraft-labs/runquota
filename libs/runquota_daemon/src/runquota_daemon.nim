@@ -6481,23 +6481,37 @@ proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
   daemon.leases[id] = lease
 
 proc learnedMemoryBytes(daemon: RunQuotaDaemon; sessionId: SessionId;
-                        commandStatsId: string): uint64 =
+                        commandStatsId: string;
+                        ownersOwnOnly = false): uint64 =
   ## The learned admission figure of a command in the session's scope, 0
   ## when it has none. THE ONE PLACE admission reads that figure, for a
   ## host lease and a sized sub-lease alike (`effectiveResources`), so what
   ## the figure is keyed by can change here without touching the rule.
+  ##
+  ## ``ownersOwnOnly``: only a figure that the session's own owner alone
+  ## taught (`LearnedEstimateRow.taughtBy`); 0 for a row another owner also
+  ## taught, for one from before owners were recorded, and for a session
+  ## whose owner the transport did not identify. A sized sub-lease reads
+  ## the figure so; a host lease reads every row of its scope, as before.
   if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
-    let scope = daemon.sessions[sessionId.value].sessionScope()
-    let key = estimateTableKey(scope, commandStatsId)
+    let session = daemon.sessions[sessionId.value]
+    let key = estimateTableKey(session.sessionScope(), commandStatsId)
     if daemon.estimates.hasKey(key):
-      return daemon.estimates[key].conservativeMemoryBytes
+      let row = daemon.estimates[key]
+      if ownersOwnOnly:
+        let owner = ownerIdOf(session.peer)
+        if owner.isNone or row.taughtBy != @[owner.get]:
+          return 0'u64
+      return row.conservativeMemoryBytes
   0'u64
 
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
                         estimate: ClientEstimate; expected: ExpectedMemory;
-                        expectedApplied: var bool): ResourceVector =
-  ## What admission actually reserves for a request.
+                        expectedApplied: var bool;
+                        ownersOwnOnly = false): ResourceVector =
+  ## What admission actually reserves for a request. ``ownersOwnOnly``: as
+  ## for `learnedMemoryBytes`, for a sized sub-lease.
   ##
   ## TWO BRANCHES, AND WHICH ONE FIRES IS DECIDED BY ONE FACT: whether the
   ## CLIENT supplied an estimate.
@@ -6544,7 +6558,8 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
       result.memory = bytes(expected.bytes)
       expectedApplied = true
     return
-  var learned = daemon.learnedMemoryBytes(sessionId, commandStatsId)
+  var learned = daemon.learnedMemoryBytes(sessionId, commandStatsId,
+    ownersOwnOnly)
   if learned == 0'u64:
     return
   block:
@@ -6567,11 +6582,24 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
 
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
-                        estimate: ClientEstimate): ResourceVector =
+                        estimate: ClientEstimate;
+                        ownersOwnOnly = false): ResourceVector =
   ## `effectiveResources` for a request that sent no expected peak.
   var applied = false
   daemon.effectiveResources(sessionId, commandStatsId, requested, estimate,
-    ExpectedMemory(), applied)
+    ExpectedMemory(), applied, ownersOwnOnly)
+
+proc sizedSubLeaseBytes(daemon: RunQuotaDaemon; sessionId: SessionId;
+                        commandStatsId: string;
+                        declared: ResourceVector): uint64 =
+  ## The figure a SIZED sub-lease is held to, before its parent limits it.
+  ## ONE RULE WITH HOST LEASES: what the action declares is a reservation,
+  ## which only the learned figure may raise; here only a figure the
+  ## session's own owner alone taught (`learnedMemoryBytes`). The request
+  ## carries no estimate and no expected peak, whose smaller figure would
+  ## win.
+  daemon.effectiveResources(sessionId, commandStatsId, declared,
+    ClientEstimate(), ownersOwnOnly = true).memory.value
 
 proc memoryIsRealFigure(context: ConnectionContext; isDefault: bool;
                         requested, effective: ResourceVector;
@@ -11303,12 +11331,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         subMemorySized: msg.memorySized,
         subSizedBytes:
         if msg.memorySized:
-          # ONE RULE WITH HOST LEASES: what the action declares is a
-          # reservation, which only the learned figure may raise. This
-          # message carries no estimate and no expected peak, whose
-          # smaller figure would win.
-          daemon.effectiveResources(msg.sessionId, msg.commandStatsId,
-            resources, ClientEstimate()).memory.value
+          daemon.sizedSubLeaseBytes(msg.sessionId, msg.commandStatsId,
+            resources)
         else: 0'u64,
         # Any memory a sub-lease asks for was asked for by name: without
           # `--mem` a client under a parent sends 0.
