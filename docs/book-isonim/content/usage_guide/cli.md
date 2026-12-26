@@ -175,7 +175,7 @@ runquota session set myhost:3 --cache-deadline none
 
 | Flag | Meaning |
 |---|---|
-| `--priority LEVEL` | `urgent`, `high`, `normal` or `low`. |
+| `--priority LEVEL` | `urgent`, `high`, `normal` or `low`. Under the default order and bound it ranks only requests that have waited less than `admission.max-wait` ([admission](/getting_started/concepts#admission-control)). |
 | `--cache-deadline TIME` | A UTC time, `YYYY-MM-DDTHH:MM:SSZ`; `none` clears the deadline. |
 | `--cache-ttl SECONDS` | The deadline as seconds from now. Give this or `--cache-deadline`, not both. |
 

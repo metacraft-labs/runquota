@@ -126,8 +126,9 @@ requests in this order:
 1. **Between users,** the user whose granted leases hold the smallest share of
    the host (the larger of its CPU and memory share) goes first. A user can
    borrow what nobody else wants; nothing granted is taken back. Between users
-   with equal shares, the one whose group became busy first goes first: a
-   user's group attributes rank only that user's own requests.
+   with equal shares, the one with a starved request (step 2) goes first, then
+   the one whose group became busy first: a user's group attributes rank only
+   that user's own requests.
 2. **Within one user, the starvation bound.** A request that has waited longer
    than the bound (`admission.max-wait` in the host file, or
    `--admission-max-wait-millis`; default two minutes, below the shortest
@@ -167,6 +168,14 @@ counting half as much a minute later, plus what the leases it holds now will
 add if they keep running, so the slots one release frees are spread between
 groups rather than handed to one. `order = ["starvation", "fair-share",
 "arrival"]` asks for equal shares between sessions.
+
+While the bound is on and `starvation` comes first, as by default, a group's
+priority and cache deadline decide only between requests that have waited less
+than the bound. A request that has waited as long as the bound is starved, and
+a user's starved requests go strictly oldest first, whatever their groups'
+priorities and cache deadlines. So raising a group's priority does not move its
+requests ahead of starved ones. The host file's `admission.order` and
+`admission.max-wait` (or `--admission-max-wait-millis`) change this.
 
 `admission.share-between-users = "none"` drops the division by usage in
 step 1. Group priorities and cache deadlines still rank only their own
