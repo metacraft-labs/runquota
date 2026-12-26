@@ -196,12 +196,14 @@
 ## itself (http://www.cons.org/cracauer/sigint.html). With no daemon
 ## answering the command runs unchanged, with no jobserver.
 ##
-## A QUEUED REQUEST. When standard error is a terminal (a console on
-## Windows) and the lease request has queued for `QueueNoticeMillis`, the
-## bridge says on one line that the command is waiting for a lease, and on
-## another when it is granted; a person would otherwise see a command that
-## hangs. Nothing is printed when standard error is not a terminal or the
-## grant is immediate.
+## A QUEUED REQUEST. Once the lease request has queued for
+## `QueueNoticeMillis` when standard error is a terminal (a console on
+## Windows), or for `QueueNoticeOffTerminalMillis` when it is not, the bridge
+## says on one line that the command is waiting for a lease and why (the
+## daemon's diagnostic for the queued lease), on one more line each time that
+## reason changes, and on another when it is granted. A person would
+## otherwise see a command that hangs, and a script's log would not say why
+## it waited. Nothing is printed when the grant comes sooner.
 import std/[monotimes, options, os, strutils, times]
 when defined(linux):
   import std/tables
@@ -297,6 +299,10 @@ const
   QueueNoticeMillis* = 1000
     ## How long a request queues before a bridge on a terminal says it is
     ## waiting. Shorter waits are a normal admission and say nothing.
+  QueueNoticeOffTerminalMillis* = 5000
+    ## The same when standard error is not a terminal (a script, a CI job,
+    ## a non-interactive ssh session): longer, so short waits stay out of
+    ## logs, but a long wait is never silent.
   StopFreshnessMillis = 1000
     ## How recent the guard's report of a stop signal must be, when the
     ## command is seen stopped, for the stop to count as the terminal's.
@@ -1517,29 +1523,58 @@ proc runUnbridged(command: seq[string]): int =
 type
   QueueNotice* = ref object
     ## The waiting notice of one bridge's lease request: what it said, and
-    ## when. Nil where nothing is to be said (standard error is not a
-    ## terminal).
+    ## when.
+    terminal*: bool ## standard error is a terminal (a console on Windows)
     said*: bool
+    reasonSaid*: string ## the last reason printed, as `reasonWords` has it
     startedAt*: MonoTime ## the first request: a ladder may queue several
 
 proc newQueueNotice*(stderrIsTerminal: bool): QueueNotice =
-  if stderrIsTerminal: QueueNotice(startedAt: getMonoTime()) else: nil
+  QueueNotice(terminal: stderrIsTerminal, startedAt: getMonoTime())
+
+proc noticeAfterMillis*(notice: QueueNotice): int64 =
+  ## How long a request queues before the bridge says it waits: a second on
+  ## a terminal, where a person watches; five seconds otherwise, so a
+  ## script's ordinary short waits stay quiet and a long one is on record.
+  if notice.terminal: QueueNoticeMillis else: QueueNoticeOffTerminalMillis
 
 proc waitedMillis(notice: QueueNotice): int64 =
   inMilliseconds(getMonoTime() - notice.startedAt)
 
-proc hookFor(notice: QueueNotice; what: string): QueuedWaitHook =
-  ## The client library's queue hook for one request: one line once it has
-  ## queued `QueueNoticeMillis`, naming what was asked for. Nil (no hook)
-  ## for a nil notice.
+proc waitingLine*(notice: QueueNotice; what: string;
+                  reason: Diagnostic): string =
+  ## What the bridge says after this poll, or "": the waiting line once the
+  ## wait reaches `noticeAfterMillis`, naming what was asked for and the
+  ## daemon's reason; after it, one line each time the reason's MESSAGE
+  ## changes. A figure that changes inside the same words, or a detail
+  ## that changes under them, says nothing new. Records what it said.
   if notice.isNil:
-    return nil
-  result = proc (queuedMillis: int64) =
+    return ""
+  let because =
+    if reason.message.len > 0: ": " & reasonText(reason) else: ""
+  if not notice.said:
     # The whole wait since the first request, not this request's queueing:
     # a width ladder queues once per width it tries.
-    if not notice.said and notice.waitedMillis >= QueueNoticeMillis:
-      notice.said = true
-      say("runquota jobserver: waiting for " & what & " ...")
+    if notice.waitedMillis < notice.noticeAfterMillis:
+      return ""
+    notice.said = true
+    notice.reasonSaid = reasonWords(reason.message)
+    return "runquota jobserver: waiting for " & what & because
+  if reason.message.len > 0 and
+      reasonWords(reason.message) != notice.reasonSaid:
+    notice.reasonSaid = reasonWords(reason.message)
+    return "runquota jobserver: still waiting for " & what & because
+  ""
+
+proc hookFor(notice: QueueNotice; what: string): QueuedReasonHook =
+  ## The client library's reason hook for one request: says what
+  ## `waitingLine` gives. Nil (no hook) for a nil notice.
+  if notice.isNil:
+    return nil
+  result = proc (queuedMillis: int64; reason: Diagnostic) =
+    let line = notice.waitingLine(what, reason)
+    if line.len > 0:
+      say(line)
 
 proc grantedText*(notice: QueueNotice; slots: int): string =
   ## The line said at the grant after a waiting line, or "".
@@ -1613,7 +1648,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         else: 0'u64)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
         milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
-        whileQueued = notice.hookFor("a sub-lease of lease " &
+        whyQueued = notice.hookFor("a sub-lease of lease " &
           $parent.get() & (if hidden:
         " (1000m, no memory: the implicit token of a bridge whose " &
           "FIFO this process cannot see)"
@@ -1694,7 +1729,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       else: formatBinaryBytes(options.hostMemoryFor(preferred))
     try:
       lease = session.requestLeaseWaiting(request,
-        whileQueued = notice.hookFor("a lease (width " &
+        whyQueued = notice.hookFor("a lease (width " &
           widthText(options.minWidth, preferred) & ", memory " &
           memoryText & ")"))
       resizable = true
@@ -1723,7 +1758,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     request.commandStatsId = statsKey
     try:
       lease = session.requestLeaseWaiting(request,
-        whileQueued = notice.hookFor("a lease (width " & $width &
+        whyQueued = notice.hookFor("a lease (width " & $width &
           ", memory " & formatBinaryBytes(options.hostMemoryFor(width)) & ")"))
       return true
     except RunQuotaClientError as refusal:

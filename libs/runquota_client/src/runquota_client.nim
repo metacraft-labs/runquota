@@ -6,6 +6,7 @@ when defined(posix):
 
 import runquota_client/types as clientTypes
 import runquota_client/standalone as clientStandalone
+import runquota_client/queued_reason
 import runquota_codec
 import runquota_core
 import runquota_core/measurement
@@ -16,6 +17,7 @@ import runquota_ladder
 
 export clientTypes
 export clientStandalone
+export queued_reason
 
 const libraryName* = "runquota_client"
 
@@ -1846,13 +1848,66 @@ type
     ## to a person (a terminal) uses it to say the command is waiting for a
     ## lease rather than hung; it must not touch the session.
 
+  QueuedReasonHook* = proc (queuedMillis: int64; reason: Diagnostic) {.closure.}
+    ## Called by the `...Waiting` requests after each poll while the request
+    ## stays queued, with how long it has been queued and the daemon's
+    ## current reason for the wait: the queued decision's diagnostic, then
+    ## what the `explain` inspection of the session shows, asked again at
+    ## most every `reasonRefreshMillis` (`refreshQueuedReason`). In a session
+    ## with so many leases that the answer passes `MaxReasonAnswerBytes`, the
+    ## reason stays the last one known. The hook must not touch the session.
+
+proc inspectionJson*(client: var RunQuotaClient; subject: string;
+                     sessionId = sessionId(0);
+                     keepBytes = high(int)): string =
+  ## The daemon's answer as JSON text. A daemon at `InspectionPartsMinor` or
+  ## above sends a long one in parts, which are joined here. Of an answer
+  ## longer than `keepBytes` only the beginning is kept (`keepPart`).
+  let msg = InspectionRequestMessage(subject: subject, sessionId: sessionId,
+    acceptsParts: client.capabilities.protocolMinor >= InspectionPartsMinor)
+  let requestId = client.requestFrame(rqInspectionRequest,
+      encodeInspectionRequest(msg))
+  # The parts are read one after another with nothing between them, so none
+  # can be kept for another reader (`keepUnmatchedFrame`).
+  while true:
+    let frame = client.readResponse(requestId)
+    if frame.header.messageKind != rqInspectionResponse:
+      client.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer with inspection data")
+      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+    var response: InspectionResponseMessage
+    if not decodeInspectionResponse(frame.payload, response) or
+        response.inParts != msg.acceptsParts:
+      client.lastDiagnostic = diagnostic(diagProtocol, "invalid InspectionResponse payload")
+      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+    result.keepPart(response.json, keepBytes)
+    if not response.more:
+      break
+
 proc queuedMillisSince(start: MonoTime): int64 =
   inMilliseconds(getMonoTime() - start)
+
+proc refreshQueuedReason(session: var RunQuotaSession; leaseId: uint64;
+                         reason: var Diagnostic) =
+  ## Asks the daemon why lease `leaseId` still waits, between polls, when no
+  ## request of this session is outstanding. An inquiry that fails or is
+  ## not answered with the lease keeps `reason`: the reason is information,
+  ## and the wait is not ended for want of it. A connection broken by the
+  ## inquiry is reported by the next poll, as it would have been anyway.
+  try:
+    let answer = session.client[].inspectionJson("explain", session.id,
+      keepBytes = MaxReasonAnswerBytes)
+    let current = queuedReasonFrom(answer, leaseId)
+    if current.isSome:
+      reason = current.get()
+  except CatchableError:
+    discard
 
 proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest;
                           pollMillis = 50; maxPolls = 0;
                           cancelled: proc (): bool {.nimcall, gcsafe.} = nil;
-                          whileQueued: QueuedWaitHook = nil): RunQuotaLease =
+                          whileQueued: QueuedWaitHook = nil;
+                          whyQueued: QueuedReasonHook = nil;
+                          reasonRefreshMillis = 2000): RunQuotaLease =
   ## Offers `request` and waits for its grant, polling every `pollMillis`.
   ## `cancelled`, when given, is asked before each poll: once it answers
   ## true the wait stops with `RunQuotaClientError` and the request is left
@@ -1861,7 +1916,9 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   ## build hook's holder, whose hook went away -- uses it so a queued
   ## request does not outlive that reason until it is granted.
   ## `whileQueued`, when given, is called after each poll while the request
-  ## stays queued (see `QueuedWaitHook`).
+  ## stays queued (see `QueuedWaitHook`). `whyQueued`, when given, is called
+  ## at the same moments with the daemon's reason for the wait (see
+  ## `QueuedReasonHook`).
   if not session.active:
     session.client[].lastDiagnostic = diagnostic(diagInvalidArgument, "session is not active")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
@@ -1869,6 +1926,8 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   let requestId = session.sendCandidateOffer([toCandidate(candidateId, request)])
   let decisions = session.receiveCandidateDecisions(requestId)
   var queued = false
+  var queuedLeaseId = 0'u64
+  var reason: Diagnostic
   for decision in decisions:
     if decision.clientCandidateId == candidateId:
       if not decision.lease.active:
@@ -1876,12 +1935,17 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
         raise newException(RunQuotaClientError, decision.diagnostic.message)
       if decision.queued:
         queued = true
+        queuedLeaseId = decision.lease.id.value
+        reason = decision.diagnostic
         break
       return decision.lease
   if not queued:
     session.client[].lastDiagnostic = diagnostic(diagProtocol, "daemon omitted lease decision")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
   let queuedAt = getMonoTime()
+  # The queued decision's own reason is current: the first inquiry is due
+  # one refresh interval later.
+  var reasonAskedAt = queuedAt
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
     if cancelled != nil and cancelled():
@@ -1891,6 +1955,11 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
         session.client[].lastDiagnostic.message)
     if polls > 0 and not whileQueued.isNil:
       whileQueued(queuedMillisSince(queuedAt))
+    if polls > 0 and not whyQueued.isNil:
+      if inMilliseconds(getMonoTime() - reasonAskedAt) >= reasonRefreshMillis:
+        session.refreshQueuedReason(queuedLeaseId, reason)
+        reasonAskedAt = getMonoTime()
+      whyQueued(queuedMillisSince(queuedAt), reason)
     let grants = session.pollNextGrant()
     for grant in grants:
       if grant.clientCandidateId == candidateId and not grant.queued:
@@ -2346,7 +2415,9 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
                              pollMillis = 50; maxPolls = 0;
                              whileQueued: QueuedWaitHook = nil;
                              memoryClampable = false;
-                             memorySized = false): RunQuotaLease =
+                             memorySized = false;
+                             whyQueued: QueuedReasonHook = nil;
+                             reasonRefreshMillis = 2000): RunQuotaLease =
   ## Ask for a sub-lease of `parent` with a CPU range, waiting while the
   ## parent's other sub-leases hold what it needs. The grant's
   ## `resources.cpu` is the width the daemon fitted into the range.
@@ -2360,6 +2431,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
     commandStatsId, cpuMin, cpuPreferred, memory, memoryClampable,
     memorySized)
   var queued = false
+  var queuedLeaseId = 0'u64
+  var reason: Diagnostic
   for decision in decisions:
     if decision.clientCandidateId == candidateId:
       if not decision.lease.active:
@@ -2367,6 +2440,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
         raise newException(RunQuotaClientError, decision.diagnostic.message)
       if decision.queued:
         queued = true
+        queuedLeaseId = decision.lease.id.value
+        reason = decision.diagnostic
         break
       return decision.lease
   if not queued:
@@ -2375,10 +2450,18 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
     raise newException(RunQuotaClientError,
       session.client[].lastDiagnostic.message)
   let queuedAt = getMonoTime()
+  # The queued decision's own reason is current: the first inquiry is due
+  # one refresh interval later.
+  var reasonAskedAt = queuedAt
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
     if polls > 0 and not whileQueued.isNil:
       whileQueued(queuedMillisSince(queuedAt))
+    if polls > 0 and not whyQueued.isNil:
+      if inMilliseconds(getMonoTime() - reasonAskedAt) >= reasonRefreshMillis:
+        session.refreshQueuedReason(queuedLeaseId, reason)
+        reasonAskedAt = getMonoTime()
+      whyQueued(queuedMillisSince(queuedAt), reason)
     for grant in session.pollNextGrant():
       if grant.clientCandidateId == candidateId and not grant.queued:
         # A later denial (the parent ended while this waited) arrives here
@@ -2719,30 +2802,6 @@ proc queryStats*(client: var RunQuotaClient; subject: StatsSubject;
     client.lastDiagnostic = diagnostic(diagProtocol,
       "invalid StatsResponse payload")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-
-proc inspectionJson*(client: var RunQuotaClient; subject: string;
-                     sessionId = sessionId(0)): string =
-  ## The daemon's answer as JSON text. A daemon at `InspectionPartsMinor` or
-  ## above sends a long one in parts, which are joined here.
-  let msg = InspectionRequestMessage(subject: subject, sessionId: sessionId,
-    acceptsParts: client.capabilities.protocolMinor >= InspectionPartsMinor)
-  let requestId = client.requestFrame(rqInspectionRequest,
-      encodeInspectionRequest(msg))
-  # The parts are read one after another with nothing between them, so none
-  # can be kept for another reader (`keepUnmatchedFrame`).
-  while true:
-    let frame = client.readResponse(requestId)
-    if frame.header.messageKind != rqInspectionResponse:
-      client.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer with inspection data")
-      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-    var response: InspectionResponseMessage
-    if not decodeInspectionResponse(frame.payload, response) or
-        response.inParts != msg.acceptsParts:
-      client.lastDiagnostic = diagnostic(diagProtocol, "invalid InspectionResponse payload")
-      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-    result.add(response.json)
-    if not response.more:
-      break
 
 proc release*(lease: var RunQuotaLease) =
   if not lease.active:

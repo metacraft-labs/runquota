@@ -92,7 +92,11 @@ when defined(posix):
 
   proc runq(env: StringTableRef; args: openArray[string];
             workDir = ""): CliResult =
-    ## The shipped CLI as a process, stderr merged into stdout.
+    ## The shipped CLI as a process, stderr merged into stdout. A `--json`
+    ## answer comes from stdout alone, through the shared fixture: a warning
+    ## of the CLI on stderr is not part of the document.
+    if "--json" in args:
+      return cli(env, args)
     var process = startProcess(cliPath(), workingDir = workDir, env = env,
       args = args, options = {poStdErrToStdOut})
     defer: process.close()
@@ -1199,8 +1203,8 @@ when defined(posix):
       check daemon.noLeases()
 
     test "queued_lease_says_it_waits: a request queued behind a full " &
-        "budget prints one waiting line on a terminal and nothing " &
-        "otherwise":
+        "budget prints one waiting line on a terminal and nothing for a " &
+        "wait under five seconds otherwise":
       var daemon = startDaemon("rqjsq", 2000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
@@ -1224,7 +1228,7 @@ when defined(posix):
       check bridge.output.count("waiting for a lease") == 1
       check "granted after" in bridge.output
       check holder.waitForExit(30_000) == 0
-      # Not on a terminal: the same wait, silently.
+      # Not on a terminal: a wait this short is silent.
       var second = daemon.holdBudget()
       defer: second.close()
       let quiet = runq(daemon.env, ["jobserver", "--width", "1", "--",
@@ -1248,6 +1252,61 @@ when defined(posix):
       check bridge.awaitExit(30)
       checkpoint bridge.output
       check "waiting" notin bridge.output
+
+    test "queued_lease_says_why_off_a_terminal: a request queued from a " &
+        "script says why after five seconds, and again when the daemon's " &
+        "reason changes":
+      # Standard error is a FILE: the bridge runs as a script's command
+      # would. The reason changes from the full budget to benchmark
+      # isolation once a benchmark request has queued too.
+      var daemon = startDaemon("rqjsw", 2000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      proc awaitText(path, needle: string; seconds: int): bool =
+        let until = getMonoTime() + initDuration(seconds = seconds)
+        while getMonoTime() < until:
+          if fileExists(path) and needle in readFile(path): return true
+          sleep(50)
+        false
+      # The budget holder runs until this test removes its flag.
+      let holdFlag = daemon.root / "hold"
+      writeFile(holdFlag, "")
+      var holder = startProcess(cliPath(), env = daemon.env, args = [
+        "acquire", "--cpu", "2000", "--mem", "64MiB", "--", "sh", "-c",
+        "while [ -e " & quoteShell(holdFlag) & " ]; do sleep 0.1; done"],
+        options = {poStdErrToStdOut})
+      defer: holder.close()
+      prerequisite daemon.awaitRunningLease() > 0,
+        "the budget holder never ran"
+      let err = daemon.root / "bridge.err"
+      let started = getMonoTime()
+      var bridge = startProcess(bash, env = daemon.env, args = ["--norc",
+        "--noprofile", "-c", quoteShell(cliPath()) &
+        " jobserver --width 1 -- sh -c 'echo RAN$((1+1))' 2>" &
+        quoteShell(err)], options = {poStdErrToStdOut})
+      defer: bridge.close()
+      check awaitText(err, "runquota jobserver: waiting for a lease", 30)
+      # Not before the five seconds a script waits in silence.
+      check inMilliseconds(getMonoTime() - started) >= 4500
+      check "waiting for resource budget" in readFile(err)
+      var bench = startProcess(cliPath(), env = daemon.env, args = [
+        "acquire", "--benchmark", "--cpu", "1000", "--mem", "64MiB", "--",
+        "true"], options = {poStdErrToStdOut})
+      defer: bench.close()
+      check awaitText(err, "waiting for benchmark isolation", 30)
+      removeFile(holdFlag)
+      check holder.waitForExit(30_000) == 0
+      check bench.waitForExit(60_000) == 0
+      check bridge.waitForExit(60_000) == 0
+      let output = readFile(err)
+      checkpoint output
+      check bridge.outputStream.readAll().contains("RAN2")
+      # One waiting line, one line per change of reason, one at the grant.
+      check output.count("runquota jobserver: waiting for a lease") == 1
+      check output.count("waiting for resource budget") == 1
+      check output.count("waiting for benchmark isolation") == 1
+      check output.count("granted after") == 1
+      check daemon.noLeases()
 
     # -----------------------------------------------------------------
     # Who does job control, stale witness reports, and the guard
