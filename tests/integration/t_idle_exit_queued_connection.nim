@@ -31,6 +31,18 @@
 ## after the close: the restart of the period must not leave the daemon
 ## immortal either.
 ##
+## THE CLOCK STARTS BEFORE THE CLOSE. Closing the connection wakes the
+## daemon's worker, and on a loaded host the scheduler may run it, and
+## everything after it, before this process runs again. The daemon counts
+## its period from the moment it sees the close, so a clock read after the
+## close charges any delay of the test to the daemon: held off the CPU for a
+## period, the test read a correct daemon as having exited "0 ms after the
+## close" (once in twenty trials, on a loaded host). Read before the close,
+## the clock can only start early, which never fails a correct daemon. The
+## second test holds the process off the CPU from the close until the daemon
+## has exited (`descheduledAfterClose`), so that ordering is checked every
+## run rather than when a host happens to be loaded.
+##
 ## A PRIVATE DAEMON, ALWAYS: an explicit `--socket` in a scratch `0700`
 ## directory under `RUNQUOTA_ENDPOINT_SCOPE=private`
 ## (`tests/support/private_daemon_fixture`). Nothing here touches the real
@@ -64,6 +76,8 @@ when defined(posix):
     HelloTimeoutMillis = 30_000
       ## The client library's own handshake bound; generous on a loaded host.
     ExitBudgetMillis = 60_000
+    DescheduledTrials = 2
+      ## The seam makes the outcome the same every time; two show that.
 
   proc setClientPolicy(): tuple[had: bool, value: string] =
     ## The in-process client reads its endpoint policy from the environment,
@@ -99,7 +113,32 @@ when defined(posix):
     prerequisite posix.kill(Pid(daemon.processID), sig) == 0,
       "cannot signal the daemon: " & $strerror(errno)
 
-  proc runTrial(trial: int): TrialOutcome =
+  proc awaitExitOf(daemon: Process) =
+    ## Returns once `daemon` has exited (or the exit budget is spent). It
+    ## stands in for the worst a loaded host's scheduler can do to the test
+    ## right after its close: keep it from running until the daemon is gone.
+    var waited = 0
+    while daemon.running and waited < ExitBudgetMillis:
+      sleep(10)
+      waited += 10
+
+  proc closeAndStartClock(connection: var LocalConnection; daemon: Process;
+                          descheduledAfterClose: bool): MonoTime =
+    ## Closes the served connection and returns the instant the daemon's
+    ## period is measured from: read BEFORE the close, because the daemon
+    ## cannot see the close before it is made, while the test can be kept
+    ## off the CPU for any length of time after it (see the header).
+    ##
+    ## `descheduledAfterClose` is the ORDERING SEAM: it simulates the test
+    ## process being held off the CPU from the close until the daemon has
+    ## exited (`awaitExitOf`), the worst case of the preemption a loaded
+    ## host can impose right there.
+    result = getMonoTime()
+    connection.close()
+    if descheduledAfterClose:
+      awaitExitOf(daemon)
+
+  proc runTrial(trial: int; descheduledAfterClose = false): TrialOutcome =
     let root = scratchDir("rqq")
     defer: removeDir(root)
     let socket = root / "ep" / "d.sock"
@@ -147,8 +186,8 @@ when defined(posix):
         ": the daemon exited under an open, served connection:\n" &
         daemon.output)
     # ...and must still exit once it closes, a period later.
-    connection.close()
-    let closedAt = getMonoTime()
+    let closedAt = closeAndStartClock(connection, daemon,
+      descheduledAfterClose)
     let code = daemon.exitWithin(ExitBudgetMillis)
     let sinceClose = getMonoTime() - closedAt
     let log = daemon.output
@@ -159,7 +198,12 @@ when defined(posix):
     if sinceClose < initDuration(seconds = PeriodSeconds):
       return TrialOutcome(served: false, why: "trial " & $trial &
         ": exited " & $sinceClose.inMilliseconds & " ms after the close, " &
-        "before a whole period")
+        "before a whole period:\n" & log)
+    if "client connection(s) still open" in log:
+      # The stop ended a connection it was serving: the decision was taken
+      # while this trial's connection was open, however late the exit came.
+      return TrialOutcome(served: false, why: "trial " & $trial &
+        ": the idle exit ended a connection that was still open:\n" & log)
     if pathExists(socket) or lockState(lockPathOf(socket)) != lockFree:
       return TrialOutcome(served: false, why: "trial " & $trial &
         ": the idle exit left its socket or lifetime lock behind")
@@ -176,6 +220,26 @@ when defined(posix):
           failures.add(outcome.why)
       checkpoint $failures.len & " of " & $Trials &
         " trials did not serve the queued client"
+      for failure in failures:
+        checkpoint failure
+      check failures.len == 0
+
+    test "a test held off the CPU after its close does not count that " &
+        "delay against the daemon":
+      # The daemon cannot see the close before the test makes it, so a
+      # delay of the test between the close and its clock read is not the
+      # daemon's. Each trial here is held off the CPU from the close until
+      # the daemon has exited; a measurement that starts after the close
+      # then reads a correct daemon as having exited at once.
+      let saved = setClientPolicy()
+      defer: restoreClientPolicy(saved)
+      var failures: seq[string] = @[]
+      for trial in 1 .. DescheduledTrials:
+        let outcome = runTrial(trial, descheduledAfterClose = true)
+        if not outcome.served:
+          failures.add(outcome.why)
+      checkpoint $failures.len & " of " & $DescheduledTrials &
+        " descheduled trials failed"
       for failure in failures:
         checkpoint failure
       check failures.len == 0

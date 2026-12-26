@@ -99,15 +99,21 @@ when defined(posix):
       # And it still answers on that connection.
       let status = client.daemonStatus(timeoutMs = 30_000)
       check status.activeLeases == 0'u32
-      client.close()
+      # The clock is read BEFORE the close: closing wakes the daemon, and on
+      # a loaded host this process may not run again until the daemon has
+      # counted its period and exited, so a clock read after the close
+      # would charge that delay to the daemon (see
+      # `t_idle_exit_queued_connection`, which checks the ordering).
       let closedAt = getMonoTime()
+      client.close()
       let code = daemon.exitWithin(ExitBudgetMillis)
       let sinceClose = getMonoTime() - closedAt
       let log = daemon.output
       checkpoint "daemon output:\n" & log
       check code == 0
-      # The daemon counts the connection out after the client closed it, so
-      # its period cannot have ended before one period after `closedAt`.
+      # The daemon counts the connection out after the client closed it, and
+      # `closedAt` precedes the close, so its period cannot have ended before
+      # one period after `closedAt`.
       check sinceClose >= initDuration(seconds = PeriodSeconds)
       check "idle exit" in log
       check not pathExists(socket)
