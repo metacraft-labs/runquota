@@ -106,22 +106,24 @@ jobs:
       - name: Install Nix
         uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
-      # An installation token lasts an hour; refresh it right before the lane.
-      - name: Refresh authentication before the lane
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
+      - name: Downstream lane (reprobuild, Linux)
+        # An installation token lasts an hour, so this step gets its own, in
+        # the command's environment only; it is revoked when the command ends.
+        # Everything this lane reads is public, so the token covers just the
+        # consumer.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        env:
+          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/reprobuild
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - name: Downstream lane (reprobuild, Linux)
-        shell: bash
-        env:
-          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/reprobuild
-        run: nix shell nixpkgs#just --command just test-downstream reprobuild
+          repositories: |
+            reprobuild
+          run: nix shell nixpkgs#just --command just test-downstream reprobuild
       - name: Upload lane logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -162,21 +164,27 @@ jobs:
       - name: Install Nix
         uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
-      - name: Refresh authentication before the lane
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
+      - name: Downstream lane (codetracer, Linux)
+        # An installation token lasts an hour, so this step gets its own, in
+        # the command's environment only; it is revoked when the command ends.
+        # `repositories` lists the sources of CodeTracer's flake that are read
+        # with the token; an unauthenticated client can read the others.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        env:
+          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - name: Downstream lane (codetracer, Linux)
-        shell: bash
-        env:
-          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
-        run: nix shell nixpkgs#just --command just test-downstream codetracer
+          repositories: |
+            codetracer-native-backend
+            codetracer-native-recorder
+            codetracer-visual-replay
+            lldb-sys.rs
+          run: nix shell nixpkgs#just --command just test-downstream codetracer
       - name: Upload lane logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
