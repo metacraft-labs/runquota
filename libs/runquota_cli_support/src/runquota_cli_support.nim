@@ -3,6 +3,7 @@ import std/[json, monotimes, options, os, osproc, sequtils, strutils, times]
 import runquota_client
 import runquota_client/pressure_text
 import runquota_core
+import runquota_core/standard_streams
 import runquota_core/byte_sizes
 import runquota_exec
 import runquota_process
@@ -899,7 +900,7 @@ proc runStandaloneAcquire(label, statsKey: string;
   # implements rather than a coincidence of which branch was written where.
   let reason = capture.flushStandaloneAtExit(defaultEndpoint())
   if getEnv(StandaloneReportEnv).len > 0:
-    stderr.writeLine(standaloneReport(capture, reason))
+    sayNotice(standaloneReport(capture, reason))
   exitCode
 
 proc clientFailureText(message: string; last: Diagnostic): string =
@@ -1080,16 +1081,16 @@ proc printAcquireExecution(execution: LeaseExecutionResult): int =
     return stoppedBeforeStart("acquire", execution.stoppedBySignal)
   endAcquireForwarding()
   if execution.memoryCapNote.len > 0:
-    stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
+    sayNotice("runquota acquire: " & execution.memoryCapNote)
   stdout.write(execution.process.stdout)
   stderr.write(execution.process.stderr)
   printMemoryCapReport(execution.memoryCapReport)
   for line in execution.leafLines:
-    stderr.writeLine(line)
+    sayNotice(line)
   if execution.process.leafCpuProblem.len > 0:
-    stderr.writeLine("runquota acquire: " & execution.process.leafCpuNote())
+    sayNotice("runquota acquire: " & execution.process.leafCpuNote())
   if execution.daemonLost.len > 0:
-    stderr.writeLine("runquota acquire: " &
+    sayNotice("runquota acquire: " &
       daemonLostAfterCommandNotice(execution.daemonLost))
   if execution.process.exited:
     return execution.process.exitCode
@@ -1143,7 +1144,7 @@ proc runDebugAcquire(args: seq[string]): int =
     of "--mem":
       let given = if i + 1 < args.len: args[i + 1] else: ""
       if not parseByteSize(given, memory):
-        stderr.writeLine("runquota acquire: " & byteSizeRefusal("--mem", given))
+        sayNotice("runquota acquire: " & byteSizeRefusal("--mem", given))
         return 2
       memoryGiven = true
       i += 2
@@ -1164,12 +1165,12 @@ proc runDebugAcquire(args: seq[string]): int =
       i += 1
     of "--stop-grace":
       if i + 1 >= args.len:
-        stderr.writeLine("runquota acquire: --stop-grace needs a number " &
+        sayNotice("runquota acquire: --stop-grace needs a number " &
           "of seconds")
         return 2
       stopGrace = parseStopGrace(args[i + 1])
       if stopGrace < 0:
-        stderr.writeLine("runquota acquire: --stop-grace: '" & args[i + 1] &
+        sayNotice("runquota acquire: --stop-grace: '" & args[i + 1] &
           "' is not a number of seconds (0 to 3600)")
         return 2
       i += 2
@@ -1195,7 +1196,7 @@ proc runDebugAcquire(args: seq[string]): int =
     # is asked of the daemon, so a typo costs no lease and no queue wait.
     let capRefusal = memoryCapEnvRefusal()
     if capRefusal.len > 0:
-      stderr.writeLine("runquota acquire: " & capRefusal)
+      sayNotice("runquota acquire: " & capRefusal)
       return 2
   # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM: a bridge
   # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
@@ -1207,7 +1208,7 @@ proc runDebugAcquire(args: seq[string]): int =
     let jobserver = inheritedJobserver()
     proc acquireInsideBridge(jobserver: InheritedJobserver): int =
       if memoryGiven:
-        stderr.writeLine("runquota acquire: --mem ignored inside a " &
+        sayNotice("runquota acquire: --mem ignored inside a " &
           "jobserver bridge: the bridge's lease holds the memory")
       let slots = max(1, (int(cpu) + 999) div 1000)
       # `acquire` passes its command no width, so it takes no tokens beyond
@@ -1244,12 +1245,12 @@ proc runDebugAcquire(args: seq[string]): int =
     # any failure (`unleasedFallback`).
     let fallback = unleasedFallback("runquota acquire", failure)
     if fallback.message.len > 0:
-      stderr.writeLine(fallback.message)
+      sayNotice(fallback.message)
     elif getEnv(StandaloneReportEnv).len > 0:
       # WHY, AND BEFORE THE COMMAND RUNS: the report at exit says that the
       # run was standalone, but not what the connection attempt hit, and a
       # run that is killed never reaches its exit. Behind the same opt-in.
-      stderr.writeLine("runquota acquire: no daemon reached: " &
+      sayNotice("runquota acquire: no daemon reached: " &
         failureReason(failure))
     if not fallback.run:
       return StrictRefusalExitCode
@@ -1258,7 +1259,7 @@ proc runDebugAcquire(args: seq[string]): int =
   # `acquire` has no --verbose: the attestation is said under strict mode.
   let attestedNotice = client.attestationNotice("runquota acquire")
   if attestedNotice.len > 0 and strictRequested():
-    stderr.writeLine(attestedNotice)
+    sayNotice(attestedNotice)
   var session = client.registerSession("runquota acquire", versionString(),
     project, entryPoint)
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
@@ -1336,7 +1337,7 @@ proc runDebugAcquire(args: seq[string]): int =
         let memoryNotice = subMemory.memoryClampNotice(
           lease.resources.memory.value, $parent.get())
         if memoryNotice.len > 0:
-          stderr.writeLine("runquota acquire: " & memoryNotice)
+          sayNotice("runquota acquire: " & memoryNotice)
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
           when defined(posix):
@@ -1344,7 +1345,7 @@ proc runDebugAcquire(args: seq[string]): int =
               # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: on the
               # implicit token, as a client that saw its FIFO, never asking
               # the host.
-              stderr.writeLine("runquota acquire: " & BridgeLeaseEnvVar &
+              sayNotice("runquota acquire: " & BridgeLeaseEnvVar &
                 "=" & $parent.get() & " cannot hold one slot (" &
                 refusal.msg & "); running on the implicit token")
               session.closeSession()
@@ -1360,7 +1361,7 @@ proc runDebugAcquire(args: seq[string]): int =
             (jobserver.fifo.len > 0 or jobserver.nearer)
         else:
           let toBridge = false
-        stderr.writeLine("runquota acquire: " & parentVar & "=" &
+        sayNotice("runquota acquire: " & parentVar & "=" &
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (if toBridge: "; joining the jobserver bridge"
             else: "; taking a host lease"))
@@ -1393,7 +1394,7 @@ proc runDebugAcquire(args: seq[string]): int =
     elif parent.isSome and not benchmark:
       # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
       # parent's own reservation. Final, before the command runs.
-      stderr.writeLine("runquota acquire: " &
+      sayNotice("runquota acquire: " &
         client.subLeaseUpgradeRefusal(parent.get()))
       session.closeSession()
       return 1
@@ -2115,5 +2116,5 @@ proc runThinApp*(programName: string): int =
     # gets the error as JSON; everyone gets the message on stderr.
     if "--json" in args:
       echo $(%*{"error": error.msg})
-    stderr.writeLine(error.msg)
+    sayNotice(error.msg)
     return 1

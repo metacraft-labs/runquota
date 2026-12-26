@@ -40,6 +40,7 @@ when defined(posix):
 else:
   import std/osproc
 
+import runquota_core/standard_streams
 from runquota_ipc import defaultEndpoint, rendezvousPolicy, attestEndpoint,
   AttestationEnvVar, EndpointAttestResult
 
@@ -98,7 +99,7 @@ proc runEndpoint*(args: seq[string]): int =
     putEnv(AttestationEnvVar, attested.value)
   else:
     delEnv(AttestationEnvVar)
-    stderr.writeLine("runquota endpoint attest: not attesting " &
+    sayNotice("runquota endpoint attest: not attesting " &
       (if endpointPath.len > 0: endpointPath else: "the endpoint") & ": " &
       attested.refusal & "; running the command without an attestation")
   when defined(posix):

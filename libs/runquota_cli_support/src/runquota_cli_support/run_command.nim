@@ -135,6 +135,7 @@ import runquota_daemon/host_config
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_unit
 import runquota_core/memory_cap
+import runquota_core/standard_streams
 import runquota_core/byte_sizes
 
 export launcher_enforcement
@@ -300,7 +301,7 @@ proc acquireTerminationHooks*(stopGraceMillis = -1): TerminationHooks =
 
 proc stoppedBeforeStart*(verb: string; signal: int): int =
   ## Says that `signal` came before the command was started; the exit status.
-  stderr.writeLine("runquota " & verb & ": stopped by signal " & $signal &
+  sayNotice("runquota " & verb & ": stopped by signal " & $signal &
     " before the command started")
   128 + signal
 
@@ -540,7 +541,7 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
     installSignalForwarding()
     let early = pendingTerminationSignal()
     if early != 0:
-      stderr.writeLine("runquota run: stopped by signal " & $early &
+      sayNotice("runquota run: stopped by signal " & $early &
         " before the command started")
       return 128 + int(early)
   try:
@@ -552,7 +553,7 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
     child.close()
     exitCodeOf(completion)
   except CatchableError as error:
-    stderr.writeLine("runquota run: cannot start " & command[0] & ": " &
+    sayNotice("runquota run: cannot start " & command[0] & ": " &
       error.msg)
     127
 
@@ -571,7 +572,7 @@ proc launcherMemoryCapSetting*(): Option[MemoryCapMode] =
   result = enforcementMemoryCapSetting(problem)
   if problem.len > 0 and not hostFileProblemSaid:
     hostFileProblemSaid = true
-    stderr.writeLine("runquota: warning: " & (
+    sayNotice("runquota: warning: " & (
       if " is ignored and the built-in defaults are used: " in problem: problem
       else: "cannot read " & hostConfigPath & " (" & problem & ")") &
       "; the memory cap is at its default (" &
@@ -624,15 +625,14 @@ proc closeSessionAfterCommand*(session: var RunQuotaSession;
     session.closeSession()
     true
   except CatchableError as lost:
-    stderr.writeLine(verb & ": " & daemonLostAfterCommandNotice(lost.msg))
+    sayNotice(verb & ": " & daemonLostAfterCommandNotice(lost.msg))
     false
 
 proc printMemoryCapReport*(report: string) =
   ## The report of a tree that passed its memory cap, on stderr, as the
   ## command ends (empty: nothing to say).
   if report.len > 0:
-    stderr.write(report)
-    flushFile(stderr)
+    sayNoticeText(report)
 
 proc memoryCapFallbackNote(memoryCap: MemoryCapResolution;
                            daemonMinor: uint16): string =
@@ -713,10 +713,10 @@ proc capNotEnforced(why, effect, wayOut: string): bool =
   ## Without it, a warning that `effect` (the width is booked) while the
   ## tree is not held to it, and false: the command runs.
   if strictRequested():
-    stderr.writeLine("runquota run: " & StrictEnvVar & " is set and --cap " &
+    sayNotice("runquota run: " & StrictEnvVar & " is set and --cap " &
       "cannot be enforced: " & why & "; not running the command. " & wayOut)
     return true
-  stderr.writeLine("runquota run: warning: --cap not enforced: " & why &
+  sayNotice("runquota run: warning: --cap not enforced: " & why &
     "; " & effect & ". " & wayOut & " Set " & StrictEnvVar &
     "=1 to refuse instead.")
   false
@@ -777,7 +777,7 @@ when defined(posix):
     if options.verbose and options.expectedMemoryBytes > 0'u64:
       # NOTHING TO SIZE: the bridge's lease already holds the memory its
       # tree uses, and the report is a fixed reporting-only sub-lease.
-      stderr.writeLine("runquota run: --expect-mem not sent: the command " &
+      sayNotice("runquota run: --expect-mem not sent: the command " &
         "joins a jobserver bridge, whose lease already holds the memory " &
         "its tree uses")
     let adapters = registry()
@@ -803,10 +803,10 @@ when defined(posix):
         env.add outcome.env
         if options.verbose:
           for note in outcome.notes:
-            stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
+            sayNotice("runquota run: " & adapters[adapterIndex].name &
               ": " & note)
       if options.verbose:
-        stderr.writeLine("runquota run: width " & $width & ": " &
+        sayNotice("runquota run: width " & $width & ": " &
           command.join(" "))
       commandSpec(command, env = env, stdio = inheritStdio,
         createProcessGroup = false)
@@ -823,11 +823,11 @@ proc runRun*(args: seq[string];
   var options: RunOptions
   var error = ""
   if not parseRunArgs(args, options, error):
-    stderr.writeLine("runquota run: " & error)
+    sayNotice("runquota run: " & error)
     return 2
   let capRefusal = memoryCapEnvRefusal()
   if capRefusal.len > 0:
-    stderr.writeLine("runquota run: " & capRefusal)
+    sayNotice("runquota run: " & capRefusal)
     return 2
   if options.listAdapters:
     echo renderAdapterList()
@@ -871,21 +871,21 @@ proc runRun*(args: seq[string];
     # refuses instead (`unleasedFallback`, shared by every launcher).
     let fallback = unleasedFallback("runquota run", failure)
     if fallback.message.len > 0:
-      stderr.writeLine(fallback.message)
+      sayNotice(fallback.message)
     elif options.verbose:
-      stderr.writeLine("runquota run: no daemon reached (" &
+      sayNotice("runquota run: no daemon reached (" &
         failureReason(failure) & "); running the command unchanged")
     elif options.resourcesAsked():
       # No endpoint at all, the one failure `unleasedFallback` is quiet
       # about, but this caller asked for a limit it does not get.
-      stderr.writeLine("runquota run: no RunQuota daemon at " &
+      sayNotice("runquota run: no RunQuota daemon at " &
         failure.endpoint & "; running the command without a lease. Set " &
         StrictEnvVar & "=1 to refuse instead.")
     if not fallback.run:
       return StrictRefusalExitCode
     if options.cap:
       # No grant, so no width to cap at; never silently.
-      stderr.writeLine("runquota run: --cap not enforced: no daemon " &
+      sayNotice("runquota run: --cap not enforced: no daemon " &
         "answered, so there is no granted width to cap at")
     return runUnleased(options.command, @[StatsKeyEnvVar & "=" & statsKey])
   defer: client.close()
@@ -893,7 +893,7 @@ proc runRun*(args: seq[string];
   # asked to hear how the connection was made (`attestationNotice`).
   let attestedNotice = client.attestationNotice("runquota run")
   if attestedNotice.len > 0 and (options.verbose or strictRequested()):
-    stderr.writeLine(attestedNotice)
+    sayNotice(attestedNotice)
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
@@ -913,14 +913,14 @@ proc runRun*(args: seq[string];
     client.supportsStateDependentPeak()
   proc noteExpectedForHostLease() =
     if options.stateDependentPeak and not sendStateDependent:
-      stderr.writeLine("runquota run: --state-dependent-peak not sent: the " &
+      sayNotice("runquota run: --state-dependent-peak not sent: the " &
         "daemon predates it, and may cap the command from its history")
     if options.expectedMemoryBytes > 0'u64:
       if not sendExpected:
-        stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
+        sayNotice("runquota run: --expect-mem not sent: the daemon " &
           "predates expected-peak hints")
       elif options.verbose:
-        stderr.writeLine("runquota run: expected peak " &
+        sayNotice("runquota run: expected peak " &
           $options.expectedMemoryBytes & " bytes (" &
           formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
   # Build-wait pressure: the queue wait, reported at the grant
@@ -975,14 +975,14 @@ proc runRun*(args: seq[string];
         let memoryNotice = memory.memoryClampNotice(
           lease.resources.memory.value, $parent.get())
         if memoryNotice.len > 0:
-          stderr.writeLine("runquota run: " & memoryNotice)
+          sayNotice("runquota run: " & memoryNotice)
         if options.verbose:
-          stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
+          sayNotice("runquota run: sub-lease " & $lease.id.value &
             " of parent lease " & $parent.get())
           if options.expectedMemoryBytes > 0'u64:
             # NOTHING TO SIZE: a sub-lease draws on memory the parent was
             # already charged, so the request carried no expected peak.
-            stderr.writeLine("runquota run: --expect-mem not sent: the " &
+            sayNotice("runquota run: --expect-mem not sent: the " &
               "lease is a sub-lease of parent lease " & $parent.get() &
               ", whose memory the host already charged")
       except RunQuotaClientError as refusal:
@@ -993,7 +993,7 @@ proc runRun*(args: seq[string];
               # that saw its FIFO would run on its implicit token, so this
               # one does too, at width 1, never asking the host
               # (`bridge_join`, as under a nearer jobserver).
-              stderr.writeLine("runquota run: " & BridgeLeaseEnvVar & "=" &
+              sayNotice("runquota run: " & BridgeLeaseEnvVar & "=" &
                 $parent.get() & " cannot hold one slot (" & refusal.msg &
                 "); running at width 1 on the implicit token")
               session.closeSession()
@@ -1002,7 +1002,7 @@ proc runRun*(args: seq[string];
                 clientVersion, InheritedJobserver(nearer: true))
           # `denied`: the parent can never hold it. Final, at once: a host
           # lease would not make it fit, and waiting would not either.
-          stderr.writeLine("runquota run: no sub-lease of " &
+          sayNotice("runquota run: no sub-lease of " &
             (if parentVar == BridgeLeaseEnvVar: "bridge lease "
               else: "parent lease ") & $parent.get() & ": " &
             describeFailure(refusal.msg, client.lastDiagnostic))
@@ -1010,7 +1010,7 @@ proc runRun*(args: seq[string];
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
         # is nothing to wait behind; a leftover variable must not make the
         # command unrunnable.
-        stderr.writeLine("runquota run: " & parentVar & "=" &
+        sayNotice("runquota run: " & parentVar & "=" &
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (when defined(posix):
             (if jobserver.fifo.len > 0 or jobserver.nearer:
@@ -1026,7 +1026,7 @@ proc runRun*(args: seq[string];
     elif parent.isSome:
       # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
       # parent's own reservation. Final, before the command runs.
-      stderr.writeLine("runquota run: " &
+      sayNotice("runquota run: " &
         client.subLeaseUpgradeRefusal(parent.get()))
       return 1
     # A daemon that negotiates widths is asked once, for the range: it
@@ -1074,12 +1074,12 @@ proc runRun*(args: seq[string];
       except RunQuotaClientError as refusal:
         lastError = describeFailure(refusal.msg, client.lastDiagnostic)
     if not granted:
-      stderr.writeLine("runquota run: no lease at width " &
+      sayNotice("runquota run: no lease at width " &
         $options.minWidth & " or above: " & lastError)
       return 1
     pressure.reportGranted(session)
   except RunQuotaClientError as failure:
-    stderr.writeLine("runquota run: " &
+    sayNotice("runquota run: " &
       describeFailure(failure.msg, client.lastDiagnostic))
     return 1
 
@@ -1100,7 +1100,7 @@ proc runRun*(args: seq[string];
         lease.memoryCap.corroboratedPeakBytes) == dmOverDeclared:
       overDeclared = mismatch
     elif mismatch.len > 0:
-      stderr.writeLine("runquota run: " & mismatch)
+      sayNotice("runquota run: " & mismatch)
   let slots = grantedSlots(lease)
   var command = options.command
   var env = @[WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
@@ -1112,10 +1112,10 @@ proc runRun*(args: seq[string];
     env.add outcome.env
     if options.verbose:
       for note in outcome.notes:
-        stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
+        sayNotice("runquota run: " & adapters[adapterIndex].name &
           ": " & note)
   if options.verbose:
-    stderr.writeLine("runquota run: lease " & $lease.id & " width " &
+    sayNotice("runquota run: lease " & $lease.id & " width " &
       $slots & (if lease.reclaimed: " (reclaimed, nice +" &
         $lease.reclaimedNice() & ")" else: "") &
       (when defined(windows): (if options.cap: " (CPU cap " &
@@ -1135,7 +1135,7 @@ proc runRun*(args: seq[string];
       jobPriorityOn = launcherJobPriorityOn(),
       qosOn = launcherQosOn())
   except RunQuotaClientError as failure:
-    stderr.writeLine("runquota run: " &
+    sayNotice("runquota run: " &
       describeFailure(failure.msg, client.lastDiagnostic))
     return 1
 
@@ -1146,7 +1146,7 @@ proc runRun*(args: seq[string];
     memoryCapFromEnvironment(),
     nested = parentLeaseFromEnvironment().isSome, modeReason = capMode.reason)
   if options.verbose:
-    stderr.writeLine("runquota run: memory cap " &
+    sayNotice("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
           $memoryCap.action & ")" &
@@ -1167,13 +1167,13 @@ proc runRun*(args: seq[string];
   let capFallback = memoryCap.memoryCapFallbackNote(
     client.capabilities.protocolMinor)
   if capFallback.len > 0:
-    stderr.writeLine("runquota run: memory cap falls back to advisory: " &
+    sayNotice("runquota run: memory cap falls back to advisory: " &
       capFallback)
   if strictRequested():
     let refusal = memoryCapRefusal(memoryCap, capFallback, placement,
       cgroupRoot)
     if refusal.len > 0:
-      stderr.writeLine("runquota run: " & StrictEnvVar & " is set and the " &
+      sayNotice("runquota run: " & StrictEnvVar & " is set and the " &
         "memory cap cannot be enforced: " & refusal & "; not running the " &
         "command. Run with " & MemoryCapEnvVar & "=advisory to have it " &
         "measured only, or without " & StrictEnvVar & ".")
@@ -1239,13 +1239,13 @@ proc runRun*(args: seq[string];
       spec.stopGraceMillis = stopGraceMillisFor(options.stopGraceMillis,
         graceProblem)
       if graceProblem.len > 0:
-        stderr.writeLine("runquota run: " & graceProblem)
+        sayNotice("runquota run: " & graceProblem)
       child = launchForwarding(spec)
     except CatchableError as failure:
       lease.finish(outcome = launchFailed())
       lease.release()
       session.closeSession()
-      stderr.writeLine("runquota run: cannot start " & command[0] & ": " &
+      sayNotice("runquota run: cannot start " & command[0] & ": " &
         failure.msg)
       return 127
     when defined(macosx):
@@ -1254,7 +1254,7 @@ proc runRun*(args: seq[string];
       # RUNQUOTA_STRICT. The memory cap is this launcher's own there
       # (`memory_cap`), and one it cannot enforce is said loudly below.
       if options.cap:
-        stderr.writeLine("runquota run: --cap not enforced: " &
+        sayNotice("runquota run: --cap not enforced: " &
           placement.placementNote(child.info) & "; a platform limit: the " &
           "width is booked, the tree is not held to it, and the command " &
           "runs also under " & StrictEnvVar)
@@ -1277,12 +1277,12 @@ proc runRun*(args: seq[string];
           session.closeSession()
           return StrictRefusalExitCode
     if options.verbose:
-      stderr.writeLine("runquota run: " & placement.placementNote(child.info))
+      sayNotice("runquota run: " & placement.placementNote(child.info))
     # A cap that applies but that the platform did not enforce is said as
     # the command starts, never silently (as an unenforceable `--cap` is).
     let capNote = memoryCap.memoryCapNotEnforced(child.info)
     if capNote.len > 0:
-      stderr.writeLine("runquota run: " & capNote)
+      sayNotice("runquota run: " & capNote)
     try:
       lease.markRunning(childProcessId = child.info.processId,
         witnessPath = child.info.witnessPath)
@@ -1308,12 +1308,9 @@ proc runRun*(args: seq[string];
     # leaves running.
     when defined(linux):
       child.stopLeafGuard()
-    try:
-      for line in leafSettleLines("runquota run", settle,
-          child.stopGraceMillis, verbose = options.verbose):
-        stderr.writeLine(line)
-    except IOError:
-      discard
+    for line in leafSettleLines("runquota run", settle,
+        child.stopGraceMillis, verbose = options.verbose):
+      sayNotice(line)
     child.close()
     # The command's verdict, settled before anything that talks to the
     # daemon: a daemon lost at the finish must not change it.
@@ -1339,14 +1336,14 @@ proc runRun*(args: seq[string];
       killed = outcome.kind == lfCapExceeded,
         killBytes = memoryCap.warnFirstKillBytes))
     if completion.onlyWaited():
-      stderr.writeLine("runquota run: " & onlyWaitedLine(statsKey,
+      sayNotice("runquota run: " & onlyWaitedLine(statsKey,
         completion))
       completion = completion.withoutLearnableFigures()
       capBlock = completion.finishMemoryCap(memoryCap)
     elif overDeclared.len > 0:
-      stderr.writeLine("runquota run: " & overDeclared)
+      sayNotice("runquota run: " & overDeclared)
     if completion.leafCpuProblem.len > 0:
-      stderr.writeLine("runquota run: " & completion.leafCpuNote())
+      sayNotice("runquota run: " & completion.leafCpuNote())
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,
@@ -1370,8 +1367,8 @@ proc runRun*(args: seq[string];
         describeFailure(failure.msg, client.lastDiagnostic)
       else: failure.msg
     if ran:
-      stderr.writeLine("runquota run: " & daemonLostAfterCommandNotice(reason))
+      sayNotice("runquota run: " & daemonLostAfterCommandNotice(reason))
     else:
-      stderr.writeLine("runquota run: " & reason)
+      sayNotice("runquota run: " & reason)
       code = 1
   code

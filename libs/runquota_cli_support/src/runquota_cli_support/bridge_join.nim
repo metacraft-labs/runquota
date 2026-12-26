@@ -89,6 +89,7 @@ when defined(posix):
 
 import runquota_client
 import runquota_core
+import runquota_core/standard_streams
 import runquota_exec
 import runquota_process
 when defined(posix):
@@ -216,7 +217,7 @@ when defined(posix):
       if text.len > 0:
         try:
           result = max(0, min(parseInt(text), MaxTokenWaitTestMillis))
-          stderr.writeLine(who & ": test knob " & name & "=" &
+          sayNotice(who & ": test knob " & name & "=" &
             $result & " applied")
         except ValueError:
           discard
@@ -342,7 +343,7 @@ when defined(posix):
         why = "no reporting sub-lease of lease " & $bridgeLease.get() &
           ": " & failure.msg
     if verbose:
-      stderr.writeLine(who & ": running unreported: " & why)
+      sayNotice(who & ": running unreported: " & why)
     client.close()
     connected = false
     false
@@ -372,7 +373,7 @@ when defined(posix):
       # The bridge's FIFO is not this process's jobserver: nothing to open
       # or check.
       if verbose:
-        stderr.writeLine(who & ": inside a jobserver bridge, under a " &
+        sayNotice(who & ": inside a jobserver bridge, under a " &
           "nearer jobserver: running at width 1 on the implicit token")
     elif wanted > 1:
       tokens.fd = openBridgeFifo(jobserver.fifo, why)
@@ -381,7 +382,7 @@ when defined(posix):
       why = "it does not exist"
     defer: tokens.giveTokensBack()
     if why.len > 0:
-      stderr.writeLine(who & ": cannot use the jobserver at " &
+      sayNotice(who & ": cannot use the jobserver at " &
         jobserver.fifo & " (" & why & "); running at width 1")
     elif tokens.fd >= 0:
       var collected = tokens.takeTokens(wanted - 1, tokenWaitMillis(who))
@@ -391,7 +392,7 @@ when defined(posix):
       if collected and tokens.held.len < wanted - 1 and
           askBridgeToGrow(jobserver.fifo):
         if verbose:
-          stderr.writeLine(who & ": asked the jobserver bridge to grow (" &
+          sayNotice(who & ": asked the jobserver bridge to grow (" &
             $(1 + tokens.held.len) & " of " & $wanted & " collected)")
         collected = tokens.takeTokens(wanted - 1, tokenWaitMillis(who, grow = true))
       if not collected:
@@ -400,7 +401,7 @@ when defined(posix):
         return
     result.width = 1 + tokens.held.len
     if verbose and why.len == 0 and not jobserver.nearer:
-      stderr.writeLine(who & ": joined the jobserver at " & jobserver.fifo &
+      sayNotice(who & ": joined the jobserver at " & jobserver.fifo &
         ": width " & $result.width & " (" & $tokens.held.len &
         " tokens and the implicit one" &
         (if explicitWidth: ")" else: "; the command takes its own)"))
@@ -417,18 +418,18 @@ when defined(posix):
       reported = reportUnder(client, connected, session, lease, who,
         clientVersion, label, statsKey, verbose)
     elif verbose:
-      stderr.writeLine(who & ": running unreported: no daemon reached (" &
+      sayNotice(who & ": running unreported: no daemon reached (" &
         failureReason(failure) & ")")
     if reported:
       result.reportedLeaseId = lease.id.value
       if verbose:
-        stderr.writeLine(who & ": reporting as sub-lease " &
+        sayNotice(who & ": reporting as sub-lease " &
           $result.reportedLeaseId & " of the bridge's lease")
 
     proc lost(what: string; error: ref CatchableError) =
       # Losing the daemon only leaves the run unreported; it never changes
       # whether the command runs or what it returns.
-      stderr.writeLine(who & ": the run's report was lost (" & what &
+      sayNotice(who & ": the run's report was lost (" & what &
         "): " & error.msg)
       reported = false
 
@@ -465,7 +466,7 @@ when defined(posix):
           session.closeSession()
         except RunQuotaClientError:
           discard
-      stderr.writeLine(who & ": cannot start " & spec.argv[0] & ": " &
+      sayNotice(who & ": cannot start " & spec.argv[0] & ": " &
         error.msg)
       result.code = 127
       return

@@ -377,6 +377,8 @@ proc close*(client: var RunQuotaClient) =
   client.state = csClosed
 
 when defined(runquotaTestKnobs):
+  import runquota_core/standard_streams
+
   const DaemonMinorTestVar = "RUNQUOTA_TEST_DAEMON_MINOR"
     ## Test-only, and compiled only into a test build (`-d:runquotaTestKnobs`,
     ## which `scripts/run_tests.sh` asks `scripts/build_apps.sh` for): a
@@ -397,10 +399,10 @@ when defined(runquotaTestKnobs):
       let announced = client.capabilities.protocolMinor
       if uint16(minor) < announced:
         client.capabilities.protocolMinor = uint16(minor)
-      stderr.writeLine("runquota: test knob " & DaemonMinorTestVar & "=" &
+      sayNotice("runquota: test knob " & DaemonMinorTestVar & "=" &
         $minor & " applied (the daemon announced minor " & $announced & ")")
     except ValueError:
-      stderr.writeLine("runquota: test knob " & DaemonMinorTestVar & "=" &
+      sayNotice("runquota: test knob " & DaemonMinorTestVar & "=" &
         text & " ignored: not a protocol minor")
 
 proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
