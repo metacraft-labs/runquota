@@ -48,6 +48,7 @@ when defined(posix):
 
   import runquota_ipc
 
+  import bounded_output
   import daemon_binary
   import pinned_cpu_pressure
   import private_daemon_fixture
@@ -170,7 +171,8 @@ when defined(posix):
     ## and `waitForExit` ends it there (SIGKILL, on POSIX), so a daemon that
     ## accepts and never answers fails the start at the bound instead of
     ## hanging the test. An attempt that fails sooner (the CLI's own
-    ## handshake bound) is retried while the daemon runs.
+    ## handshake bound) is retried while the daemon runs. The answer is read
+    ## while the CLI runs, not after it exits (`outputWithin`).
     let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
     var last = "no `runquota status` was answered"
     while true:
@@ -184,13 +186,20 @@ when defined(posix):
       # which is declared below this).
       let status = startProcess(cliPath(), env = scene.env,
         args = ["status", "--json"], options = {poStdErrToStdOut})
-      discard status.waitForExit(left)
+      # READ BEFORE WAITING (`bounded_output`): an answer is about 6 KB, and
+      # where a new pipe holds only 8192 bytes, a CLI whose output nobody
+      # reads can stop in `write` before its answer is out; waiting for its
+      # exit first then waited out the whole budget, read as a daemon that
+      # never answered.
+      var text = ""
+      if status.outputWithin(left, text):
+        discard status.waitForExit(
+          max(1, int((deadline - getMonoTime()).inMilliseconds)))
       if status.running:
-        # Not expected on POSIX, where `waitForExit` kills at its bound.
         status.kill()
         discard status.waitForExit(10_000)
       let code = status.peekExitCode()
-      let text = status.output.strip()
+      text = text.strip()
       status.close()
       if code == 0:
         return ""
