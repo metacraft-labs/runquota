@@ -27,6 +27,7 @@ when defined(posix):
   import daemon_binary
   import user_namespaces
   import daemon_endpoint
+  from runquota_core/child_process import runCapturedProcess
 
   type
     LockState* = enum
@@ -255,11 +256,32 @@ when defined(posix):
   proc cli*(env: StringTableRef; args: openArray[string] = ["status", "--json"]):
       tuple[code: int; output: string] =
     ## The real `runquota` CLI, with the given environment.
-    var process = startProcess(cliPath(), env = env, args = args,
-      options = {poStdErrToStdOut})
-    defer: process.close()
-    let text = process.outputStream.readAll()
-    (process.waitForExit(), text)
+    ##
+    ## A `--json` answer is returned as a reader of it would get it, from
+    ## stdout alone. What the CLI says beside it on stderr is not part of
+    ## the document: a host file the CLI may not trust, for example, is
+    ## ignored with a warning, and with both streams in one text that
+    ## warning would stand before the JSON and break its parsing. The
+    ## warning goes to this test's own stderr instead, so its log keeps it.
+    ##
+    ## Every other call returns both streams, and so does a `--json` call
+    ## with a nonzero status: that is a failure whose message a test may look
+    ## at, or an answer such as "no-runs" that `stats` and `sizing` give
+    ## with a status of its own and with nothing on stderr.
+    if "--json" notin args:
+      var process = startProcess(cliPath(), env = env, args = args,
+        options = {poStdErrToStdOut})
+      defer: process.close()
+      let text = process.outputStream.readAll()
+      return (process.waitForExit(), text)
+    let captured = runCapturedProcess(cliPath(), args, env = env, options = {})
+    if captured.failure.len > 0:
+      raise newException(IOError, "runquota: " & captured.failure)
+    if captured.exitCode != 0:
+      return (captured.exitCode, captured.output & captured.error)
+    if captured.error.len > 0:
+      stderr.write(captured.error)
+    (captured.exitCode, captured.output)
 
   proc startupContext*(daemon: Process; what: string): string =
     ## A failure message that carries the daemon's own words, so a refusal

@@ -23,7 +23,7 @@ when defined(posix):
   import daemon_binary
   import daemon_endpoint
   import pinned_cpu_pressure
-  from private_daemon_fixture import IsolationKeys
+  from private_daemon_fixture import IsolationKeys, cli
   from runquota_core/child_process import runCapturedProcess
 
   proc prerequisite(condition: bool; message = "fixture prerequisite failed") =
@@ -107,13 +107,6 @@ when defined(posix):
     result["RUNQUOTA_ENDPOINT_OWNER_UID"] = $(int64(geteuid()) + 1)
     result["RUNQUOTA_ENDPOINT_GROUP"] = $int64(getegid())
 
-  proc cli(env: StringTableRef; args = @["status", "--json"]):
-      tuple[code: int; output: string] =
-    let captured = runCapturedProcess(cliPath(), args, env = env,
-      options = {})
-    prerequisite captured.failure.len == 0, captured.failure
-    (captured.exitCode, captured.output & captured.error)
-
   suite "explicit private rendezvous":
     test "private daemon and actual client ignore installed host identity, and clean up":
       # THE SUITE IS OFTEN RUN INSIDE A LEASED STEP (`runquota run`), which
@@ -163,11 +156,18 @@ when defined(posix):
       # Keep argv[0]'s named multicall alias (Nix coreutils dispatches by it).
       let printf = findExe("printf", followSymlinks = false)
       prerequisite printf.len > 0, "the normal test shell must supply printf"
-      let executed = cli(env, @["acquire", "--cpu", "100", "--mem", "1048576",
-        "--label", "private-policy-work", "--stats-key", "rq-private-policy",
-        "--", printf, "private-lease-ok\n"])
-      check executed.code == 0
+      # Stdout alone is the command's: on stderr the CLI may say that it
+      # ignores the host's settings file. An inherited lease, which this
+      # daemon does not know, would be named there by its number.
+      let executed = runCapturedProcess(cliPath(),
+        @["acquire", "--cpu", "100", "--mem", "1048576",
+          "--label", "private-policy-work", "--stats-key", "rq-private-policy",
+          "--", printf, "private-lease-ok\n"], env = env, options = {})
+      prerequisite executed.failure.len == 0, executed.failure
+      checkpoint executed.error
+      check executed.exitCode == 0
       check executed.output == "private-lease-ok\n"
+      check "4242" notin executed.error
       let completed = cli(env)
       prerequisite completed.code == 0, completed.output
       let status = parseJson(completed.output)
