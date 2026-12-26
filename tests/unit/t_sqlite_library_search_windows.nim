@@ -33,6 +33,7 @@ when defined(windows):
   import runquota_observation_store
 
   const childFlag = "--open-store-among-decoys"
+  const loadFlag = "--load-decoy"
   const markerVariable = "RUNQUOTA_TEST_DECOY_MARKER"
   const nimCompiler = getCurrentCompilerExe()
 
@@ -47,6 +48,16 @@ when defined(windows):
     closePooledConnections()
     quit(0)
 
+  if paramCount() >= 2 and paramStr(1) == loadFlag:
+    # THE CONTROL'S CHILD: load one library by its full path. A child, because
+    # Windows deletes no file of a library that this process still has loaded.
+    let library = loadLibraryByPath(paramStr(2))
+    let loadError = osLastError()
+    echo "loaded=", not library.isNil
+    if library.isNil:
+      echo "Windows error ", loadError.int32, " ", osErrorMsg(loadError)
+    quit(0)
+
   proc scratchDir(name: string): string =
     result = getTempDir() / ("runquota-sqlite-search-" & name & "-" &
       $getCurrentProcessId() & "-" & $int64(epochTime() * 1000))
@@ -56,8 +67,15 @@ when defined(windows):
   proc build(source, output, kind, work: string): string =
     ## Compiles ``source`` (``--app:lib`` or ``--app:console``); returns ""
     ## on success, the compiler's output otherwise.
+    ##
+    ## A library is linked with `-static`: gcc for Windows links a DLL against
+    ## its runtime's own DLL (`libgcc_s_seh-1.dll`) in the compiler's folder.
+    ## `loadLibraryByPath` looks for dependencies beside the library and in the
+    ## system directory only, so a decoy that needs that DLL never loads.
+    let link = if kind == "lib": "--passL:-static " else: ""
     let (text, code) = execCmdEx(quoteShell(nimCompiler) & " c --hints:off " &
-      "--app:" & kind & " --nimcache:" & quoteShell(work / ("cache-" & kind)) &
+      link & "--app:" & kind & " --nimcache:" & quoteShell(work / ("cache-" &
+          kind)) &
       " -o:" & quoteShell(output) & " " & quoteShell(source))
     if code == 0 and fileExists(output): "" else: text
 
@@ -86,10 +104,15 @@ if marker.len > 0:
       result.del("RUNQUOTA_SQLITE_LIBRARY")
 
   proc runChild(decoys, overrideValue: string;
-                exe = getAppFilename()): (string, int) =
+                exe = getAppFilename(); args: seq[string] = @[]):
+                (string, int) =
+    ## Runs ``exe`` among the decoys, by default to open a store there.
+    let childArgs =
+      if args.len > 0: args
+      else: @[childFlag, decoys / "observations.sqlite"]
     let child = startProcess(exe,
       workingDir = decoys,
-      args = [childFlag, decoys / "observations.sqlite"],
+      args = childArgs,
       env = childEnv(decoys, overrideValue),
       options = {poStdErrToStdOut})
     let output = readToEnd(child.outputStream)
@@ -127,10 +150,12 @@ if marker.len > 0:
         env = childEnv(decoys, ""))
       check code == 0
       check markers(decoys).len == 1
-      # And the DLL, loaded by its full path into this process.
-      putEnv(markerVariable, decoys / "marker")
-      check not loadLibraryByPath(decoys / "sqlite3.dll").isNil
-      delEnv(markerVariable)
+      # And the DLL, loaded by its full path.
+      let (text, loadCode) = runChild(decoys, "",
+        args = @[loadFlag, decoys / "sqlite3.dll"])
+      checkpoint text
+      check loadCode == 0
+      check "loaded=true" in text
       check markers(decoys).len == 2
 
     test "a store opened among the decoys uses the system's SQLite":
