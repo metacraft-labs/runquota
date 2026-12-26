@@ -16,8 +16,8 @@
 ##
 ## HOW A LEAK IS SEEN. The pid of a daemon whose helper raised is exactly
 ## what the caller never learns, so the test does not ask the helper for it:
-## it lists every child process of this test process from `/proc` (any
-## state, a zombie included, matched by parent pid rather than by name,
+## it lists every child of this test process as the kernel names them (any
+## state, a zombie included, by parenthood rather than by name,
 ## because right after `fork` the child still carries this test's name). A
 ## fixed helper has stopped and reaped its daemon before the exception
 ## reaches the test, so the list must be empty. Whatever a regression leaves
@@ -48,6 +48,7 @@ when defined(linux):
 
   from runquota_ipc import endpointDirectoryPermissions
   import daemon_binary
+  from own_processes import nil
   import private_broker_owner
 
   import ../../benchmarks/lib/runquota_overhead_gate as gate
@@ -65,34 +66,33 @@ when defined(linux):
     command: string
 
   proc children(): seq[ChildProcess] =
-    ## Every process whose parent is this test process, from `/proc`.
-    let me = getpid()
-    for kind, path in walkDir("/proc"):
-      let name = path.extractFilename
-      if name.len == 0 or not name.allCharsInSet(Digits):
-        continue
+    ## Every child of this test process, in any state (`own_processes`).
+    let listed = own_processes.childrenOf(getCurrentProcessId())
+    # "Not known" must not pass for "none".
+    doAssert listed.known, "this kernel does not list a process's children " &
+      "(CONFIG_PROC_CHILDREN), which this test needs"
+    for pid in listed.pids:
+      let path = "/proc" / $pid
       var stat = ""
       try:
         stat = readFile(path / "stat")
       except IOError, OSError:
-        continue # exited between the listing and the read
+        # Only this test reaps its children, so one that is listed is there.
+        result.add(ChildProcess(pid: Pid(pid), state: "?", command: "?"))
+        continue
       # `pid (comm) state ppid ...`; `comm` may itself hold spaces and
       # parentheses, so the fields are counted from the LAST ')'.
       let close = stat.rfind(')')
       let open = stat.find('(')
-      if open < 0 or close < open:
-        continue
       let fields = stat[close + 1 .. ^1].splitWhitespace()
-      if fields.len < 2 or fields[1] != $me:
-        continue
       var command = stat[open + 1 ..< close]
       try:
         let cmdline = readFile(path / "cmdline").replace('\0', ' ').strip()
         if cmdline.len > 0: command = cmdline
       except IOError, OSError:
         discard
-      result.add(ChildProcess(pid: Pid(parseInt(name)), state: fields[0],
-        command: command))
+      result.add(ChildProcess(pid: Pid(pid),
+        state: (if fields.len > 0: fields[0] else: "?"), command: command))
 
   proc reap(leaked: seq[ChildProcess]) =
     ## A regression must not leave its daemon running past the case.

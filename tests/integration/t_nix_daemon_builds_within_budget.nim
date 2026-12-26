@@ -95,9 +95,11 @@
 ## daemon's worker for a client ends with it and kills its builds), then the
 ## two daemons. The scratch directory, store included, is removed at the
 ## end, whether the case passed or not. Each case also checks that no lease
-## holder of its private `runquotad` is left running (found by the endpoint
-## in its environment, read-only, `tests/support/process_listing`; nothing
-## is signalled).
+## holder is left running, of those seen below its private nix-daemon while
+## it built (read-only, `tests/support/process_listing`; nothing is
+## signalled). They are looked for every 100 to 250 ms, so a holder that came
+## and went between two looks, or whose hook ended before one, is not among
+## them; a case that saw none at all is red.
 ##
 ## THE TOOLS ARE PREREQUISITES. `nix-daemon`, `nix-build` and `flock` must be
 ## on `PATH`; their absence fails the test rather than skipping it. (macOS
@@ -199,6 +201,8 @@ builtins.genList (i: builtins.derivation {
       storeUri: string
       clientEnv: StringTableRef
       clients: seq[Process] ## Every nix-build this case started.
+      holders: HolderWatch
+        ## The holders seen below this case's nix-daemon while it built.
       recordLeases: bool
         ## Each build writes the daemon's lease and session listings, taken
         ## while it holds its lease, into the ledger (`recordedLeases`).
@@ -347,6 +351,9 @@ builtins.genList (i: builtins.derivation {
 
   proc rqEnv(fixture: NixFixture): StringTableRef =
     privateEnv(fixture.rqSocket)
+
+  proc noteHolders(fixture: var NixFixture) =
+    fixture.holders.noteHoldersBelow(fixture.nixDaemon.processID)
 
   proc statusJson(fixture: NixFixture): JsonNode =
     let (code, text) = cli(fixture.rqEnv)
@@ -552,6 +559,7 @@ builtins.genList (i: builtins.derivation {
       # runner's timeout.
       for _ in 0 ..< 240:
         if not a.running and not b.running: break
+        fixture.noteHolders()
         sleep(250)
       let ra = a.finish(30)
       let rb = b.finish(30)
@@ -605,7 +613,7 @@ builtins.genList (i: builtins.derivation {
         if heldAfter == 0: break
         sleep(250)
       check heldAfter == 0
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "released_when_the_client_is_killed":
       let root = scratchDir("rqnix")
@@ -620,6 +628,7 @@ builtins.genList (i: builtins.derivation {
         sleep(250)
         held = fixture.statusJson()["capacity"]["host"][
           "cpu_granted_milli"].getInt()
+        fixture.noteHolders()
         if held > 0 or not build.running: break
       check held == Cores * 1000
       # The client this test started, by its own Process.
@@ -633,7 +642,7 @@ builtins.genList (i: builtins.derivation {
         if after == 0: break
         sleep(250)
       check after == 0
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "no_daemon_builds_unadmitted":
       let root = scratchDir("rqnix")
@@ -679,6 +688,7 @@ builtins.genList (i: builtins.derivation {
       var seen: seq[SeenLease] = @[]
       for _ in 0 ..< 240:
         fixture.sampleLeases(seen)
+        fixture.noteHolders()
         if not build.running: break
         sleep(250)
       let (code, output) = build.finish(30)
@@ -725,7 +735,7 @@ builtins.genList (i: builtins.derivation {
         if heldAfter == 0: break
         sleep(250)
       check heldAfter == 0
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "steady_remote_accepts_do_not_requeue_local_derivations":
       # A connection's local derivations wait in a contended queue (a
@@ -793,6 +803,7 @@ builtins.genList (i: builtins.derivation {
             if lease["state"].getStr() != "queued" and
                 label notin grantedAt:
               grantedAt[label] = epochTime()
+        fixture.noteHolders()
         sleep(100)
       let (_, output) = build.finish(30)
       var accepts = 0
@@ -810,7 +821,7 @@ builtins.genList (i: builtins.derivation {
           formatFloat(grantedAt.getOrDefault(label, epochTime()) -
             firstSeen[label], ffDecimal, 1), " s"
         check ids.len == 1
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
 
 when not (defined(linux) or defined(macosx)):

@@ -286,9 +286,10 @@
 ##
 ## ISOLATION. A private `runquotad` on a socket in a fresh 0700 scratch
 ## directory. Only the hook and the daemon this test started are signalled,
-## by their `Process`; holders are the hook's children and are only
-## observed (read-only: `/proc` on Linux, `libproc` and `KERN_PROCARGS2` on
-## darwin, `tests/support/process_listing`), never signalled but for the
+## by their `Process`; holders are the hook's children, noted after each of
+## its answers, and are only observed (read-only: `/proc` on Linux, `libproc`
+## and `KERN_PROCARGS2` on darwin, `tests/support/process_listing`; whether
+## one is left is asked of its process group), never signalled but for the
 ## one SIGSTOP of the stopped-holder case. The scratch
 ## directory is removed at the end.
 ##
@@ -683,6 +684,8 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       rqStarted: bool
       hook: HookRun
       hookEnv: StringTableRef ## Exactly what the hook was started with.
+      holders: HolderWatch
+        ## The holders every hook of this fixture has started.
       lockFds: seq[cint]
       findings: seq[string]
         ## What the helpers below found wrong, collected for `finish`, which
@@ -926,6 +929,8 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         if not replyOnly or line.startsWith("# "):
           elapsed = sinceStart()
           notYetAt = wait.notYetAt
+          # After the moment is taken: this is not the hook's time.
+          fixture.holders.noteHolders(fixture.hook.process.processID)
           return (if replyOnly: line[2 .. ^1] else: line)
         continue
       elapsed = sinceStart()
@@ -1279,7 +1284,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       fixture.dropLock(lockFd)
       check fixture.grantedBecomes(0)
       check childrenGone(fixture.hook.process.processID)
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
       # End of the build operation: the hook exits on its own.
       fixture.hook.process.inputStream.close()
       check fixture.hook.process.waitForExit(5000) == 0
@@ -1350,7 +1355,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       check fixture.grantedBecomes(0)
       # Neither holder is left: the queued one stopped with the hook (its
       # watcher's group was killed), the claimed one when the worker let go.
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
       for line in fixture.hook.transcript:
         check holdsNoSecret(line)
 
@@ -1423,7 +1428,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       let (b, _) = fixture.writeDrv("b")
       check fixture.ask(b, willing = true) == "postpone"
       check fixture.queued() == 1
-      let withB = holdersOf(fixture.rqSocket).len
+      let withB = holdersLeft(fixture.holders)
       # The worker kills the hook (as it does when its build operation
       # ends); the hook cannot end its holders itself. B's holder dies with
       # it (the watcher sees the hook's
@@ -1435,14 +1440,15 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       check fixture.granted() == 2000
       var remaining = -1
       for _ in 0 ..< 20:
-        remaining = holdersOf(fixture.rqSocket).len
-        if remaining < withB: break
+        remaining = holdersLeft(fixture.holders)
+        if remaining == 2: break
         sleep(100)
+      check withB > 2
       # A's holder alone: a watcher and its lease holder.
       check remaining == 2
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "a_stopped_queued_holder_is_still_ended_with_its_hook":
       # The requester can stop its own lease holder (same uid). A stopped
@@ -1492,7 +1498,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       check fixture.queuedBecomesZero()
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     when defined(linux):
       proc setDumpable(on: bool) =
@@ -1547,7 +1553,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
           if "given back" in line and "unadmitted" in line: gaveBack = true
         check gaveBack
         setDumpable(true)
-        check noHoldersLeft(fixture.rqSocket)
+        check noHoldersLeft(fixture.holders)
 
       test "a_holder_whose_hook_is_gone_still_gives_the_lease_back":
         # The worker kills the hook at the end of its build operation; a
@@ -1569,7 +1575,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         setDumpable(false)
         check fixture.grantedBecomes(0)
         setDumpable(true)
-        check noHoldersLeft(fixture.rqSocket)
+        check noHoldersLeft(fixture.holders)
 
     template lateClaims(delayMillis, tries: int; killDelay = 0) =
       var fixture: Fixture
@@ -1918,7 +1924,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         if fields.len == 3:
           check fields[1] == $SpecFreeProbes
           check parseInt(fields[2]) <= HolderDecisionBoundMillis
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
   # -------------------------------------------------------------------------
   # The remote-builder chain, with the fake remote builder above.
@@ -2089,7 +2095,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # The local build lets go as usual.
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "nix_bin_dir_names_the_remote_builder_when_set":
       # Nix's own default hook is `$NIX_BIN_DIR/nix` when the daemon's
@@ -3104,7 +3110,7 @@ int main(int argc, char **argv) {
       check fixture.queuedBecomesZero()
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
-      check noHoldersLeft(fixture.rqSocket)
+      check noHoldersLeft(fixture.holders)
 
     test "an_old_hook_that_dies_mid_handoff_passes_nothing":
       # TEST-ONLY KNOB, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER`

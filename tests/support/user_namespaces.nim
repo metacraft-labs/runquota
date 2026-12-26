@@ -180,8 +180,9 @@ proc startedProcessId*(p: Process; budgetMillis = 10_000): int =
   ## where it is started by that name), which the kernel sets from the
   ## executed file's name and lets any process read (mode 0644), even
   ## while `sg` runs set-user-id. The child is found through
-  ## `/proc/<pid>/task/<pid>/children` (kernel `CONFIG_PROC_CHILDREN`), and
-  ## otherwise by the parent pid each `/proc/<pid>/stat` names.
+  ## `/proc/<pid>/task/<pid>/children` (kernel `CONFIG_PROC_CHILDREN`).
+  ## Without that file this waits out its budget and answers `p.processID`:
+  ## no other process of the host is looked at.
   ##
   ## Until `p` shows a comm other than the calling thread's own, it is still
   ## the copy `startProcess` forked, and is waited for: `startProcess` returns
@@ -197,16 +198,6 @@ proc startedProcessId*(p: Process; budgetMillis = 10_000): int =
       for field in readOr("/proc/" & $pid & "/task/" & $pid &
                           "/children").splitWhitespace():
         try: return parseInt(field) except ValueError: discard
-      for kind, entry in walkDir("/proc", relative = true):
-        if kind != pcDir or entry.len == 0 or not entry[0].isDigit: continue
-        let stat = readOr("/proc/" & entry & "/stat")
-        # `pid (comm) state ppid ...`: comm may hold spaces and parentheses,
-        # so the fields are counted from the last `)`.
-        let close = stat.rfind(')')
-        if close < 0: continue
-        let fields = stat[close + 1 .. ^1].splitWhitespace()
-        if fields.len > 1 and fields[1] == $pid:
-          try: return parseInt(entry) except ValueError: discard
       0
     let pid = p.processID
     # The thread's, not the process's: the fork copies the calling thread.
