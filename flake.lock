@@ -2089,17 +2089,17 @@
     "runquota-package-catalog": {
       "flake": false,
       "locked": {
-        "lastModified": 1797517056,
-        "narHash": "sha256-ilS3QbxiJfni6uFsuFTE0PcM/zFnWI8YZM3EzcUo/Bs=",
+        "lastModified": 1797678351,
+        "narHash": "sha256-fBqWRdZ0dOSAMpZ/3kDzdI5uTYInd07p6svJv19sYdg=",
         "owner": "metacraft-labs",
         "repo": "reprobuild-packages",
-        "rev": "18723addd9d2b6a63eb76f3689eda7b4055a3650",
+        "rev": "841891bc1a7aad621d02d7a294cd29a62d6fb1b8",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "reprobuild-packages",
-        "rev": "18723addd9d2b6a63eb76f3689eda7b4055a3650",
+        "rev": "841891bc1a7aad621d02d7a294cd29a62d6fb1b8",
         "type": "github"
       }
     },

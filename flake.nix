@@ -14,7 +14,7 @@
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/18723addd9d2b6a63eb76f3689eda7b4055a3650";
+      url = "github:metacraft-labs/reprobuild-packages/841891bc1a7aad621d02d7a294cd29a62d6fb1b8";
       flake = false;
     };
 

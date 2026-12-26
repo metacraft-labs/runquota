@@ -16,7 +16,7 @@
 # `uses: "sqlite3 >=3"` needs. This revision is still on the catalog's
 # `agents` branch only; when the lock takes another one, take it from `dev`
 # and change this line in the same commit.
-reprobuild-packages=18723addd9d2b6a63eb76f3689eda7b4055a3650
+reprobuild-packages=841891bc1a7aad621d02d7a294cd29a62d6fb1b8
 
 # RunQuota's source-library siblings, cloned at the revisions repro.lock
 # records for them (`deps`). They are bare names on purpose: the repro engine
