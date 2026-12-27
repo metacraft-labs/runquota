@@ -33,7 +33,7 @@ usage:
   runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]
   runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
-  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]
+  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [--stop-grace SECONDS] [-- COMMAND [ARG...]]
   runquota endpoint attest [--fd] -- COMMAND [ARG...]
 ```
 
@@ -263,6 +263,7 @@ runquota acquire --cpu 4000 --mem 2gib -- cargo build --release
 | `--machine ID` | `local` | Which configured machine to draw from. |
 | `--stats-key KEY` | none | Keys the [estimate](/getting_started/concepts#estimate) lookup and the recorded row. Without `--mem`, a lease from the host is sized by the estimate alone when there is one. |
 | `--benchmark` | off | Marks the lease as a benchmark and waits for a grant rather than giving up if queued. |
+| `--stop-grace SECONDS` | `RUNQUOTA_STOP_GRACE`, else 5 | **Linux:** how long the COMMAND may take to end once `acquire` is stopped (SIGTERM or SIGHUP, not Ctrl-C) or killed, before its cgroup is ended with everything still in it: 0 to 3600 seconds, whole or decimal. Only for a COMMAND in a cgroup of its own outside the caller's unit, with [placement](#priority-below-admission) on; elsewhere it has no effect (see *Stopping `acquire`* below). A bad value exits 2; a `RUNQUOTA_STOP_GRACE` that is not one is reported, and 5 applies. |
 | `-- COMMAND [ARG...]` | none | Everything after `--` is the command. |
 
 Started inside another lease or a jobserver bridge, `acquire` takes its share
@@ -278,11 +279,24 @@ bad flag returns **2**.
 **Stopping `acquire` stops your command.** SIGTERM and SIGHUP are passed on to
 the command, and SIGINT (Ctrl-C) to the command's process group. `acquire`
 then waits for the command to end, gives the lease back and exits with the
-command's status. It sets no time limit: a command that ignores the signal runs
-on under its lease. SIGTERM and SIGHUP go to the command alone: processes that
-it leaves behind run on, and the lease no longer covers them. A signal that
-`acquire` was started with ignored, as under `nohup`, stays ignored. A signal
-that arrives while the request still waits ends `acquire`, and nothing is run.
+command's status. SIGTERM and SIGHUP go to the command alone.
+
+**On Linux, a command in a cgroup of its own has a time limit.** That needs
+[placement](#priority-below-admission) on, a cgroup outside the caller's own
+unit, and a kernel with `cgroup.kill` or `cgroup.freeze`. A SIGTERM or SIGHUP
+then starts the stop grace (`--stop-grace`, else `RUNQUOTA_STOP_GRACE`, else 5
+seconds). What still runs in that cgroup when it is over, the command and
+anything it left behind, is ended with the cgroup, and `acquire` says so on
+stderr. Everywhere else
+there is no time limit: after Ctrl-C, on other systems, for a command in a
+shared cgroup or inside the caller's unit, inside another lease's tree, joined
+to a jobserver bridge, or with no daemon, a command that ignores the signal
+runs on under its lease, and processes it leaves behind run on, no longer
+covered by the lease.
+
+A signal that `acquire` was started with ignored, as under `nohup`, stays
+ignored, and starts no stop grace. A signal that arrives while the request
+still waits ends `acquire`, and nothing is run.
 
 An `acquire` that joined a `runquota jobserver` leaves its command in its own
 process group. A terminal's Ctrl-C then reaches both, so `acquire` does not
@@ -290,7 +304,8 @@ send it a second time; SIGTERM and SIGHUP are passed on as above.
 
 SIGKILL cannot be passed on, and SIGQUIT (Ctrl-\) is not. The command then runs
 on without `acquire`, and the daemon holds its lease until the command has
-ended.
+ended. On Linux, a command in a cgroup of its own is ended with its cgroup once
+the stop grace has passed after `acquire` is gone.
 
 **A daemon lost while the command runs does not change its result.** If the
 daemon stops after your command has started, the command runs to its end,
@@ -342,7 +357,7 @@ runquota run --adapter list
 | `--entry-point E` | `RUNQUOTA_ENTRY_POINT` | The entry point the run is (`build`, `test`, a CI job name), recorded with it as `--project` is. |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--lane NAME` | none | Run the step in [session group](/getting_started/concepts#session-group) `NAME`, its lane, in place of a `RUNQUOTA_SESSION` it inherited, and give the command `RUNQUOTA_SESSION=NAME`, so the RunQuota clients it starts join the same lane. The group's priority is set as for any group: from `RUNQUOTA_SESSION_PRIORITY` when this step creates it, and with [`runquota session set NAME --priority`](#runquota-session-set) at any time. Use it for a step started as its own service unit (`systemd-run --user`), which inherits none of its launcher's environment and would otherwise land in your `interactive` group. A name that is not a valid group name (empty, over 128 bytes, or with control characters) exits 2 before the command starts. |
-| `--stop-grace SECONDS` | `RUNQUOTA_STOP_GRACE`, else 5 | How long a stopped step may take to end: 0 to 3600 seconds, whole or decimal. A bad value exits 2; a `RUNQUOTA_STOP_GRACE` that is not one is reported, and 5 applies. On Linux, a step in a cgroup of its own that is still running after the stop grace is ended with its cgroup. |
+| `--stop-grace SECONDS` | `RUNQUOTA_STOP_GRACE`, else 5 | **Linux:** how long the step may take to end once `run` is stopped (SIGTERM, or SIGHUP unless `run` was started under `nohup`; not Ctrl-C) or killed, before its cgroup is ended with everything still in it: 0 to 3600 seconds, whole or decimal. Only for a step in a cgroup of its own outside the caller's unit, with [placement](#priority-below-admission) on; elsewhere it has no effect: on other systems, inside another lease's tree, joined to a jobserver bridge, or with no daemon. A bad value exits 2; a `RUNQUOTA_STOP_GRACE` that is not one is reported, and 5 applies. |
 | `--label TEXT` | `run <program>` | Names this one run (a job id, a ticket) on its lease, where `runquota leases` shows it. It is **never part of the stats key**: runs with different labels and one `--stats-key` are recorded and learned as one command, so put a run's id here, not into the key. Letters, digits and `. _ : / @ -`, 1 to 80 bytes; anything else exits 2 before anything starts. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
 | `--cap` | off | Hold the command's whole process tree to the granted width. **Linux:** a cgroup of its own whose `cpu.max` is the grant, when [placement](#priority-below-admission) is on. **Windows:** a Job Object whose CPU-rate control is capped at the granted width, so however many threads or processes the command spawns it cannot use more CPU than the lease bought. Where neither can be done (Linux with placement off or unavailable, inside another lease's tree, or inside a `runquota jobserver` bridge's tree) the command still runs, uncapped, and `run` warns `--cap not enforced: <why>` on stderr. **With `RUNQUOTA_STRICT` set** that is a refusal instead: `run` exits 1 before the command starts, gives the lease back, and names the way out. In a systemd unit that is `-p Delegate=yes` together with `RUNQUOTA_CGROUP_ROOT` set to your user manager's `runquota.slice` (the line prints the path), since a default placement never takes the caller's own limited unit. **macOS** has no hard CPU cap for a process tree: there `--cap` is a stated platform limit, said on stderr, and the command runs, also under `RUNQUOTA_STRICT`. |

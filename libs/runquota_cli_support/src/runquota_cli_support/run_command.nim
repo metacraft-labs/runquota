@@ -199,11 +199,11 @@ type
       ## does not name; its lease gets no learned memory cap (STATE-DEPENDENT
       ## PEAK above).
     lane*: string
+      ## `--lane NAME`: the session group this step runs in, or "" to keep
+      ## the inherited `RUNQUOTA_SESSION` (LANE above).
     stopGraceMillis*: int
       ## `--stop-grace SECONDS` (or `RUNQUOTA_STOP_GRACE`), in milliseconds;
       ## -1 until given, and then the default (`DefaultStopGraceMillis`).
-      ## `--lane NAME`: the session group this step runs in, or "" to keep
-      ## the inherited `RUNQUOTA_SESSION` (LANE above).
     label*: string
       ## `--label TEXT`: this run's name on its lease, or "" for the default
       ## `run <program>` (LABEL above). Never part of the stats key.
