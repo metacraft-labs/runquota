@@ -95,7 +95,10 @@ when defined(linux):
     discard close(f)
     true
 
-  proc killFrozenProcsRaw*(fd: cint): bool
+  # Declared ahead for `killOwnLeaf`, defined with the raw helpers below. A
+  # forward declaration carries only the effects written on it: without
+  # them, no caller of `killOwnLeaf` would be GC-safe.
+  proc killFrozenProcsRaw*(fd: cint): bool {.gcsafe, raises: [].}
 
   proc killOwnLeaf*(fd: cint; inode: uint64; problem: var string): bool =
     ## SIGKILL every process in the leaf `fd` names, through its
@@ -168,7 +171,7 @@ when defined(linux):
     var remaining: Timespec
     discard nanosleep(request, remaining)
 
-  proc killFrozenProcsRaw*(fd: cint): bool =
+  proc killFrozenProcsRaw*(fd: cint): bool {.gcsafe, raises: [].} =
     ## THE FALLBACK where the kernel has no `cgroup.kill` (before 5.14):
     ## freeze the leaf, SIGKILL exactly the pids its OWN `cgroup.procs`
     ## lists while it is frozen (no member can fork or leave meanwhile),
