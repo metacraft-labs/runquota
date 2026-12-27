@@ -30,6 +30,11 @@
     ioPressureHigh = "70";
     ioPressureLow = "20";
     ioHeavyRate = "128MiB/s";
+    memoryPressureHigh = "45";
+    memoryPressureLow = "12.5";
+    memoryPressureMinHold = "20s";
+    memoryPressureMaxHold = "4m";
+    memoryPressureOpenStep = "5s";
     loadLimit = "3";
     oversubscription = "0.125";
   };

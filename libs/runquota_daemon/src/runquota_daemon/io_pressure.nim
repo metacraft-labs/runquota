@@ -43,7 +43,8 @@
 ## average over it.
 ##
 ## A FILE OVERRIDE (``runquotad --io-pressure-file``) is read as PSI text on
-## every platform, its ``full`` line, which is how tests hold the signal.
+## every platform, its ``some`` line (``LinuxIoPressureLine``, as for the
+## kernel's file), which is how tests hold the signal.
 ##
 ## THE GATE is ``cpu_pressure``'s ``CpuPressureGate`` with its own
 ## thresholds (``admission.io-pressure-high`` / ``-low``): the same

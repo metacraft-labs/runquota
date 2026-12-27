@@ -72,6 +72,26 @@ proc printAdmissionCounters(statusJson: string) =
   echo "total_rejected: " & $parsed["total_rejected"]
   echo "total_wait_micros: " & $parsed["total_wait_micros"]
 
+proc memoryPressureGateLine(statusJson: string): string =
+  ## The `memory_pressure_gate:` line of the memory-pressure gate, from the
+  ## `status` inspection JSON's `memory_pressure_gate` member: "" when the
+  ## daemon does not measure it (`null`) or predates it (no member),
+  ## `memory_pressure_gate: unavailable` when the signal cannot be read, else
+  ## the gate's state, the figure and the thresholds.
+  let parsed = parseJson(statusJson)
+  if parsed.kind != JObject:
+    return ""
+  let gate = parsed{"memory_pressure_gate"}
+  if gate.isNil or gate.kind != JObject:
+    return ""
+  if not gate{"available"}.getBool():
+    return "memory_pressure_gate: unavailable"
+  "memory_pressure_gate: " &
+    (if gate{"closed"}.getBool(): "closed" else: "open") &
+    " (full " & $gate{"full_avg10"}.getFloat() & "%, closes above " &
+    $gate{"high"}.getFloat() & "%, opens below " & $gate{"low"}.getFloat() &
+    "%)"
+
 proc printSessionGroups(statusJson: string) =
   ## One line per session group, from the `status` inspection JSON.
   let parsed = parseJson(statusJson)
@@ -348,6 +368,17 @@ proc printStatus(json: bool): int =
       echo "memory_pressure: " & client.inspectionJson("pressure")
     except CatchableError:
       discard
+    # THE MEMORY-PRESSURE GATE (Linux PSI), when the daemon measures it:
+    # after the line above, which readers take as the first one with this
+    # label.
+    if statusJson.len > 0:
+      try:
+        let line = memoryPressureGateLine(statusJson)
+        if line.len > 0:
+          echo line
+      except JsonParsingError, ValueError:
+        stderr.writeLine("runquota status: could not read the memory " &
+          "pressure gate: " & getCurrentExceptionMsg())
     for line in enforcement.renderLines():
       echo line
     if placementOn:

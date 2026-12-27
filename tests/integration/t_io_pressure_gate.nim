@@ -31,6 +31,9 @@
 ## 5. INSPECTION: `status --json` carries `io_pressure` (source, reading,
 ##    thresholds, gate state, held requests), and `leases --json` each
 ##    lease's effective `io_class` and `io_class_learned`.
+## 6. THE OVERRIDE FILE IS READ FOR ITS `some` LINE: case 1 writes 80 on
+##    `some` and 10 on `full`. Mutation: reading the override's `full` line
+##    leaves the gate open.
 ##
 ## NO MOCKS: the built `runquotad`, a real socket, the real client library.
 ## The one substitution is the pressure signals, which the daemon reads
@@ -128,7 +131,10 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession("io-gate", "1")
-      writePsi(root / "io-pressure", 80.0, 80.0)
+      # The override is read for its `some` line: above high there, below
+      # low on `full`. Mutation: a daemon reading the override's `full`
+      # line keeps the gate open and grants the io-heavy request at once.
+      writePsi(root / "io-pressure", 80.0, 10.0)
       settle()
 
       # 1: io-heavy and exclusive-io wait; a normal request is granted.

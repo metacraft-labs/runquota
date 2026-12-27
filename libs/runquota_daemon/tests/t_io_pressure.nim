@@ -105,9 +105,12 @@ suite "the I/O gate uses the shared hysteresis":
 
 suite "the reader":
 
-  test "an override file is read as PSI text on every platform":
+  test "an override file is read as PSI text on every platform, its some line":
+    # The two lines differ, so the override is shown to be read for its
+    # `some` line, as the kernel's file is. Mutation: an override read for
+    # its `full` line reads 12.25 and fails.
     let (file, path) = createTempFile("rq-io-psi", ".txt")
-    file.write(psiText(77.5, 77.5))
+    file.write(psiText(77.5, 12.25))
     file.close()
     defer: removeFile(path)
     var reader = initIoPressureReader(path)

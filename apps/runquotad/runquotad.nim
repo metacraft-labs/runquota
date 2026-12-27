@@ -175,7 +175,7 @@ when isMainModule:
   var config = defaultDaemonConfig(defaultEndpoint())
   config.exitWithParentPid = exitWithParentPid
   config.socketActivation = socketActivation
-  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes SIZE] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes SIZE] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
+  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes SIZE] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes SIZE] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--memory-psi-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
   var measurementSwitches: seq[string]
   var i = 0
   while i < args.len:
@@ -279,13 +279,25 @@ when isMainModule:
       i += 2
     of "--io-pressure-file":
       # The I/O pressure signal behind the I/O admission gate, read as a
-      # file in `/proc/pressure/io`'s format (its `full` line). The default
+      # file in `/proc/pressure/io`'s format (its `some` line). The default
       # path means the platform's own signal (Linux PSI, the macOS IOKit
       # busy share, Windows `% Idle Time`); another path is for tests.
       if i + 1 >= args.len or args[i + 1].len == 0:
         echo "runquotad: --io-pressure-file needs a path\n" & usage
         quit 2
       config.ioPressureFile = args[i + 1]
+      i += 2
+    of "--memory-psi-file":
+      # The memory pressure signal behind the memory-pressure admission gate
+      # (the `memory-pressure` measurement, Linux only), read as a file in
+      # `/proc/pressure/memory`'s format (its `full` line). The default is
+      # that file; another path is for tests. Not `--memory-pressure-file`,
+      # which names the memory-pressure LEVEL file of
+      # `--memory-pressure-source deterministic-file`.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --memory-psi-file needs a path\n" & usage
+        quit 2
+      config.memoryPsiFile = args[i + 1]
       i += 2
     of "--host-cpu-busy-file":
       # The host's busy CPU share predictive admission takes background

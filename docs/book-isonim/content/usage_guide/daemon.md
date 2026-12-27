@@ -319,6 +319,48 @@ A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.
 
+A third gate watches memory stalls, on Linux. A host can have plenty of
+memory free and still stall on it (reclaim, thrashing, swap), and new work
+only adds to that. The memory-pressure gate reads the *full* `avg10` of
+`/proc/pressure/memory`: the share of time in which every task was stalled
+on memory at once. It closes as soon as that rises above
+`memory-pressure-high` (default 40), also moments after it opened, and
+opens when it falls below `memory-pressure-low` (default 15), but only once
+it has been closed for `memory-pressure-min-hold` (default 30 s). While it
+is closed, no new top-level request is granted, whatever its size and
+whether or not its class holds a reservation (`waiting on memory pressure
+(full 80% > 40%)`); a sub-lease of a running lease is never held, and
+releases go on. The queue keeps its order: once the gate has been closed
+for `memory-pressure-max-hold` (default 300 s), the oldest waiting request
+is granted if everything else admits it (`waiting on memory pressure (next
+request in NNs)` until then), one per such window. A request that host
+memory or a queued benchmark passes over is not the oldest for this: it
+could not be granted, and the next one would wait behind it. For
+`memory-pressure-min-hold` after it opens, it grants one new request per
+`memory-pressure-open-step` (default 10 s), since the effect of new work
+shows only seconds later (`waiting on memory pressure (opened NNs ago: one
+grant per 10s)`). The starvation bound is unchanged beside it. Reading the
+signal is the `memory-pressure` measurement, off by default: start the
+daemon with `--measurement memory-pressure=on`; on macOS and Windows the
+daemon refuses it (their memory signals are not PSI). Where the file is
+absent or unreadable (an older kernel, PSI off at boot, a container that
+hides it) the gate holds nothing and says so once in the log.
+`runquota status` prints a `memory_pressure_gate:` line for it (`open`,
+`closed` or `unavailable`) after the host memory line, and `runquota
+status --json` a `memory_pressure_gate` member: `available`, `full_avg10`,
+`closed`, `since_unix_millis`, `high`, `low`, or `null` when it is not
+measured. `memory-pressure-high` must be at least 10 above
+`memory-pressure-low`.
+
+```toml
+[admission]
+memory-pressure-high = "40"
+memory-pressure-low = "15"
+memory-pressure-min-hold = "30s"
+memory-pressure-max-hold = "300s"
+memory-pressure-open-step = "10s"
+```
+
 A client that knows its own plan better than the curve does can say so. A
 resizable lease's holder may declare the width it plans to use, phase by
 phase, and that plan replaces the learned curve for the rest of its run (a
@@ -839,6 +881,7 @@ Memory pressure:
 | `--memory-pressure-file PATH` | — | The file `deterministic-file` reads. |
 | `--memory-pressure-required` | off | Treat an unavailable reading as a refusal rather than a shrug. |
 | `--memory-pressure-heavy-bytes SIZE` | 512 MiB | The threshold a request counts as heavy at: only a heavy request is checked against host memory, and only a heavy request reads it. |
+| `--memory-psi-file PATH` | `/proc/pressure/memory` | Where the memory-pressure gate reads Linux PSI (its `full` line), with the `memory-pressure` measurement on. Another path is for tests. |
 
 CPU pressure:
 

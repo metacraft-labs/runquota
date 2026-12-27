@@ -121,6 +121,10 @@ let
   # `DefaultIoPressureHighPct` / `DefaultIoPressureLowPct`, likewise.
   defaultIoPressureHigh = "60";
   defaultIoPressureLow = "30";
+  # `DefaultMemoryPressureHighPct` / `DefaultMemoryPressureLowPct`, likewise;
+  # the reader wants high at least `MinMemoryPressureGapPct` (10) above low.
+  defaultMemoryPressureHigh = "40";
+  defaultMemoryPressureLow = "15";
 
   # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
   # filled in the same way before `warning` and `critical` are compared.
@@ -303,6 +307,32 @@ in
         ioHeavyRate = nullable byteRate ''
           `[admission] io-heavy-rate`: the learned I/O rate above which a
           command is learned io-heavy, such as `"64MiB/s"`.
+        '';
+        memoryPressureHigh = nullable percent ''
+          `[admission] memory-pressure-high`: the memory pressure (Linux PSI
+          memory `full` avg10), a percentage, above which the memory-pressure
+          gate closes at once and no new top-level request is granted. Read
+          only with the daemon's `memory-pressure` measurement on. At least
+          10 above `memoryPressureLow`. Unset: `"40"`.
+        '';
+        memoryPressureLow = nullable percent ''
+          `[admission] memory-pressure-low`: the memory pressure below which
+          the gate opens again, once closed for `memoryPressureMinHold`.
+          Unset: `"15"`.
+        '';
+        memoryPressureMinHold = nullable positiveDuration ''
+          `[admission] memory-pressure-min-hold`: the smallest time the gate
+          stays closed, and how long after it opens grants are spaced by
+          `memoryPressureOpenStep`. Unset: `"30s"`.
+        '';
+        memoryPressureMaxHold = nullable positiveDuration ''
+          `[admission] memory-pressure-max-hold`: closed this long, the
+          oldest waiting request may be granted, one per such window.
+          Unset: `"300s"`.
+        '';
+        memoryPressureOpenStep = nullable positiveDuration ''
+          `[admission] memory-pressure-open-step`: after the gate opens, at
+          most one new top-level grant per this. Unset: `"10s"`.
         '';
         loadLimit = nullable loadLimit ''
           `[admission] load-limit`: the host-load ceiling, a multiple of the
@@ -493,6 +523,16 @@ in
           cfg.admission.ioPressureHigh;
       ioLow =
         if cfg.admission.ioPressureLow == null then defaultIoPressureLow else cfg.admission.ioPressureLow;
+      memoryHigh =
+        if cfg.admission.memoryPressureHigh == null then
+          defaultMemoryPressureHigh
+        else
+          cfg.admission.memoryPressureHigh;
+      memoryLow =
+        if cfg.admission.memoryPressureLow == null then
+          defaultMemoryPressureLow
+        else
+          cfg.admission.memoryPressureLow;
       warning = if cfg.memory.warning == null then defaultMemoryWarning else cfg.memory.warning;
       critical = if cfg.memory.critical == null then defaultMemoryCritical else cfg.memory.critical;
       # The percent type admits only what is also a JSON number.
@@ -515,6 +555,9 @@ in
     ++
       lib.optional (number ioLow > number ioHigh)
         "hostConfig.admission: ioPressureLow (${ioLow}) is above ioPressureHigh (${ioHigh}); an unset one is the daemon's default"
+    ++
+      lib.optional (number memoryHigh - number memoryLow < 10)
+        "hostConfig.admission: memoryPressureHigh (${memoryHigh}) is less than 10 above memoryPressureLow (${memoryLow}); an unset one is the daemon's default"
     ++
       lib.optional (number warning > number critical)
         "hostConfig.memory: warning (${warning}) is above critical (${critical}); an unset one is the daemon's default"
@@ -558,6 +601,11 @@ in
         ++ entry "io-pressure-high" cfg.admission.ioPressureHigh quoted
         ++ entry "io-pressure-low" cfg.admission.ioPressureLow quoted
         ++ entry "io-heavy-rate" cfg.admission.ioHeavyRate quoted
+        ++ entry "memory-pressure-high" cfg.admission.memoryPressureHigh quoted
+        ++ entry "memory-pressure-low" cfg.admission.memoryPressureLow quoted
+        ++ entry "memory-pressure-min-hold" cfg.admission.memoryPressureMinHold quoted
+        ++ entry "memory-pressure-max-hold" cfg.admission.memoryPressureMaxHold quoted
+        ++ entry "memory-pressure-open-step" cfg.admission.memoryPressureOpenStep quoted
         ++ entry "load-limit" cfg.admission.loadLimit quoted
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )

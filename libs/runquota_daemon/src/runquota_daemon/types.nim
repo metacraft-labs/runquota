@@ -15,6 +15,7 @@ import ./capacity_metrics
 import ./admission_counters
 import ./cpu_pressure
 import ./io_pressure
+import ./memory_pressure
 import ./host_load
 import ./peer_namespaces
 import ./vm_records
@@ -27,6 +28,7 @@ export cpu_shape
 export vm_records
 export cpu_pressure
 export io_pressure
+export memory_pressure
 export host_load
 export capacity_metrics
 export admission_counters
@@ -371,6 +373,27 @@ type
     ioPressureOn*: bool
       ## Whether the `io-pressure` measurement is on. Off, the I/O signal
       ## is never read and the I/O gate holds nothing.
+    memoryPressureOn*: bool
+      ## Whether the `memory-pressure` measurement is on (Linux only). Off,
+      ## the memory PSI is never read and the memory-pressure gate holds
+      ## nothing.
+    memoryPsiFile*: string
+      ## Where the memory pressure signal is read (`--memory-psi-file`,
+      ## read as PSI text, its `full` line; default `/proc/pressure/memory`).
+    memoryPressureHighPct*: float64
+    memoryPressureLowPct*: float64
+      ## `admission.memory-pressure-high` / `memory-pressure-low` (defaults
+      ## 40 and 15): the memory-pressure gate closes above the first and
+      ## opens below the second (`memory_pressure`).
+    memoryPressureMinHoldMillis*: int64
+      ## `admission.memory-pressure-min-hold` (default 30 s): the smallest
+      ## closed time, and the opening window's length.
+    memoryPressureMaxHoldMillis*: int64
+      ## `admission.memory-pressure-max-hold` (default 300 s): closed this
+      ## long, the oldest waiting request may be granted, one per window.
+    memoryPressureOpenStepMillis*: int64
+      ## `admission.memory-pressure-open-step` (default 10 s): in the
+      ## opening window, at most one new top-level grant per this.
     fleetShipOn*: bool
       ## Whether the `fleet-ship` measurement is on (default on). It keeps
       ## the ship journal only where `fleetConfigured` is true as well.
@@ -1347,6 +1370,10 @@ type
     ioPressureReader*: IoPressureReader
       ## What reads the I/O signal (it keeps state between reads on macOS
       ## and Windows, whose figures are rates).
+    memoryPressure*: MemoryPressureGate
+      ## The memory-pressure gate: Linux PSI memory `full` avg10, with its
+      ## smallest closed time, opening window and max hold. It holds new
+      ## top-level requests, never sub-leases of running leases.
     hostLoad*: HostLoadCeiling
       ## The host-load ceiling over every host grant: the last reading of
       ## the one-minute load, and whether the last pass applied it.
@@ -1381,6 +1408,22 @@ type
       ## Held by the CPU gate.
     ioGateHeldIds*: HashSet[uint64]
       ## Held by the I/O gate in the last pass (a request can be in both).
+    memoryGateHeldIds*: Table[uint64, MemoryGateHold]
+      ## Held by the memory-pressure gate in the last pass (the reserved and
+      ## the ordinary pass), with how, so the queue diagnostic gives its
+      ## wait line. Such a request reaches neither the CPU nor the I/O
+      ## gate in that pass.
+    memoryGateOldestId*: uint64
+      ## The oldest waiting top-level request at the start of the last pass
+      ## (0: none): the one the memory-pressure gate's max hold may let
+      ## through.
+    memoryGatePassedOver*: HashSet[uint64]
+      ## Requests the last pass passed over for the benchmark gate or host
+      ## memory (its pressure level before the memory-pressure gate, or the
+      ## host-memory fit after it). The next pass does not choose one of
+      ## them as the oldest, so a request that cannot be granted for a
+      ## reason no grant cures cannot keep the max hold from letting the
+      ## next one through.
     backfillHeldId*: uint64
       ## THE HELD REQUEST of `starvation` (0: none): the first starved
       ## request the last admission pass could not grant. Requests behind

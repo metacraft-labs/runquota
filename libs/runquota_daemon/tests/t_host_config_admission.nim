@@ -121,6 +121,61 @@ suite "the [admission] table":
                 "admission.io-heavy-rate"]:
       check $parseHostConfigKey(key) == key
 
+  test "the memory-pressure gate's keys: thresholds with a gap, and times":
+    # Mutations: accepting a high less than 10 above low (an order
+    # check alone accepts 24 over 15); accepting a zero or unitless time;
+    # `config set` not knowing a key.
+    let host = parsed("[admission]\n" &
+      "memory-pressure-high = \"50\"\n" &
+      "memory-pressure-low = \"20.5\"\n" &
+      "memory-pressure-min-hold = \"45s\"\n" &
+      "memory-pressure-max-hold = \"10m\"\n" &
+      "memory-pressure-open-step = \"2500ms\"\n")
+    check host.memoryPressureHighPct == some(50.0)
+    check host.memoryPressureLowPct == some(20.5)
+    check host.memoryPressureMinHoldMillis == some(45_000'i64)
+    check host.memoryPressureMaxHoldMillis == some(600_000'i64)
+    check host.memoryPressureOpenStepMillis == some(2_500'i64)
+    let absent = parsed("[admission]\n")
+    check absent.memoryPressureHighPct.isNone
+    check absent.memoryPressureLowPct.isNone
+    check absent.memoryPressureMinHoldMillis.isNone
+    check absent.memoryPressureMaxHoldMillis.isNone
+    check absent.memoryPressureOpenStepMillis.isNone
+    let refused = [
+      ("[admission]\nmemory-pressure-high = \"101\"\n",
+        "memory-pressure-high must be a percentage"),
+      ("[admission]\nmemory-pressure-low = \"-1\"\n",
+        "memory-pressure-low must be a percentage"),
+      # Less than 10 above the other, once the default fills it: 24 over
+      # the default low (15), and the default high (40) over 31.
+      ("[admission]\nmemory-pressure-high = \"24\"\n",
+        "memory-pressure-high (24.0) is less than 10.0 above " &
+        "memory-pressure-low (15.0)"),
+      ("[admission]\nmemory-pressure-low = \"31\"\n",
+        "memory-pressure-high (40.0) is less than 10.0 above " &
+        "memory-pressure-low (31.0)"),
+      ("[admission]\nmemory-pressure-min-hold = \"0s\"\n",
+        "memory-pressure-min-hold must be a positive duration"),
+      ("[admission]\nmemory-pressure-max-hold = \"300\"\n",
+        "memory-pressure-max-hold must be a positive duration"),
+      ("[admission]\nmemory-pressure-open-step = \"0ms\"\n",
+        "memory-pressure-open-step must be a positive duration")]
+    for (text, needle) in refused:
+      let message = refusal(text)
+      check needle in message
+      if needle notin message:
+        echo "  for ", text.escape, ": ", message
+    # A gap of exactly 10 is enough.
+    check refusal("[admission]\nmemory-pressure-high = \"25\"\n") == ""
+    # `runquota config set` knows them.
+    for key in ["admission.memory-pressure-high",
+                "admission.memory-pressure-low",
+                "admission.memory-pressure-min-hold",
+                "admission.memory-pressure-max-hold",
+                "admission.memory-pressure-open-step"]:
+      check $parseHostConfigKey(key) == key
+
   test "absent keys stay absent":
     let host = parsed("[admission]\n")
     check host.admissionOrder.isNone

@@ -36,6 +36,7 @@ import runquota_core/byte_sizes
 import runquota_core/memory_cap
 import ./cpu_pressure
 import ./io_pressure
+import ./memory_pressure
 import ./host_load
 import ./host_file_trust
 import ./host_file_write
@@ -343,6 +344,17 @@ type
       ## learned I/O rate is above it is learned `io-heavy`. Absent:
       ## `DefaultIoHeavyRateBytes`. The daemon runs no disk benchmark of its
       ## own; a host whose storage sustains much more (or less) sets it.
+    memoryPressureHighPct*: Option[float64]
+    memoryPressureLowPct*: Option[float64]
+      ## `[admission] memory-pressure-high` / `memory-pressure-low`,
+      ## percentages 0..100 of the memory pressure signal
+      ## (`memory_pressure`), high at least `MinMemoryPressureGapPct` above
+      ## low once the defaults (40, 15) fill an absent one.
+    memoryPressureMinHoldMillis*: Option[int64]
+    memoryPressureMaxHoldMillis*: Option[int64]
+    memoryPressureOpenStepMillis*: Option[int64]
+      ## `[admission] memory-pressure-min-hold`, `-max-hold` and
+      ## `-open-step`, positive durations. Absent: 30 s, 300 s and 10 s.
     pressureMaxHoldMillis*: Option[int64]
       ## `[admission] pressure-max-hold`, a positive duration: how long the
       ## first request the gate holds may wait before it is granted at its
@@ -907,6 +919,26 @@ proc parseHostConfig*(text, path: string;
         let pct = parsePercent(key, value, path, lineNo)
         if key == "io-pressure-high": result.ioPressureHighPct = some(pct)
         else: result.ioPressureLowPct = some(pct)
+      of "memory-pressure-high", "memory-pressure-low":
+        let pct = parsePercent(key, value, path, lineNo)
+        if key == "memory-pressure-high":
+          result.memoryPressureHighPct = some(pct)
+        else:
+          result.memoryPressureLowPct = some(pct)
+      of "memory-pressure-min-hold", "memory-pressure-max-hold",
+          "memory-pressure-open-step":
+        var millis = 0'i64
+        if not parseDurationMillis(parseQuoted(value, path, lineNo), millis) or
+            millis <= 0:
+          fail(path, lineNo, key & " must be a positive duration such as " &
+            "\"30s\" or \"1500ms\", got " & value)
+        case key
+        of "memory-pressure-min-hold":
+          result.memoryPressureMinHoldMillis = some(millis)
+        of "memory-pressure-max-hold":
+          result.memoryPressureMaxHoldMillis = some(millis)
+        else:
+          result.memoryPressureOpenStepMillis = some(millis)
       of "io-heavy-rate":
         var rate = 0'u64
         if not parseByteRate(parseQuoted(value, path, lineNo), rate):
@@ -965,7 +997,10 @@ proc parseHostConfig*(text, path: string;
           "expected order, max-wait, share-between-users, predictive, " &
           "horizon, pressure-high, pressure-low, pressure-floor, " &
           "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
-          "io-pressure-low, io-heavy-rate, load-limit or oversubscription")
+          "io-pressure-low, io-heavy-rate, memory-pressure-high, " &
+          "memory-pressure-low, memory-pressure-min-hold, " &
+          "memory-pressure-max-hold, memory-pressure-open-step, load-limit " &
+          "or oversubscription")
     of "memory":
       # The memory-heavy admission rules (`memory_fit`).
       case key
@@ -1179,6 +1214,14 @@ proc parseHostConfig*(text, path: string;
     fail(path, lineNo, "admission io-pressure-low (" & $ioLow &
       ") is above io-pressure-high (" & $ioHigh & "); the I/O gate opens " &
       "below io-pressure-low and closes above io-pressure-high")
+  # The memory-pressure gate's thresholds need a GAP, not only an order:
+  # its hysteresis and its smallest closed time are what keep it from
+  # flapping, and a narrow band would close and open it on noise.
+  let memoryProblem = memoryPressureThresholdProblem(
+    result.memoryPressureHighPct.get(DefaultMemoryPressureHighPct),
+    result.memoryPressureLowPct.get(DefaultMemoryPressureLowPct))
+  if memoryProblem.len > 0:
+    fail(path, lineNo, memoryProblem)
   # The same for the memory levels: a critical level below the warning one
   # would name a level the host could never be at.
   let warning = result.memoryWarningPct.get(DefaultMemoryWarningPct)
@@ -1461,7 +1504,10 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "admission.pressure-low, admission.pressure-floor, " &
       "admission.pressure-max-hold, admission.pressure-hold-grants, " &
       "admission.io-pressure-high, admission.io-pressure-low, " &
-      "admission.io-heavy-rate, admission.load-limit, " &
+      "admission.io-heavy-rate, admission.memory-pressure-high, " &
+      "admission.memory-pressure-low, admission.memory-pressure-min-hold, " &
+      "admission.memory-pressure-max-hold, " &
+      "admission.memory-pressure-open-step, admission.load-limit, " &
       "admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
@@ -1483,12 +1529,17 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
         "predictive", "horizon", "pressure-high", "pressure-low",
         "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
         "io-pressure-high", "io-pressure-low", "io-heavy-rate",
-        "load-limit", "oversubscription"]:
+        "memory-pressure-high", "memory-pressure-low",
+        "memory-pressure-min-hold", "memory-pressure-max-hold",
+        "memory-pressure-open-step", "load-limit", "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
         "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
         "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
-        "io-pressure-low, io-heavy-rate, load-limit and oversubscription")
+        "io-pressure-low, io-heavy-rate, memory-pressure-high, " &
+        "memory-pressure-low, memory-pressure-min-hold, " &
+        "memory-pressure-max-hold, memory-pressure-open-step, load-limit " &
+        "and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:

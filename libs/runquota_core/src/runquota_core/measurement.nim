@@ -82,6 +82,11 @@ type
       ## take back at once, read four times in the first second and then
       ## once a second, and the leaf's peaks at the end (Linux; inert
       ## elsewhere, and for a tree without a leaf of its own).
+    measureMemoryPressure = "memory-pressure"
+      ## Daemon: the host memory pressure signal behind the memory-pressure
+      ## admission gate (Linux PSI `full` avg10 of `/proc/pressure/memory`).
+      ## Off, the signal is never read and the gate holds nothing. Linux
+      ## only: on any other OS the daemon refuses it.
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -162,6 +167,11 @@ const
     # IMPLEMENTED (Linux), AND OFF BY DEFAULT until the overhead gate passes
     # with it on: three small files of the tree's own leaf per reading.
     measureMemoryNeed: MeasurementInfo(side: measuredByClient,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED (Linux), AND OFF BY DEFAULT until the overhead gate passes
+    # with it on: one file read per admission pass that has a new top-level
+    # request to judge, at most every 500 ms.
+    measureMemoryPressure: MeasurementInfo(side: measuredByDaemon,
       implemented: true, defaultOn: false),
   ]
 

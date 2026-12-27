@@ -122,8 +122,9 @@ type
   CpuPressureSample* = object
     ## One reading of a pressure signal on the gate's 0..100 scale. The
     ## I/O gate (``io_pressure``) reuses this type and the gate below: its
-    ## reading (PSI *full* avg10, or a disk busy share) sits in the same
-    ## field, whose name is the CPU signal's.
+    ## reading (PSI *some* avg10, or a disk busy share) sits in the same
+    ## field, whose name is the CPU signal's. So does the memory-pressure
+    ## gate's (``memory_pressure``, PSI *full* avg10).
     available*: bool
     someAvg10Pct*: float64
     detail*: string
@@ -148,8 +149,9 @@ proc parsePsiAvg10*(text, line: string): CpuPressureSample =
   ## The ``avg10`` of one line of a PSI file (``some`` or ``full``):
   ## ``some avg10=1.23 avg60=0.40 avg300=0.10 total=123456``. Unavailable,
   ## with the reason, when there is no such line or field or it is not a
-  ## number in 0..100. Shared by the CPU signal (``some``) and the I/O
-  ## signal (``full``, ``io_pressure``), which is why the line is a
+  ## number in 0..100. Shared by the CPU signal (``some``), the I/O
+  ## signal (``io_pressure.LinuxIoPressureLine``, ``some``) and the memory
+  ## signal (``full``, ``memory_pressure``), which is why the line is a
   ## parameter.
   for row in text.splitLines():
     let fields = row.strip().splitWhitespace()

@@ -36,6 +36,7 @@ import std/[options, os, strutils, tables, unittest]
 
 import runquota_daemon/cpu_pressure
 import runquota_daemon/io_pressure
+import runquota_daemon/memory_pressure
 import runquota_daemon/host_load
 import runquota_daemon/host_config
 
@@ -140,6 +141,11 @@ when defined(posix):
       check cfg.ioPressureHighPct == some(70.0)
       check cfg.ioPressureLowPct == some(20.0)
       check cfg.ioHeavyRateBytes == some(128'u64 * 1024'u64 * 1024'u64)
+      check cfg.memoryPressureHighPct == some(45.0)
+      check cfg.memoryPressureLowPct == some(12.5)
+      check cfg.memoryPressureMinHoldMillis == some(20_000'i64)
+      check cfg.memoryPressureMaxHoldMillis == some(240_000'i64)
+      check cfg.memoryPressureOpenStepMillis == some(5_000'i64)
       check cfg.oversubscriptionPermille == some(125'u32)
       check cfg.benchmarkAllowedUsers == @["alice", "1001"]
       check cfg.benchmarkAllowedGroups == @["bench"]
@@ -186,6 +192,11 @@ when defined(posix):
       # `defaultIoPressureHigh` / `defaultIoPressureLow` of the module.
       check DefaultIoPressureHighPct == 60.0
       check DefaultIoPressureLowPct == 30.0
+      # `defaultMemoryPressureHigh` / `defaultMemoryPressureLow` of the
+      # module, and the gap its `problems` asks for.
+      check DefaultMemoryPressureHighPct == 40.0
+      check DefaultMemoryPressureLowPct == 15.0
+      check MinMemoryPressureGapPct == 10.0
       # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
       check DefaultMemoryWarningPct == 90.0
       check DefaultMemoryCriticalPct == 95.0

@@ -168,6 +168,13 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     ioHeavyRateBytes: DefaultIoHeavyRateBytes,
     ioPressureFile: DefaultIoPressureFile,
     ioPressureOn: measureIoPressure in defaultMeasurements(),
+    memoryPressureOn: measureMemoryPressure in defaultMeasurements(),
+    memoryPsiFile: DefaultMemoryPressureFile,
+    memoryPressureHighPct: DefaultMemoryPressureHighPct,
+    memoryPressureLowPct: DefaultMemoryPressureLowPct,
+    memoryPressureMinHoldMillis: DefaultMemoryPressureMinHoldMillis,
+    memoryPressureMaxHoldMillis: DefaultMemoryPressureMaxHoldMillis,
+    memoryPressureOpenStepMillis: DefaultMemoryPressureOpenStepMillis,
     fleetShipOn: measureFleetShip in defaultMeasurements(),
     hostBusyFile: ""
   )
@@ -202,10 +209,23 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureMetricsExport)
   if config.ioPressureOn:
     result.incl(measureIoPressure)
+  if config.memoryPressureOn:
+    result.incl(measureMemoryPressure)
   # Reported on only where it does something: a `[fleet]` table and capture.
   if config.fleetShipOn and config.fleetConfigured and
       measureCapture in result:
     result.incl(measureFleetShip)
+
+proc memoryPressureNamedOn(switches: openArray[string]): bool =
+  ## Whether the switches turn `memory-pressure` on BY NAME (the last entry
+  ## that names it says `on`); `all=on` does not count. The switches have
+  ## already been accepted by `applyMeasurementSwitches`.
+  for text in switches:
+    for rawEntry in text.strip().split(','):
+      let entry = rawEntry.strip()
+      let eq = entry.find('=')
+      if eq > 0 and entry[0 ..< eq].strip() == $measureMemoryPressure:
+        result = entry[eq + 1 .. ^1].strip() == "on"
 
 proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
                                      switches: openArray[string]): string =
@@ -244,8 +264,19 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
   # nothing would read as an export that is running.
   if measureMetricsExport in namedOn and config.metricsTextfilePath.len == 0:
     return "--measurement metrics-export=on needs --metrics-textfile PATH"
+  # `memory-pressure` reads Linux PSI and nothing else: on another OS an
+  # `=on` by name would read as a gate that is running, so it is refused;
+  # `all=on` there leaves it off and starts, as it did before the gate.
+  var memoryPressureOn = measureMemoryPressure in measurements
+  if memoryPressureOn:
+    let refusal = memoryPressureRefusal(hostOS)
+    if refusal.len > 0:
+      if memoryPressureNamedOn(switches):
+        return "--measurement memory-pressure=on: " & refusal
+      memoryPressureOn = false
   config.captureOn = measureCapture in measurements
   config.ioPressureOn = measureIoPressure in measurements
+  config.memoryPressureOn = memoryPressureOn
   if measureFleetShip in namedOn:
     config.fleetShipOn = true
   if measureFleetShip in namedOff:
@@ -277,12 +308,32 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
     host.ioPressureHighPct.get(DefaultIoPressureHighPct)
   config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
   config.ioHeavyRateBytes = host.ioHeavyRateBytes.get(DefaultIoHeavyRateBytes)
+  # The memory-pressure gate's keys, likewise.
+  config.memoryPressureHighPct =
+    host.memoryPressureHighPct.get(DefaultMemoryPressureHighPct)
+  config.memoryPressureLowPct =
+    host.memoryPressureLowPct.get(DefaultMemoryPressureLowPct)
+  config.memoryPressureMinHoldMillis =
+    host.memoryPressureMinHoldMillis.get(DefaultMemoryPressureMinHoldMillis)
+  config.memoryPressureMaxHoldMillis =
+    host.memoryPressureMaxHoldMillis.get(DefaultMemoryPressureMaxHoldMillis)
+  config.memoryPressureOpenStepMillis =
+    host.memoryPressureOpenStepMillis.get(DefaultMemoryPressureOpenStepMillis)
   # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
   # keys like the ones above, recomputed on every reload.
   config.memoryFloorBytes = host.memoryFloorBytes.get(DefaultMemoryFloorBytes)
   config.memoryWarningPct = host.memoryWarningPct.get(DefaultMemoryWarningPct)
   config.memoryCriticalPct =
     host.memoryCriticalPct.get(DefaultMemoryCriticalPct)
+
+proc memoryPressureLimits(config: DaemonConfig): MemoryPressureLimits =
+  ## The memory-pressure gate's settings in force (`[admission]
+  ## memory-pressure-*`, recomputed on every reload).
+  MemoryPressureLimits(highPct: config.memoryPressureHighPct,
+    lowPct: config.memoryPressureLowPct,
+    minHoldMillis: config.memoryPressureMinHoldMillis,
+    maxHoldMillis: config.memoryPressureMaxHoldMillis,
+    openStepMillis: config.memoryPressureOpenStepMillis)
 
 proc applyBenchmarkPolicy(config: var DaemonConfig; host: HostConfig) =
   ## `[benchmark]` of the host file, or the built-in bounds. Used by start
@@ -1090,6 +1141,10 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow)
 proc monoMillis(): int64
   ## Defined with the clocks below; declared here for ``installCapture``.
 
+proc refreshMemoryPressure(daemon: var RunQuotaDaemon; now: int64)
+  ## Defined beside the other pressure reads; declared here for
+  ## ``initDaemon``, which takes the first reading.
+
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## Hands the result of ``openCapture`` to the daemon. The caller holds
   ## whatever lock guards ``daemon``. From here on
@@ -1258,6 +1313,10 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
       else: "/proc"
     result.memoryCgroupFs = memoryCgroupFsFromEnvironment()
     result.hostMemoryTotalBytes = hostPhysicalMemoryBytes(result.memoryProcRoot)
+  # THE MEMORY PRESSURE SIGNAL, read once at start when it is measured, so
+  # a host without it is told so (once) before the first request, and
+  # `status` has a reading to show.
+  result.refreshMemoryPressure(monoMillis())
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
     # A cleared declaration is no declaration: a reset deletes its row, and
     # one written as zeros by an earlier build is not loaded, so it neither
@@ -3560,6 +3619,34 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
       $daemon.hostLoad.logicalProcessors & " logical processors; no new " &
       "lease is granted, within the pressure floor, on the gate's timer or " &
       "within a class reservation, until it is at or below that")
+  if daemon.memoryGateHeldIds.hasKey(lease.id.value):
+    # Held by the memory-pressure gate: every task on the host stalls on
+    # memory, and new work would add to the stall.
+    let hold = daemon.memoryGateHeldIds[lease.id.value]
+    let limits = daemon.config.memoryPressureLimits()
+    let gate = daemon.memoryPressure
+    let why =
+      case hold
+      of mghNextRequest:
+        "this is the oldest waiting request: closed for " &
+          "admission.memory-pressure-max-hold, the gate lets it through " &
+          "if every other rule admits it, one request per window"
+      of mghOpening:
+        "the gate opened below admission.memory-pressure-low; for " &
+          "admission.memory-pressure-min-hold (" &
+          memorySecondsText(limits.minHoldMillis) & "s) after it opens it " &
+          "grants one new request per admission.memory-pressure-open-step"
+      else:
+        "the gate closed above admission.memory-pressure-high (" &
+          memoryPctText(limits.highPct) & "%) and opens below " &
+          "admission.memory-pressure-low (" & memoryPctText(limits.lowPct) &
+          "%) once closed for admission.memory-pressure-min-hold (" &
+          memorySecondsText(limits.minHoldMillis) & "s)"
+    return diagnostic(diagDenied,
+      gate.waitLine(limits, hold, monoMillis()),
+      "Linux PSI memory full avg10 last read " &
+      memoryPctText(gate.lastSample.someAvg10Pct) & "%; " & why &
+      "; a sub-lease of a running lease is not held")
   if lease.id.value in daemon.gateHeldIds and
       lease.id.value in daemon.ioGateHeldIds:
     # Held by both gates: the one timer lets it through past both.
@@ -4251,6 +4338,26 @@ proc ioPressureJson(daemon: RunQuotaDaemon): string =
     ",\"held\":" & $daemon.ioGateHeldIds.len &
     ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
 
+proc memoryPressureJson(daemon: RunQuotaDaemon): string =
+  ## The memory-pressure gate as in force: `null` with the `memory-pressure`
+  ## measurement off; else whether the signal could be read, its last
+  ## figure (PSI memory `full` avg10), whether the gate is closed, since
+  ## when (wall clock) it has been in that state, and the thresholds. With
+  ## no reading the gate holds nothing, and says it is not closed.
+  if not daemon.config.memoryPressureOn:
+    return "null"
+  let gate = daemon.memoryPressure
+  let available = gate.read and gate.lastSample.available
+  "{\"available\":" & $available &
+    ",\"full_avg10\":" &
+      (if available: $gate.lastSample.someAvg10Pct else: "null") &
+    ",\"closed\":" & $(available and gate.closed) &
+    ",\"since_unix_millis\":" &
+      (if available and gate.sinceUnixMillis > 0'i64: $gate.sinceUnixMillis
+        else: "null") &
+    ",\"high\":" & $daemon.config.memoryPressureHighPct &
+    ",\"low\":" & $daemon.config.memoryPressureLowPct & "}"
+
 proc virtualMachinesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## Every registered VM, with what it is charged and why
   ## (`vm_records.virtualMachineJson`), ordered by lease id. ANOTHER
@@ -4487,6 +4594,8 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
+    # THE MEMORY-PRESSURE GATE (Linux PSI), `null` while it is not measured.
+    ",\"memory_pressure_gate\":" & daemon.memoryPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
     ",\"write_bytes_per_sec\":" &
       (if daemon.config.writeBytesPerSec > 0: $daemon.config.writeBytesPerSec
@@ -8651,6 +8760,27 @@ proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
     daemon.ioPressure.observe(daemon.ioPressureReader.read(),
       daemon.config.ioPressureHighPct, daemon.config.ioPressureLowPct, now)
 
+proc refreshMemoryPressure(daemon: var RunQuotaDaemon; now: int64) =
+  ## Read the memory pressure signal into its gate, at most every
+  ## `CpuPressureReadIntervalMillis` (500 ms): at start, and where a pass has
+  ## a new top-level request to judge. With the `memory-pressure`
+  ## measurement off nothing is read, and the gate (never read) holds
+  ## nothing. A signal that cannot be read is logged ONCE: a host without
+  ## memory PSI says so, and is not an error.
+  if not daemon.config.memoryPressureOn or
+      not daemon.memoryPressure.due(now):
+    return
+  let sample = readMemoryPressure(daemon.config.memoryPsiFile)
+  daemon.memoryPressure.observe(sample, daemon.config.memoryPressureLimits(),
+    now, int64(nowUnixMillis()))
+  if not sample.available and not daemon.memoryPressure.unavailableLogged:
+    daemon.memoryPressure.unavailableLogged = true
+    try:
+      stderr.writeLine("runquotad: memory pressure is unavailable (" &
+        sample.detail & "); the memory-pressure gate holds nothing")
+    except IOError:
+      discard
+
 proc hostLoadCeilingHolds(daemon: var RunQuotaDaemon; now: int64): bool =
   ## THE HOST-LOAD CEILING: whether a new host lease (or a widening) must
   ## wait because the host's one-minute load is above `admission.load-limit`
@@ -9245,6 +9375,34 @@ proc noteIoGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
   ## diagnostic and counted under `io_pressure.held`.
   daemon.ioGateHeldIds.incl(id)
 
+proc memoryGateHolds(daemon: var RunQuotaDaemon; id: uint64;
+                     now: int64): MemoryGateHold =
+  ## Whether the memory-pressure gate holds back this NEW TOP-LEVEL request
+  ## (the ordinary and the reserved pass ask, whatever its size; sub-leases
+  ## of running leases never reach it). Asked only where the pass would
+  ## otherwise go on towards a grant, before host memory is sampled, so a
+  ## held request costs no memory sample. The signal is read only here (and
+  ## at start); the measurement off, or no signal, holds nothing.
+  if not daemon.config.memoryPressureOn:
+    return mghNone
+  daemon.refreshMemoryPressure(now)
+  daemon.memoryPressure.holds(daemon.config.memoryPressureLimits(), now,
+    oldest = id == daemon.memoryGateOldestId)
+
+proc noteMemoryGateHeld(daemon: var RunQuotaDaemon; id: uint64;
+                        hold: MemoryGateHold) =
+  ## The memory-pressure gate held this request in this pass, and how: its
+  ## queue diagnostic gives the matching wait line.
+  daemon.memoryGateHeldIds[id] = hold
+
+proc noteMemoryGateGrant(daemon: var RunQuotaDaemon; now: int64) =
+  ## A new top-level request was granted: while the gate is closed that was
+  ## the oldest request on the max hold, whose window starts again; in the
+  ## opening window, the step's one grant is used.
+  if daemon.config.memoryPressureOn:
+    daemon.memoryPressure.noteGrant(daemon.config.memoryPressureLimits(),
+      now)
+
 proc gateClosedNow(daemon: RunQuotaDaemon): bool =
   ## The gate as last read: closed on a signal that was available.
   daemon.cpuPressure.lastSample.available and daemon.cpuPressure.closed
@@ -9436,8 +9594,26 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   var pending: seq[PendingRequest] = @[]
   var reservedPending: seq[PendingRequest] = @[]
   daemon.classesWaiting.clear()
+  # THE MEMORY-PRESSURE GATE'S OLDEST REQUEST: the one its max hold may let
+  # through, by how long it has waited (arrival breaks a tie), whatever its
+  # place in the admission order. A request the last pass passed over
+  # before the gate (the benchmark gate, host memory pressure) is not
+  # chosen: it would not reach the gate, and nothing would go through.
+  daemon.memoryGateOldestId = 0'u64
+  daemon.memoryGateHeldIds.clear()
+  let passedOver = daemon.memoryGatePassedOver
+  daemon.memoryGatePassedOver.clear()
+  var oldestSince = high(int64)
+  var oldestOrder = high(uint64)
   for lease in daemon.leases.values:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
+      if lease.id.value notin passedOver and
+          (lease.queuedAtMillis < oldestSince or
+          (lease.queuedAtMillis == oldestSince and
+          lease.queueOrder < oldestOrder)):
+        oldestSince = lease.queuedAtMillis
+        oldestOrder = lease.queueOrder
+        daemon.memoryGateOldestId = lease.id.value
       let request = daemon.pendingRequest(lease, now)
       pending.add(request)
       if lease.className.len > 0:
@@ -9512,6 +9688,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       var pressureDiagnostic: Diagnostic
       if not daemon.benchmarkGateAllows(lease) or
           not daemon.pressureAllows(lease.resources, pressureDiagnostic):
+        daemon.memoryGatePassedOver.incl(candidate.id)
         continue
       let minimum = lease.minimumResources()
       if not daemon.withinReservation(lease.className, minimum):
@@ -9523,6 +9700,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       var capRoom = fits and daemon.budgetCapRoomAllows(candidate.id)
       let onlyRoom = fits and not capRoom and
         not daemon.hostLoadCeilingHolds(now) and
+        daemon.memoryGateHolds(candidate.id, now) == mghNone and
         daemon.hostMemoryAllows(candidate.id, minimum,
           withinReservation = true)
       if onlyRoom:
@@ -9538,16 +9716,28 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
           daemon.noteLoadHeld(candidate.id)
           waiting = true
           continue
+        let memoryHold = daemon.memoryGateHolds(candidate.id, now)
+        if memoryHold != mghNone:
+          # UNDER MEMORY PRESSURE A RESERVATION WAITS TOO: it promises
+          # capacity among RunQuota's leases, not memory a stalling host
+          # cannot give. Held as the load ceiling holds it: no capacity
+          # held for it, its place in the order kept.
+          daemon.noteMemoryGateHeld(candidate.id, memoryHold)
+          waiting = true
+          continue
         if not daemon.fitMemoryWidth(candidate.id, reserved = true):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota. Within its reservation, no
-          # set-aside holds it either.
+          # set-aside holds it either. Nor is it the memory-pressure gate's
+          # oldest in the next pass (`memoryGatePassedOver`).
+          daemon.memoryGatePassedOver.incl(candidate.id)
           continue
         let width = daemon.grantFromFree(candidate.id, minimum,
           atMinimum = daemon.closedForRange(daemon.leases[candidate.id],
             minimum, now))
         let grantedMemory = daemon.leases[candidate.id].resources.memory.value
         daemon.noteGrantInPass(grantedMemory)
+        daemon.noteMemoryGateGrant(now)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
           grantedMemory, candidate.groupKey)
         result.add(candidate.id)
@@ -9606,7 +9796,9 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # in the order and needs this pass to reach it. Memory pressure (or a
       # required pressure signal that is missing) is not cured by capacity
       # freeing up, so holding capacity for it would stall the whole queue
-      # on a condition no grant can change.
+      # on a condition no grant can change. Nor is it the memory-pressure
+      # gate's oldest in the next pass (`memoryGatePassedOver`).
+      daemon.memoryGatePassedOver.incl(candidate.id)
       continue
     let minimum = lease.minimumResources()
     # PAST A HELD REQUEST, only within its backfill room: what is granted
@@ -9648,6 +9840,19 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       daemon.noteLoadHeld(candidate.id)
       waiting = true
       continue
+    # THE MEMORY-PRESSURE GATE comes next, before the CPU and I/O gates and
+    # host memory: a request it holds is held whatever its size, reaches no
+    # other gate's timer and costs no memory sample. Held as the load
+    # ceiling holds it: it waits, keeps its `admission.max-wait` and its
+    # place in the order, and holds no capacity for itself (no
+    # `headWaiter`, and not the starvation hold in a pass where the gate
+    # holds it; the starvation rule itself is unchanged).
+    if fitsLedger or reclaimable > 0'u32:
+      let memoryHold = daemon.memoryGateHolds(candidate.id, now)
+      if memoryHold != mghNone:
+        daemon.noteMemoryGateHeld(candidate.id, memoryHold)
+        waiting = true
+        continue
     # The gate is decided BEFORE host memory, so a request it holds costs
     # no host memory sample however many passes it waits through; only the
     # one its timer lets through goes on to the memory check.
@@ -9687,6 +9892,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # Only room is missing, once host memory has the minimum too. The time
       # since the last pass counts now, and may be the end of the wait.
       if not daemon.hostMemoryAllows(candidate.id, minimum):
+        daemon.memoryGatePassedOver.incl(candidate.id)
         continue
       daemon.creditCapRoomWait(candidate.id)
       capRoom = daemon.budgetCapRoomAllows(candidate.id)
@@ -9694,7 +9900,11 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         not daemon.fitMemoryWidth(candidate.id):
     # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
-      # memory used outside RunQuota.
+      # memory used outside RunQuota. Nor is it the memory-pressure gate's
+      # oldest in the next pass (`memoryGatePassedOver`): the gate let it
+      # through, and a request that host memory refuses must not keep the
+      # max hold from the next one.
+      daemon.memoryGatePassedOver.incl(candidate.id)
       continue
     # A per-slot request now holds the memory, and the capped range, of the
     # width it is granted (`fitMemoryWidth`).
@@ -9708,6 +9918,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         daemon.chargeBackfill(candidate.id)
       charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
+      daemon.noteMemoryGateGrant(now)
       plan.noteGranted(candidate.owner, uint64(width),
         lease.resources.memory.value, candidate.groupKey)
       result.add(candidate.id)
@@ -9737,6 +9948,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       if behindHold:
         daemon.chargeBackfill(candidate.id)
       daemon.noteGrantInPass(lease.resources.memory.value)
+      daemon.noteMemoryGateGrant(now)
       charged += uint64(width)
       inc daemon.reclaimedGranted
       reclaimFits = 0'u64

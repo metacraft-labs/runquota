@@ -69,6 +69,9 @@ let
       pressureFloorZero = refused { admission.pressureFloor = 0; };
       pressureFloorAbove32Bits = refused { admission.pressureFloor = 4294967296; };
       pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
+      memoryPressureAboveHundred = refused { admission.memoryPressureHigh = "101"; };
+      memoryPressureMinHoldZero = refused { admission.memoryPressureMinHold = "0s"; };
+      memoryPressureOpenStepWithoutUnit = refused { admission.memoryPressureOpenStep = "10"; };
       pressureHoldGrantsZero = refused { admission.pressureHoldGrants = 0; };
       pressureHoldGrantsAboveBound = refused { admission.pressureHoldGrants = 1001; };
       loadLimitBelowBound = refused { admission.loadLimit = "0.05"; };
@@ -115,6 +118,11 @@ let
       });
       pressureHighBelowDefaultLow = hostConfig.problems { } (evaluated {
         admission.pressureHigh = "4";
+      });
+      # The memory-pressure gate wants a gap of at least 10, not only an
+      # order: 24 is less than 10 above the default low (15).
+      memoryPressureGapBelowTen = hostConfig.problems { } (evaluated {
+        admission.memoryPressureHigh = "24";
       });
       memoryWarningAboveCritical = hostConfig.problems { } (evaluated {
         memory.warning = "80";
@@ -192,6 +200,10 @@ let
       });
       pressureWithinDefaults = hostConfig.problems { } (evaluated {
         admission.pressureLow = "9.5";
+      });
+      # A gap of exactly 10 is enough.
+      memoryPressureGapOfTen = hostConfig.problems { } (evaluated {
+        admission.memoryPressureHigh = "25";
       });
       memoryFloorZero = hostConfig.problems { } (evaluated {
         memory.floorBytes = 0;

@@ -199,8 +199,9 @@
 ## file in its own arm directory through the daemon's supported
 ## `--cpu-pressure-file` override (`tests/support/pinned_cpu_pressure`), so
 ## neither arm's admission, and so no verdict, depends on the shared host's
-## own CPU pressure. The I/O pressure input (`--io-pressure-file`) reads the
-## same file. An arm's `extraArgs` come later and win.
+## own CPU pressure. The I/O pressure input (`--io-pressure-file`) and the
+## memory pressure input (`--memory-psi-file`) read the same file. An arm's
+## `extraArgs` come later and win.
 
 import std/[algorithm, cpuinfo, json, locks, monotimes, options, os, strutils, tempfiles, times]
 import std/osproc except Process, countProcessors
@@ -221,6 +222,7 @@ import runquota_core/measurement
 import runquota_core
 import runquota_process
 import runquota_daemon/host_config
+import runquota_daemon/memory_pressure
 from runquota_ipc import endpointForPath
 from runquota_protocol import AckExportMessage
 
@@ -804,6 +806,10 @@ proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
   result = armMeasurements(cfg.measure, arm, cfg.baseline)
   if memoryNeedLeftOut(cfg).len > 0:
     result.excl(measureMemoryNeed)
+  # The daemon refuses `memory-pressure` off Linux (it reads Linux PSI
+  # only), so `--measure=all` there runs without it (`capabilityRecords`).
+  if cfg.measure == "all" and memoryPressureRefusal(hostOS).len > 0:
+    result.excl(measureMemoryPressure)
 
 proc fleetTable*(owner: string): string
 proc fleetShipHostConfig*(owner: string): string
@@ -860,6 +866,12 @@ proc capabilityRecords*(cfg: GateConfig): seq[JsonNode] =
       "status": "unavailable", "reason": reason})
     stderr.writeLine "capability: " & $measureMemoryNeed &
       " is unavailable: " & reason & "; not covered by this verdict"
+  let psiRefusal = memoryPressureRefusal(hostOS)
+  if cfg.measure == "all" and psiRefusal.len > 0:
+    result.add(%*{"measurement": $measureMemoryPressure, "os": hostOS,
+      "status": "unavailable", "reason": psiRefusal})
+    stderr.writeLine "capability: " & $measureMemoryPressure &
+      " is unavailable: " & psiRefusal & "; not covered by this verdict"
 
 # ---------------------------------------------------------------------------
 # Synthetic case
@@ -1073,6 +1085,9 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
     # `pinned` is two pairs, the pressure file first and the load file second.
     doAssert pinned[0] == "--cpu-pressure-file"
     args.add(["--io-pressure-file", pinned[1]])
+    # And the memory pressure input (`memory-pressure`, read for its `full`
+    # line), so a host stalling on memory cannot hold that arm's actions.
+    args.add(["--memory-psi-file", pinned[1]])
     args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own

@@ -120,7 +120,10 @@ suite "measurement switch parser":
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
        measureMetricsExport, measureIoPressure, measureFleetShip,
-       measureIoSeries, measureMemoryNeed}
+       measureIoSeries, measureMemoryNeed, measureMemoryPressure}
+    # The memory pressure signal is read by the daemon, off by default.
+    check measurementRegistry[measureMemoryPressure].side == measuredByDaemon
+    check not measurementRegistry[measureMemoryPressure].defaultOn
     # The need is the launching client's, off by default.
     check measurementRegistry[measureMemoryNeed].side == measuredByClient
     check not measurementRegistry[measureMemoryNeed].defaultOn
@@ -198,6 +201,37 @@ suite "daemon measurement switches":
     check measureIoPressure in daemonMeasurements(config)
     check config.applyDaemonMeasurementSwitches(["all=off"]) == ""
     check not config.ioPressureOn
+
+  test "memory-pressure is off by default, follows its switch on Linux, and is refused elsewhere":
+    # Mutations: a `defaultOn` of true fails the first two checks; a switch
+    # that does not set `memoryPressureOn` fails the Linux branch; taking
+    # the switch on macOS or Windows (no refusal) fails the other branch.
+    var config = defaultDaemonConfig(defaultEndpoint())
+    check measureMemoryPressure notin daemonMeasurements(config)
+    check not config.memoryPressureOn
+    when defined(linux):
+      check config.applyDaemonMeasurementSwitches(["memory-pressure=on"]) == ""
+      check config.memoryPressureOn
+      check measureMemoryPressure in daemonMeasurements(config)
+      check config.applyDaemonMeasurementSwitches(["all=off"]) == ""
+      check not config.memoryPressureOn
+    else:
+      let refusal =
+        config.applyDaemonMeasurementSwitches(["memory-pressure=on"])
+      check "memory pressure is read from Linux PSI only" in refusal
+      check not config.memoryPressureOn
+      check config.applyDaemonMeasurementSwitches(["memory-pressure=off"]) == ""
+      # `all=on` is not a request for this gate by name: it starts, with
+      # the gate off. (A text file first, so that `metrics-export` does not
+      # refuse `all=on` for its own reason.) Mutation: refusing `all=on`
+      # off Linux; turning the gate on there.
+      config.metricsTextfilePath = "/var/lib/textfile/runquota.prom"
+      check config.applyDaemonMeasurementSwitches(["all=on"]) == ""
+      check not config.memoryPressureOn
+      check measureMemoryPressure notin daemonMeasurements(config)
+      # By name, also after `all=on`, it is refused.
+      check "memory pressure is read from Linux PSI only" in
+        config.applyDaemonMeasurementSwitches(["all=on,memory-pressure=on"])
 
   test "metrics-export follows the text file it writes to":
     var config = defaultDaemonConfig(defaultEndpoint())
