@@ -308,6 +308,8 @@ proc currentSqliteLoadContext*(): SqliteLoadContext =
 
 const
   SQLITE_OK = 0.cint
+  SQLITE_CORRUPT = 11
+  SQLITE_NOTADB = 26
   SQLITE_ROW = 100.cint
   SQLITE_DONE = 101.cint
   SQLITE_INTEGER = 1.cint
@@ -902,6 +904,22 @@ proc closePooledConnections*(path = "") =
     for db in toClose:
       closeConnection(db)
 
+proc foundDamage(outcome: SqlOutcome): bool =
+  ## Whether a statement failed because the file is damaged or is no database.
+  ## The low byte of an extended code is its primary code
+  ## (https://www.sqlite.org/rescode.html#extrc).
+  not outcome.ok and (outcome.errorCode and 0xff) in
+    [SQLITE_CORRUPT, SQLITE_NOTADB]
+
+proc giveBack(path: string; lease: var Lease; outcome: SqlOutcome) =
+  ## Ends a lease after its statements ran. A connection whose read finds the
+  ## file damaged is closed, not returned to the pool, and the idle
+  ## connections to the same path are closed with it: each keeps pages it has
+  ## read, and only a new connection is sure to read the file itself.
+  let damaged = foundDamage(outcome)
+  releaseConnection(path, lease, reusable = not damaged)
+  if damaged: closePooledConnections(path)
+
 proc pooledConnectionCount*(path = ""): int =
   ## How many connections the pool holds open (to ``path`` only, when
   ## given), idle or in use. Read-only. For the tests that assert a caller
@@ -1359,7 +1377,7 @@ proc runBound*(path: string; statements: openArray[BoundStatement];
     var output = ""
     result = runOnLease(lease.db, statements, transaction, output)
     result.output = output
-    releaseConnection(path, lease, reusable = true)
+    giveBack(path, lease, result)
 
 proc runBoundEncoded*(path, encoded: string;
                       transaction = true): SqlOutcome {.gcsafe.} =
@@ -1383,7 +1401,7 @@ proc queryBound*(path, sql: string; params: openArray[SqlValue];
     result = runOnLease(lease.db, [BoundStatement(sql: sql, params: @params)],
       transaction = false, output, exactFloats)
     result.output = output
-    releaseConnection(path, lease, reusable = true)
+    giveBack(path, lease, result)
 
 # ---------------------------------------------------------------------------
 # Reading a file nobody vouches for
