@@ -109,7 +109,10 @@ jobs:
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          # A pull request gets the pull-only cache token, and nothing when
+          # that one is not configured: never the token that can also push.
+          # setup-nix accepts an empty token.
+          attic-token: ${{ github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || secrets.ATTIC_PULL_TOKEN }}
       - name: Downstream lane (reprobuild, Linux)
         # An installation token lasts an hour, so this step gets its own, in
         # the command's environment only; it is revoked when the command ends.
@@ -168,7 +171,10 @@ jobs:
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          # A pull request gets the pull-only cache token, and nothing when
+          # that one is not configured: never the token that can also push.
+          # setup-nix accepts an empty token.
+          attic-token: ${{ github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || secrets.ATTIC_PULL_TOKEN }}
       - name: Downstream lane (codetracer, Linux)
         # An installation token lasts an hour, so this step gets its own, in
         # the command's environment only; it is revoked when the command ends.

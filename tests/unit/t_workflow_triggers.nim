@@ -206,3 +206,28 @@ suite "workflow admission":
     let found = unguardedJobs(workflow)
     check found.jobs == 5
     check found.unguarded == @["chooser", "step-only", "computed"]
+
+  test "the reprobuild CI may only read this repository":
+    ## Top level, so it holds for every job; a job that needs more would have
+    ## to say so itself, and none does.
+    let lines = readFile(workflowDir / "ci-reprobuild.yml").splitLines()
+    let at = lines.find("permissions:")
+    check at >= 0
+    check lines[at + 1 .. at + 3] == @["  contents: read", "", "jobs:"]
+    for line in lines[at + 1 .. ^1]:
+      check not line.strip().startsWith("permissions:")
+
+  test "a pull request never gets the cache token that can push":
+    ## Written with the pull request in the `&&` arm, the expression would
+    ## fall back to the push token whenever the pull-only one is empty.
+    const token = "attic-token: ${{ github.event_name != 'pull_request' && " &
+      "secrets.ATTIC_TOKEN || secrets.ATTIC_PULL_TOKEN }}"
+    var tokens = 0
+    for kind, path in walkDir(workflowDir):
+      if path.splitFile().ext notin [".yml", ".yaml"]: continue
+      checkpoint path
+      for line in readFile(path).splitLines():
+        if line.strip().startsWith("#") or "ATTIC_" notin line: continue
+        check line.strip() == token
+        inc tokens
+    check tokens == 2
