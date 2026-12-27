@@ -1166,6 +1166,15 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   process; to register the VM again, stop that process first. The next
   registration or start finds the lease ended, without waiting for an
   admission decision.
+- A label longer than the room its record has left (after the lease's
+  machine, class, named pools and entries) is shortened at a character
+  boundary, never inside a character. A label in a file an older
+  `runquotad` wrote may be cut inside a character, or hold bytes that are
+  not UTF-8. The recharged lease shows each such byte as U+FFFD, so
+  `runquota leases --json` stays valid UTF-8. A virtual machine's entry
+  whose name is not UTF-8 is not used: the lease is charged as recorded,
+  as for any entry that cannot be read (`lease_file.entries_missing`), so
+  `runquota status --json` stays valid UTF-8 too.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status

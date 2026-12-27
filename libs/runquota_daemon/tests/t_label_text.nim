@@ -146,3 +146,37 @@ suite "strict UTF-8 for lease labels":
     # Anti-vacuity: the loop does reach valid four-byte sequences.
     check accepted > 0
     check mismatches == 0
+
+suite "repairing text the daemon reads back":
+  const Replacement = "\xEF\xBF\xBD"
+
+  test "valid text is returned unchanged (mutation: replace every non-ASCII byte)":
+    for good in ["", "plain", "\xC3\xA9tude \xE2\x82\xAC \xF0\x9D\x84\x9E"]:
+      check repairedUtf8(good) == good
+
+  test "each byte that starts no valid sequence becomes one U+FFFD (mutation: drop it)":
+    check repairedUtf8("a\xFFb") == "a" & Replacement & "b"
+    # A character cut by an older lease file: two bytes, two replacements.
+    check repairedUtf8("old-\xE2\x82") == "old-" & Replacement & Replacement
+    # A surrogate and an overlong form are three bytes that start nothing.
+    check repairedUtf8("\xED\xA0\x80") == Replacement.repeat(3)
+    check repairedUtf8("\xE0\x80\xAF!") == Replacement.repeat(3) & "!"
+    # The valid character after a bad byte is kept whole.
+    check repairedUtf8("\x80\xC3\xA9") == Replacement & "\xC3\xA9"
+
+  test "every repaired one- to three-byte sequence is valid and keeps the valid ones (mutation: skip the continuation check)":
+    var checked = 0
+    var bad = 0
+    var s = newString(3)
+    for a in 0 .. 255:
+      for b in 0 .. 255:
+        for c in [0x00, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF]:
+          s[0] = chr(a)
+          s[1] = chr(b)
+          s[2] = chr(c)
+          let fixed = repairedUtf8(s)
+          inc checked
+          if not oracleValid(fixed): inc bad
+          if oracleValid(s) and fixed != s: inc bad
+    check checked == 256 * 256 * 8
+    check bad == 0

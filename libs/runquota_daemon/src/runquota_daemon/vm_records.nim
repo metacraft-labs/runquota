@@ -10,6 +10,7 @@
 
 import runquota_codec
 import runquota_protocol
+import ./label_text
 
 type
   VirtualMachineRow* = object
@@ -157,7 +158,12 @@ func validVmEntryName(name: string): bool =
   if name.len < 1 or name.len > VmEntryMaxName: return false
   for c in name:
     if ord(c) < 0x20 or ord(c) == 0x7F: return false
-  true
+  # A NAME THAT IS NOT UTF-8 is not used: restored, it would reach `runquota
+  # status --json` as it is (`virtualMachineJson`), unreadable for strict
+  # readers. A file an older daemon wrote may hold one, taken before VM names
+  # were checked; its entry then does not bind, and the lease is recharged
+  # as a plain lease with its label repaired (`label_text`).
+  firstInvalidUtf8Byte(name) < 0
 
 func validCid(kind: VmLinkKind; cid: uint32): bool =
   case kind

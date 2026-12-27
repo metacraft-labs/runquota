@@ -2112,10 +2112,13 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
       carried.add(entry)
     elif not decodeWitness(entry.bytes, witness):
       witnessProblem = "the lease file's entry for it holds no cgroup"
+  # A file an older daemon wrote may hold a label cut inside a character, or
+  # one never checked: it is repaired here, never a reason to refuse the file.
+  let label = repairedUtf8(record.label)
   LeaseRow(
     id: leaseId(id),
     sessionId: sessionId(0),
-    label: record.label,
+    label: label,
     resources: resources,
     priority: record.priority,
     purpose: record.purpose,

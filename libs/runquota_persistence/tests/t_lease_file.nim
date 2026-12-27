@@ -9,6 +9,7 @@
 ## real file in a scratch directory. NO MOCKS.
 
 import std/[monotimes, options, os, sets, strutils, tempfiles, times, unittest]
+from std/unicode import validateUtf8
 
 import runquota_core/types
 import runquota_persistence/crash_recovery
@@ -303,6 +304,74 @@ when leaseFileSupported:
       check record.fitsRecord
       record.machineId.add('m')
       check not record.fitsRecord
+
+    test "a long label is cut at a character boundary, never inside one":
+      # The room a label has in this record, from an ASCII label that is cut
+      # wherever the room ends.
+      let probePath = dir / "probe"
+      var probe = createLeaseFile(probePath, 7, [], slotCount = 4)
+      var ascii = sampleRecord(1)
+      ascii.label = repeat('x', 5000)
+      probe.commitSlot(probe.takeSlot(1), ascii)
+      probe.close()
+      let room = loadLeaseFile(probePath).records[0].label.len
+      check room > 4 and room < 5000
+      # A four-byte character that starts 0, 1, 2 or 3 bytes before the
+      # limit, or that ends exactly at it.
+      const clef = "\xF0\x9D\x84\x9E"
+      for before in 0 .. 4:
+        let path = dir / ("leases-" & $before)
+        var file = createLeaseFile(path, 7, [], slotCount = 4)
+        var record = sampleRecord(1)
+        record.label = repeat('x', room - before) & clef & "tail"
+        file.commitSlot(file.takeSlot(1), record)
+        file.close()
+        let load = loadLeaseFile(path)
+        check load.verdict == lfvRead and load.records.len == 1
+        let got = load.records[0]
+        checkpoint "the character starts " & $before & " bytes before the limit"
+        check (got.flags and FlagLabelTruncated) != 0
+        if before == 4:
+          check got.label == repeat('x', room - 4) & clef
+        else:
+          check got.label == repeat('x', room - before)
+        check validateUtf8(got.label) < 0
+
+    test "a label that gives way to an entry is cut at a character boundary too":
+      # `layoutOf` is the one place the label's length is decided, for the
+      # slot's room and for an entry's alike.
+      let entry = LeaseEntry(kind: 2, bytes: repeat('b', 301))
+      let probePath = dir / "probe"
+      var ascii = sampleRecord(1)
+      ascii.label = repeat('x', 5000)
+      ascii.entries = @[entry]
+      var probe = createLeaseFile(probePath, 7, [ascii], slotCount = 2)
+      probe.close()
+      let room = loadLeaseFile(probePath).records[0].label.len
+      check room > 4
+      for before in 1 .. 3:
+        let path = dir / ("entry-" & $before)
+        var record = sampleRecord(1)
+        record.label = repeat('x', room - before) & "\xF0\x9D\x84\x9E"
+        record.entries = @[entry]
+        var file = createLeaseFile(path, 7, [record], slotCount = 2)
+        file.close()
+        let got = loadLeaseFile(path).records[0]
+        checkpoint "the character starts " & $before & " bytes before the limit"
+        check got.entries == @[entry]
+        check got.flags == (FlagLabelTruncated or FlagEntries)
+        check got.label == repeat('x', room - before)
+
+    test "labelCut steps back over at most three continuation bytes":
+      check labelCut("ab\xE2\x82\xAC", 5) == 5
+      check labelCut("ab\xE2\x82\xAC", 4) == 2
+      check labelCut("ab\xE2\x82\xAC", 3) == 2
+      check labelCut("ab\xE2\x82\xAC", 2) == 2
+      check labelCut("abc", 10) == 3
+      check labelCut("\xE2\x82\xAC", 0) == 0
+      check labelCut("abc", -5) == 0
+      # Not UTF-8 at all: the cut moves back no more than a character's tail.
+      check labelCut("a" & repeat('\x80', 6), 5) == 2
 
     test "a file of another boot is discarded whatever its version":
       let path = dir / "leases"

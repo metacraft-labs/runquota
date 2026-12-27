@@ -482,6 +482,20 @@ proc parseRecord(buf: string; s, slotSize: int; index: int;
     takeEntries(buf, last, s + slotSize, record)
   true
 
+func labelCut*(label: string; room: int): int =
+  ## Where a label longer than `room` bytes is cut: at `room`, or before the
+  ## character that `room` would split. A label is UTF-8 (the daemon refuses
+  ## any other), and a cut inside a character would leave a record whose
+  ## label no strict reader can decode. A character is at most four bytes,
+  ## so at most three continuation bytes are stepped back over. The one
+  ## place a label is shortened: `layoutOf` asks it for every record.
+  result = max(0, min(room, label.len))
+  var back = 0
+  while result > 0 and result < label.len and back < 3 and
+      (ord(label[result]) and 0xC0) == 0x80:
+    dec result
+    inc back
+
 type RecordLayout = object
   ## What of a record's variable part is stored in a slot.
   labelLen: int
@@ -511,7 +525,7 @@ func layoutOf(record: LeaseRecord): RecordLayout =
       stored.incl(entry.kind)
       result.entries.add(i)
       left -= 4 + entry.bytes.len
-  result.labelLen = min(record.label.len, max(0, left))
+  result.labelLen = labelCut(record.label, left)
 
 func entryOf*(record: LeaseRecord; kind: uint16): Option[string] =
   ## The bytes of the record's entry of `kind`, if it has one.
