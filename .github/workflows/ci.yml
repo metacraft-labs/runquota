@@ -329,21 +329,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Mint installation token for Windows dev environment
-        id: ci_token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Check out the pinned release toolchain setup
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: f450cb0d688fb7d15cd475c792b1c9b6acae87c5
           path: .release-tools
-          token: ${{ steps.ci_token.outputs.token }}
           persist-credentials: false
 
       - name: Install checksum-pinned Nim and LLVM-MinGW
