@@ -113,6 +113,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup dev env (reprobuild flavor)
+        # Without a limit a stuck setup would hold its runner for the job's full
+        # six hours. The slowest setup that succeeded took 208 minutes, on
+        # Windows ARM64, where the build engine can need compiling first.
+        timeout-minutes: 240
         # setup-dev-env clones the siblings listed in .github/sibling-repos at
         # their pinned revisions before materialising the env. The siblings and
         # the flake inputs are public, so this job needs no token.
