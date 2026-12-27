@@ -79,6 +79,7 @@ permissions:
 
 jobs:
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: reprobuild (Linux; engine + runquota-importing tests)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: io-mon's lane of the same shape (engine
@@ -134,6 +135,7 @@ jobs:
           if-no-files-found: warn
 
   codetracer:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer (Linux; ct package + ct test run)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: io-mon's lane runs the same CodeTracer
@@ -195,6 +197,7 @@ jobs:
           if-no-files-found: warn
 
   reprobuild-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: reprobuild (Windows; RunQuota client + its tests)
     # The self-hosted Windows pool provides no Nix, so the leg takes the
     # consumer's own env.ps1 toolchain path.
@@ -234,6 +237,7 @@ jobs:
           if-no-files-found: warn
 
   codetracer-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer (Windows; runquota-importing modules)
     runs-on: [self-hosted, windows, x64]
     # Not measured in CI yet. Basis: CodeTracer's env.ps1 limited to Nim and

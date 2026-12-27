@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Native macOS jobs retain their full gates while the fleet repair lands.
     # Owner: zah. Internal follow-up:
     # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
@@ -39,6 +40,7 @@ jobs:
       fallback: '["self-hosted","macos","arm64"]'
 
   choose-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The shared CI_RUNNER_MODE policy selects free hosted runners for public
     # repos by default and preserves the org-controlled self-hosted fallback.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
@@ -47,6 +49,7 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos]
     name: Lint
     strategy:
@@ -94,6 +97,7 @@ jobs:
           retention-days: 30
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux]
     name: Test
     strategy:
@@ -153,6 +157,7 @@ jobs:
           retention-days: 30
 
   test-release:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux]
     name: Test (release build)
     # `just test-release`: the same suite compiled with -d:release, in
@@ -200,6 +205,7 @@ jobs:
           retention-days: 30
 
   packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux]
     name: Packages (Linux)
     # `just build-package <channel>` and `just verify-package <channel>` for
@@ -247,6 +253,7 @@ jobs:
           retention-days: 30
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos]
     name: Nix Build
     strategy:

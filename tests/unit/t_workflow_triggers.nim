@@ -27,6 +27,39 @@ proc eventBlock(workflow: string): string =
   doAssert found, "workflow has no on: mapping"
   result = result.strip()
 
+const sameRepositoryGuard = "    if: github.event_name != 'pull_request' || " &
+  "github.event.pull_request.head.repo.full_name == github.repository"
+
+proc unguardedJobs(workflow: string): tuple[jobs: int, unguarded: seq[string]] =
+  ## The jobs that neither carry the guard nor name a GitHub-hosted image
+  ## outright. A runner chosen by an expression or by a called workflow can be
+  ## one of ours, so it counts as ours. A job's own keys are indented by four
+  ## spaces, which keeps a step's `if:` from passing for the job's.
+  var inJobs = false
+  var name = ""
+  var safe = false
+  template finish() =
+    if name.len > 0:
+      inc result.jobs
+      if not safe: result.unguarded.add name
+  for line in workflow.splitLines():
+    if line == "jobs:":
+      inJobs = true
+    elif not inJobs or line.strip().len == 0 or line.strip().startsWith("#"):
+      continue
+    elif line[0] != ' ':
+      break
+    elif line.startsWith("  ") and line[2] != ' ':
+      finish()
+      name = line.strip().strip(chars = {':'}, leading = false)
+      safe = false
+    elif line == sameRepositoryGuard:
+      safe = true
+    else:
+      for image in ["ubuntu-", "windows-", "macos-"]:
+        if line.startsWith("    runs-on: " & image): safe = true
+  finish()
+
 suite "workflow admission":
   test "documentation runs for dev and stable pushes and pull requests into them":
     let workflow = readFile(workflowDir / "docs-pages.yml")
@@ -132,3 +165,44 @@ suite "workflow admission":
       - 'flake.lock'
       - '.github/release.json'
       - '.github/workflows/windows-fleet-ship.yml'"""
+
+  test "a pull request from a fork starts no job on our own runners":
+    var jobs = 0
+    for kind, path in walkDir(workflowDir):
+      if path.splitFile().ext notin [".yml", ".yaml"]: continue
+      checkpoint path
+      let workflow = readFile(path)
+      # The condition is always true for `pull_request_target`, which also runs
+      # for forks, so no workflow may use that event.
+      check "pull_request_target" notin eventBlock(workflow)
+      if "\n  pull_request:" notin eventBlock(workflow): continue
+      let found = unguardedJobs(workflow)
+      check found.jobs > 0
+      check found.unguarded.len == 0
+      jobs += found.jobs
+    # The scan saw the jobs of ci.yml, ci-reprobuild.yml and downstream.yml.
+    check jobs >= 17
+
+  test "the scan for unguarded jobs sees a job without the guard":
+    let workflow = """jobs:
+  chooser:
+    uses: owner/repository/.github/workflows/choose.yml@main
+  guarded:
+""" & sameRepositoryGuard &
+        """
+
+    runs-on: [self-hosted, linux, x64]
+  hosted:
+    runs-on: ubuntu-latest
+  step-only:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+    """ & sameRepositoryGuard & """
+
+  computed:
+    runs-on: ${{ fromJSON(needs.chooser.outputs.runs_on) }}
+"""
+    let found = unguardedJobs(workflow)
+    check found.jobs == 5
+    check found.unguarded == @["chooser", "step-only", "computed"]

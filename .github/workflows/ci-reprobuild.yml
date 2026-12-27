@@ -33,6 +33,7 @@ concurrency:
 
 jobs:
   choose-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Shared public-repository routing, with the existing fleet fallback.
     # Native tests require distinct owner/group SIDs for their publication arm;
     # see issues/2026-09-29-windows-ci-bypasses-declared-tool-store.md.
@@ -42,6 +43,7 @@ jobs:
       fallback: '["self-hosted","windows","x64"]'
 
   choose-windows-arm:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Existing x64-emulation suite on a native ARM64 host; no backend port.
     # Temporary migration owner: zah. Internal follow-up:
     # 2026-09-29-windows-arm64-release-runner-migration
@@ -51,6 +53,7 @@ jobs:
       fallback: '["self-hosted","windows","arm64"]'
 
   choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Native macOS jobs retain their full gates while the fleet repair lands.
     # Owner: zah. Internal follow-up:
     # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
@@ -60,6 +63,7 @@ jobs:
       fallback: '["self-hosted","macos","arm64","nix-darwin"]'
 
   choose-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The shared CI_RUNNER_MODE policy selects free hosted runners for public
     # repos by default and preserves the org-controlled self-hosted fallback.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
@@ -68,6 +72,7 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos, choose-windows, choose-windows-arm]
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && '(x64 emulation)' || '' }}
     strategy:

@@ -57,6 +57,17 @@ Classes:
 | `test-downstream-windows` | ci | `downstream.yml` | `scripts/downstream_lane_windows.ps1 -Consumer` | The downstream lane's Windows legs: jobs `reprobuild-windows` and `codetracer-windows`, Windows x64, which call the driver directly from `pwsh`. |
 <!-- recipe-schedule:end -->
 
+## Pull Requests From Forks
+
+A job that can run on our own runners, and a job that chooses a runner, runs
+for a pull request only when its branch is in this repository. For a pull
+request from a fork these jobs are skipped, and GitHub reports a skipped job
+as successful, so a green result there says nothing about the change. To test
+such a change, a maintainer puts its commits on a branch of this repository.
+Jobs that name a GitHub-hosted image outright need not carry the condition.
+`tests/unit/t_workflow_triggers.nim` fails when a job of a workflow that runs
+on pull requests lacks the condition.
+
 ## What the Linux Runners Must Provide
 
 The Linux legs run on GitHub's hosted `ubuntu-24.04` and `ubuntu-24.04-arm`
@@ -132,13 +143,13 @@ publisher) were found downstream instead of here.
 
 So `.github/workflows/downstream.yml` builds and tests every consumer named in
 `.github/downstream-consumers` (today reprobuild and CodeTracer) at the
-consumer's `dev` head against each runquota pull request and each push to
-`dev`, on Linux x64 and on Windows x64. Everything the consumer builds against
-other than runquota stays at the consumer's own pins, so a red lane means this
-runquota commit breaks that consumer as it stands: the consumer moves with
-runquota, or the runquota change is reworked. The lane is never made green by
-dropping a consumer, narrowing a leg or skipping a test. It is not a required
-check.
+consumer's `dev` head against each runquota pull request from a branch of this
+repository and each push to `dev`, on Linux x64 and on Windows x64. Everything
+the consumer builds against other than runquota stays at the consumer's own
+pins, so a red lane means this runquota commit breaks that consumer as it
+stands: the consumer moves with runquota, or the runquota change is reworked.
+The lane is never made green by dropping a consumer, narrowing a leg or
+skipping a test. It is not a required check.
 
 - **Linux** (`just test-downstream <consumer>`, `scripts/downstream_lane.sh`):
   relocks the consumer's runquota flake input to this commit
