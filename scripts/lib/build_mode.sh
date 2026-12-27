@@ -19,6 +19,29 @@
 # The default belongs to the caller because the correct answer differs: a test
 # run wants debug's checks, a measurement wants the code that will ship.
 
+# A DEBUG TEST BUILD SAYS ITS OWN OPTIMISATION LEVEL, on Linux: `-Og`. It
+# used to say none, and then the toolchain picks one: in the Nix dev shell the
+# compiler wrapper adds `-O2`, because its fortify hardening needs an
+# optimiser, and that was about half of what compiling a test cost. `-Og` is
+# an optimiser too, so the fortified libc calls stay. A debug build is
+# therefore no evidence about code only `-O2` or `-O3` reorders: A CHANGE TO
+# ATOMICS, FENCES OR SHARED MEMORY NEEDS `just test-release` BEFORE IT LANDS.
+#
+# Only the default suite's builds (`run_tests.sh` sets RUNQUOTA_TEST_KNOBS=1;
+# RUNQUOTA_TEST_ROOT names a separate suite, which `test-release` does not
+# run). What `just build` makes can be packaged and keeps the toolchain's
+# level: NEITHER SUITE COMPILES THE APPS EXACTLY AS SUCH A PACKAGE HAS THEM
+# (`-O2` with strict aliasing; Nim's -d:release passes -fno-strict-aliasing).
+# Not on macOS, where no CI job runs the release suite.
+debug_test_build_flags() {
+  if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ] && [ -z "${RUNQUOTA_TEST_ROOT:-}" ] &&
+      [ "$(uname -s)" = Linux ]; then
+    nim_mode_flags=(--passC:-Og)
+  else
+    nim_mode_flags=()
+  fi
+}
+
 # Resolve the build mode from the environment, honouring a caller-supplied
 # default. Sets RUNQUOTA_RESOLVED_BUILD_MODE and nim_mode_flags.
 resolve_build_mode() {
@@ -27,7 +50,7 @@ resolve_build_mode() {
   case "${requested}" in
     ""|debug)
       RUNQUOTA_RESOLVED_BUILD_MODE=debug
-      nim_mode_flags=()
+      debug_test_build_flags
       ;;
     release)
       RUNQUOTA_RESOLVED_BUILD_MODE=release
