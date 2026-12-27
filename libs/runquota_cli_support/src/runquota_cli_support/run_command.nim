@@ -3,7 +3,8 @@
 ##
 ##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
 ##                [--expect-mem SIZE] [--state-dependent-peak]
-##                [--adapter NAME] [--cap] [--lane NAME] [--verbose]
+##                [--adapter NAME] [--cap] [--lane NAME] [--label TEXT]
+##                [--verbose]
 ##                -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
@@ -101,6 +102,16 @@
 ## lane it lands in the owner's `interactive` group. A name the group rule
 ## refuses is a bad argument, refused before anything starts.
 ##
+## LABEL. `--label TEXT` names this one run -- a job id, a ticket -- on its
+## lease, where `runquota leases` shows it, in place of the default `run
+## <program>`. It is never part of the stats key: runs with different labels
+## and one key are recorded and learned as one command (`runStatsKey`).
+## Callers that had only the key put each run's id into it, so no key ever
+## had a second run to learn from. The label takes letters, digits and
+## `. _ : / @ -`, at most 80 bytes (`runLabelProblem`); anything else is a bad
+## argument, refused before anything starts. It is one argument, shown as
+## given, and never read by a shell.
+##
 ## NESTED. Started under a parent lease (`RUNQUOTA_PARENT_LEASE`, which a
 ## supervising client exports to the tree it launches), the lease is a
 ## SUB-LEASE of that parent, taken out of the parent's width and memory and
@@ -193,6 +204,9 @@ type
       ## -1 until given, and then the default (`DefaultStopGraceMillis`).
       ## `--lane NAME`: the session group this step runs in, or "" to keep
       ## the inherited `RUNQUOTA_SESSION` (LANE above).
+    label*: string
+      ## `--label TEXT`: this run's name on its lease, or "" for the default
+      ## `run <program>` (LABEL above). Never part of the stats key.
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -356,6 +370,23 @@ proc resourcesAsked*(options: RunOptions): bool =
   options.widthGiven or options.cap or options.memoryGiven or
     options.expectedMemoryBytes > 0'u64
 
+const RunLabelMaxBytes* = 80
+  ## The longest `--label` taken (LABEL above).
+
+proc runLabelProblem*(text: string): string =
+  ## Why `text` is not a run label, or "" when it is one: 1 to
+  ## `RunLabelMaxBytes` bytes of ASCII letters, digits and `. _ : / @ -`.
+  ## The text itself is not repeated: a refused one may hold anything.
+  if text.len == 0:
+    return "a label must not be empty"
+  if text.len > RunLabelMaxBytes:
+    return "a label is at most " & $RunLabelMaxBytes & " bytes, got " &
+      $text.len
+  for ch in text:
+    if ch notin {'a'..'z', 'A'..'Z', '0'..'9', '.', '_', ':', '/', '@', '-'}:
+      return "a label takes only letters, digits and . _ : / @ -"
+  ""
+
 proc parseRunArgs*(args: seq[string]; options: var RunOptions;
                    error: var string): bool =
   options = RunOptions(minWidth: 1, stopGraceMillis: -1)
@@ -457,6 +488,18 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
         return false
       options.lane = args[i + 1]
       i += 2
+    of "--label":
+      # Checked here, before anything connects or starts: a label is shown
+      # wherever leases are listed, so only a short, plain form is taken.
+      if i + 1 >= args.len:
+        error = "--label needs a value"
+        return false
+      let problem = runLabelProblem(args[i + 1])
+      if problem.len > 0:
+        error = "--label: " & problem
+        return false
+      options.label = args[i + 1]
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -472,7 +515,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
       "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
       "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
-      "[--lane NAME] [--stop-grace SECONDS] -- COMMAND [ARG...]"
+      "[--lane NAME] [--stop-grace SECONDS] [--label TEXT] -- COMMAND [ARG...]"
     return false
   true
 
@@ -496,6 +539,17 @@ proc deriveStatsKey*(command: seq[string]; cwd: string): string =
   ## clients choose.
   let program = if command.len > 0: baseName(command[0]) else: "command"
   "run/" & program & "@" & projectNameOf(cwd)
+
+proc runStatsKey*(options: RunOptions; cwd: string): string =
+  ## The key the run is recorded and learned under: `--stats-key`, else the
+  ## derived one. `--label` never enters it (LABEL above).
+  if options.statsKey.len > 0: options.statsKey
+  else: deriveStatsKey(options.command, cwd)
+
+proc runLeaseLabel*(options: RunOptions): string =
+  ## The lease's label: `--label`, else `run <program>`.
+  if options.label.len > 0: options.label
+  else: "run " & baseName(options.command[0])
 
 proc preferredWidthFor*(options: RunOptions): int =
   ## The width asked for first: an explicit PREF, else the host default;
@@ -812,7 +866,7 @@ when defined(posix):
         createProcessGroup = false)
     let explicitWidth = use == bwuExplicit
     runInsideBridge(jobserver, "runquota run", clientVersion,
-      "run " & baseName(options.command[0]), statsKey, options.minWidth,
+      runLeaseLabel(options), statsKey, options.minWidth,
       preferred, explicitWidth, options.verbose, commandFor).code
 
 proc runRun*(args: seq[string];
@@ -837,9 +891,7 @@ proc runRun*(args: seq[string];
   # bridge, the unleased fallback -- then runs the command with it.
   if options.lane.len > 0:
     putEnv(SessionGroupEnvVar, options.lane)
-  let statsKey =
-    if options.statsKey.len > 0: options.statsKey
-    else: deriveStatsKey(options.command, getCurrentDir())
+  let statsKey = runStatsKey(options, getCurrentDir())
   let adapterIndex = chooseAdapter(options)
   let adapters = registry()
 
@@ -935,7 +987,7 @@ proc runRun*(args: seq[string];
   try:
     pressure.noteRequested()
     let preferred = preferredWidthFor(options)
-    let label = "run " & baseName(options.command[0])
+    let label = runLeaseLabel(options)
     if parent.isSome and client.supportsSubLeases():
       # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
       # width this tree may use, and the host may have nothing else left.

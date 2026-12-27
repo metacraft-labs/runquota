@@ -517,7 +517,7 @@ const
     "    the need_runs runs read to their end; null is not measured\n"),
     VerbHelp(verb: "run",
       synopsis:
-    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--verbose] -- COMMAND [ARG...]\n" &
+    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
@@ -530,6 +530,9 @@ const
     "    learned from its history.\n" &
     "    --lane NAME runs the step in session group NAME (its lane) and gives\n" &
     "    the command RUNQUOTA_SESSION=NAME, in place of an inherited one.\n" &
+    "    --label TEXT names this run on its lease (runquota leases); never\n" &
+    "    part of the stats key, so runs with different labels and one key\n" &
+    "    are learned together. Letters, digits and . _ : / @ -, 80 at most.\n" &
     "    Exits with the command's\n" &
     "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
     "    cannot start\n",
@@ -538,7 +541,9 @@ const
     "    --width N|MIN:PREF       CPU slots to ask for (default 1)\n" &
     "    --mem SIZE               memory to reserve (e.g. 512M, 2GiB, 4GB;\n" &
     "                             default 128 MiB); a larger learned figure\n" &
-    "                             for KEY raises it\n" &
+    "                             for KEY raises it. --mem is the lease's\n" &
+    "                             reservation, --expect-mem the run's expected\n" &
+    "                             peak: the run is admitted at the larger one\n" &
     "    --stats-key KEY          the key the run is recorded and learned\n" &
     "                             under (default run/<program>@<checkout>)\n" &
     "    --expect-mem SIZE        the run's expected peak: admits it at SIZE,\n" &
@@ -553,6 +558,8 @@ const
     "    --stop-grace SECONDS     how long a stopped step may take to end\n" &
     "                             before its cgroup is killed (default 5;\n" &
     "                             RUNQUOTA_STOP_GRACE)\n" &
+    "    --label TEXT             this run's name on its lease (default\n" &
+    "                             run <program>); not part of KEY\n" &
     "    --verbose, -v            say what was granted and passed\n" &
     "  exit status: COMMAND's; 1 no lease; 2 usage error; 127 COMMAND\n" &
     "    cannot start. --help after -- is COMMAND's, not runquota's\n" &

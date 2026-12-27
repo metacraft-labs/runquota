@@ -221,6 +221,40 @@ suite "run argument rules":
     check options.stateDependentPeak
     check options.command == @["cargo", "build"]
 
+  test "--label names the lease and never enters the stats key":
+    var options: RunOptions
+    var error = ""
+    # Absent: the default label, and the key as before.
+    check parseRunArgs(@["--stats-key", "k", "--", "/bin/sh", "-c", "x"],
+      options, error)
+    check options.label == ""
+    check runLeaseLabel(options) == "run sh"
+    check runStatsKey(options, "/work/proj") == "k"
+    # Given: the label replaces the default; the key is unchanged, given or
+    # derived.
+    check parseRunArgs(@["--stats-key", "k", "--label", "job-1", "--",
+      "/bin/sh", "-c", "x"], options, error)
+    check runLeaseLabel(options) == "job-1"
+    check runStatsKey(options, "/work/proj") == "k"
+    var plain, labelled: RunOptions
+    check parseRunArgs(@["--", "cargo", "test"], plain, error)
+    check parseRunArgs(@["--label", "nightly:2/x@y.z_w", "--", "cargo",
+      "test"], labelled, error)
+    check runStatsKey(labelled, "/work/proj") ==
+      runStatsKey(plain, "/work/proj")
+    check "nightly" notin runStatsKey(labelled, "/work/proj")
+    # The form: 1 to 80 bytes of letters, digits and . _ : / @ -.
+    check runLabelProblem("Job_1.a:b/c@d-e") == ""
+    check runLabelProblem(repeat('a', RunLabelMaxBytes)) == ""
+    for bad in ["", "a b", "x;y", "x|y", "x&y", "x>y", "x\ny", "a*", "$x",
+                "`x`", "\xC3\xA9", repeat('a', RunLabelMaxBytes + 1)]:
+      check runLabelProblem(bad).len > 0
+      check not parseRunArgs(@["--label", bad, "--", "true"], options, error)
+      check error.startsWith("--label")
+      # The refused text is not repeated in the message.
+      if bad.len > 2: check bad notin error
+    check not parseRunArgs(@["--label"], options, error)
+
   test "--io-class declares the class; absent, nothing is declared":
     # Beside the learned I/O class, `runquota run` gains
     # `--io-class normal|io-heavy|exclusive-io` for an explicit choice.
