@@ -40,6 +40,7 @@
 import std/[algorithm, options, strutils, tables]
 
 from runquota_codec import jsonEscape
+from runquota_core/utf8_text import repairedUtf8
 
 import ./extensions, ./sqlite_cli, ./store, ./types
 
@@ -656,7 +657,9 @@ proc exportRowJson*(columns: seq[ExportColumn];
     parts.add(jsonEscape(column.name) & ":" &
       (if cell.isNull: "null"
         elif cell.kind == exportInt: cell.text
-        else: jsonEscape(cell.text)))
+        # Stored text an older daemon took unchecked (a session name, a
+        # command id) may hold bytes that are not UTF-8: shown as U+FFFD.
+        else: jsonEscape(repairedUtf8(cell.text))))
   "{" & parts.join(",") & "}"
 
 proc queryExport*(store: ObservationStore;

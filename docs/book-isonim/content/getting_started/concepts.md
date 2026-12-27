@@ -52,6 +52,13 @@ RunQuota client below it sends that name when it registers its session. A
 client that names no group — including every client from before groups existed
 — joins its user's `interactive` group.
 
+A group name, and the name a client registers its session under, must be
+valid UTF-8 with no control characters: the tools of the session's owner and
+of the host's administrators read the session name in `runquota sessions
+--json` and the group name in `runquota status --json`. The daemon refuses to
+register a session with any other name; for a group name the client library
+refuses it before it sends it.
+
 A group carries two attributes that its launcher sets and may change while it
 runs:
 
@@ -225,6 +232,14 @@ may have ended before its real work. It can raise it, because memory it used
 was really needed.
 One out-of-memory kill is recorded and changes nothing; a second among the
 last 8 runs doubles the figure.
+
+A stats key is a hint, so it never fails a lease request. A key longer than 64
+bytes is cut before the character that its 64th byte would split. A byte that
+is not UTF-8 becomes U+FFFD. One consequence: two keys that differ only past
+their 64th byte, or only in such bytes, become the same key and share one
+estimate. A key that an older daemon stored with such bytes keeps its row,
+which `runquota estimates --json` shows with U+FFFD; a request with the same
+bytes now reaches the repaired key, which is learned anew.
 
 ## Published aggregate table
 

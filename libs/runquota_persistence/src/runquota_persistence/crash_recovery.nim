@@ -108,6 +108,7 @@
 import std/[options, os, sets, strutils, sysrand, tables, times]
 
 from runquota_core/types import IoClass, LeasePurpose, PriorityClass
+from runquota_core/utf8_text import utf8Cut
 
 const leaseFileSupported* = defined(linux) or defined(macosx) or
   defined(windows)
@@ -489,12 +490,7 @@ func labelCut*(label: string; room: int): int =
   ## label no strict reader can decode. A character is at most four bytes,
   ## so at most three continuation bytes are stepped back over. The one
   ## place a label is shortened: `layoutOf` asks it for every record.
-  result = max(0, min(room, label.len))
-  var back = 0
-  while result > 0 and result < label.len and back < 3 and
-      (ord(label[result]) and 0xC0) == 0x80:
-    dec result
-    inc back
+  utf8Cut(label, room)
 
 type RecordLayout = object
   ## What of a record's variable part is stored in a slot.

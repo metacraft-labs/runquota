@@ -7,6 +7,7 @@ import runquota_codec
 import runquota_ladder
 import runquota_core
 import runquota_core/identity_ids
+import runquota_core/utf8_text
 
 export protocolTypes
 export identity_ids
@@ -1376,6 +1377,16 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
     w.writeU64(msg.expectedMemory.bytes)
   w.data
 
+proc wireStatsId*(raw: string): string =
+  ## A command stats id as the daemon takes it from a request: each byte
+  ## that does not start a valid UTF-8 sequence becomes U+FFFD, and the
+  ## result is cut to `MaxCommandStatsIdBytes` before the character the cap
+  ## would split. The id is a grouping hint, so neither fails a request;
+  ## two ids that differ only in such bytes, or past the cap, group as one.
+  result = repairedUtf8(raw)
+  if result.len > MaxCommandStatsIdBytes:
+    result.setLen(utf8Cut(result, MaxCommandStatsIdBytes))
+
 proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   var r = reader(payload)
   var id: uint64
@@ -1395,9 +1406,9 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   # message that would reject the WHOLE batch and stall the caller's entire
   # build over one non-essential field — and it is asymmetric with ``label``,
   # which carries no length cap. ``readBytes`` has already consumed the full
-  # field, so truncating to the cap here is frame-alignment-safe.
-  if commandStatsId.len > MaxCommandStatsIdBytes:
-    commandStatsId.setLen(MaxCommandStatsIdBytes)
+  # field, so truncating to the cap here is frame-alignment-safe. Nor does
+  # a byte that is not UTF-8 fail it: the id is repaired (`wireStatsId`).
+  commandStatsId = wireStatsId(commandStatsId)
   if not r.readResourceVector(resources): return false
   if not r.readDeadline(deadline): return false
   if not r.readU32(priorityRaw): return false
@@ -1495,9 +1506,9 @@ proc readLeaseCandidate(r: var BinaryReader;
   # message that would reject the WHOLE batch and stall the caller's entire
   # build over one non-essential field — and it is asymmetric with ``label``,
   # which carries no length cap. ``readBytes`` has already consumed the full
-  # field, so truncating to the cap here is frame-alignment-safe.
-  if commandStatsId.len > MaxCommandStatsIdBytes:
-    commandStatsId.setLen(MaxCommandStatsIdBytes)
+  # field, so truncating to the cap here is frame-alignment-safe. Nor does
+  # a byte that is not UTF-8 fail it: the id is repaired (`wireStatsId`).
+  commandStatsId = wireStatsId(commandStatsId)
   if not r.readResourceVector(resources): return false
   if not r.readDeadline(deadline): return false
   if not r.readU32(priorityRaw): return false
@@ -1557,9 +1568,9 @@ proc decodeRequestSubLease*(payload: string;
   if not r.readU64(decoded.clientCandidateId): return false
   if not r.readString(decoded.label): return false
   if not r.readBytes(decoded.commandStatsId): return false
-  # Truncated, not refused, for the reason `decodeLeaseRequest` gives.
-  if decoded.commandStatsId.len > MaxCommandStatsIdBytes:
-    decoded.commandStatsId.setLen(MaxCommandStatsIdBytes)
+  # Repaired and truncated, not refused, for the reason
+  # `decodeLeaseRequest` gives.
+  decoded.commandStatsId = wireStatsId(decoded.commandStatsId)
   if not r.readU32(decoded.cpuMinMilli): return false
   if not r.readU32(decoded.cpuPreferredMilli): return false
   if not r.readU64(decoded.memoryBytes): return false
@@ -2745,6 +2756,9 @@ proc decodeDeferredObservations*(payload: string;
     var kindRaw, exitCode, signal: uint32
     if not r.readString(record.label): return false
     if not r.readBytes(record.commandStatsId): return false
+    # Repaired as a lease request's is, so the record groups with it; not
+    # cut, as it never was.
+    record.commandStatsId = repairedUtf8(record.commandStatsId)
     if not r.readU64(record.startedAtUnixMillis): return false
     if not r.readU64(record.finishedAtUnixMillis): return false
     if not r.readU32(kindRaw): return false
@@ -3083,8 +3097,8 @@ proc decodeStatsQuery*(payload: string; msg: var StatsQueryMessage): bool =
   if not r.readU32(subjectRaw): return false
   if subjectRaw > uint32(ord(high(StatsSubject))): return false
   if not r.readBytes(statsKey): return false
-  if statsKey.len > MaxCommandStatsIdBytes:
-    statsKey.setLen(MaxCommandStatsIdBytes)
+  # The key names what a lease request's id became (`wireStatsId`).
+  statsKey = wireStatsId(statsKey)
   if not r.readU32(scopeRaw): return false
   # A SCOPE THE DAEMON DOES NOT KNOW IS REFUSED, NOT DEFAULTED. Defaulting
   # an unrecognised widening request to the narrow value would be safe;
@@ -4174,6 +4188,9 @@ proc decodeExpectGrowth*(payload: string; msg: var ExpectGrowthMessage): bool =
   var decoded: ExpectGrowthMessage
   var actionRaw: uint8
   if not r.readBytes(decoded.commandStatsId): return false
+  # Repaired, so a declaration names the row a lease request with the same
+  # bytes is grouped under; the length is still the daemon's to refuse.
+  decoded.commandStatsId = repairedUtf8(decoded.commandStatsId)
   if not r.readU8(actionRaw): return false
   if actionRaw > uint8(ord(high(ExpectGrowthAction))): return false
   decoded.action = ExpectGrowthAction(int(actionRaw))

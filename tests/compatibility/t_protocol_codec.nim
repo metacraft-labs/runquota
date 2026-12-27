@@ -418,6 +418,32 @@ suite "RQSP protocol and codec":
     check decoded.candidates[0].commandStatsId.len == MaxCommandStatsIdBytes
     check decoded.candidates[0].commandStatsId == longId[0 ..< MaxCommandStatsIdBytes]
 
+  test "a command stats id that is not UTF-8 is repaired, and cut at a character, never refused":
+    # The id is a grouping hint: a byte that is not UTF-8 becomes U+FFFD,
+    # and the cap never splits a character (`wireStatsId`).
+    const Replacement = "\xEF\xBF\xBD"
+    check wireStatsId("plain") == "plain"
+    check wireStatsId("k\xFFk") == "k" & Replacement & "k"
+    # A two-byte character on bytes 63 and 64: cut before it.
+    check wireStatsId(repeat('x', 63) & "\xC3\xA9tail") == repeat('x', 63)
+    # A repair that grows past the cap is cut too.
+    check wireStatsId(repeat('\xFF', 30)).len ==
+      (MaxCommandStatsIdBytes div 3) * 3
+    var request = resourceRequest("label", milliCpu(1000), bytes(128))
+    request.commandStatsId = repeat('x', 63) & "\xC3\xA9" & "\xFF"
+    let offer = CandidateOfferMessage(sessionId: sessionId(1),
+      candidates: @[toCandidate(7'u64, request)])
+    var decoded: CandidateOfferMessage
+    check decodeCandidateOffer(encodeCandidateOffer(offer), decoded)
+    check decoded.candidates.len == 1
+    check decoded.candidates[0].commandStatsId == repeat('x', 63)
+    # ExpectGrowth repairs but does not cut: the daemon refuses a long id.
+    let growth = ExpectGrowthMessage(commandStatsId: "g\xFF",
+      action: egQuery)
+    var decodedGrowth: ExpectGrowthMessage
+    check decodeExpectGrowth(encodeExpectGrowth(growth), decodedGrowth)
+    check decodedGrowth.commandStatsId == "g" & Replacement
+
   test "RetireDaemon and its answer round trip, and an unknown decision is refused":
     # The request a client sends to make a daemon from another build make way,
     # and the answer it acts on.

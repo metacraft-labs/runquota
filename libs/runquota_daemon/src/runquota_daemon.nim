@@ -4848,6 +4848,13 @@ proc recentFinishesJson(finishes: openArray[MemoryFinish]): string =
         $finish.leaseMemoryBytes & "}")
   result.add("]")
 
+proc storedText(text: string): string =
+  ## `text` read back from the estimate database, as a JSON string. A row an
+  ## older daemon wrote may hold bytes that are not UTF-8 (ids were not
+  ## repaired then): they are shown as U+FFFD here, and the row itself, its
+  ## key included, is kept as it was.
+  jsonEscape(repairedUtf8(text))
+
 proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`). The figures are the
   ## host's, as the estimate path is (a command's cost is a property of the
@@ -4887,11 +4894,11 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       continue
     let shown = taught(row.taughtBy)
     let scopeText =
-      if shown: "\"scope\":" & jsonEscape(row.scope)
+      if shown: "\"scope\":" & storedText(row.scope)
       else: "\"scope\":null,\"scope_withheld\":true"
     let text = "{" &
       scopeText & "," &
-      "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
+      "\"command_stats_id\":" & storedText(row.commandStatsId) & "," &
       "\"conservative_memory_bytes\":" & $row.conservativeMemoryBytes & "," &
       "\"recent_peak_memory_bytes\":" & $row.recentPeakMemoryBytes & "," &
       "\"sample_count\":" & $row.sampleCount & "," &
@@ -4908,7 +4915,7 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       # row is learned under `session:<name>` of the finishing session), so
       # it is withheld exactly where the scope is.
       "\"max_peak_session\":" &
-        (if shown: jsonEscape(row.maxPeakSession) else: "null") & "," &
+        (if shown: storedText(row.maxPeakSession) else: "null") & "," &
       # THE CORROBORATED PEAK and what it is computed from: the window of
       # run peaks, oldest first, and the recent finishes the kill rule
       # counts (`memory_caps.corroboratedAdmissionBytes`).
@@ -4930,7 +4937,7 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       result.add(",")
     first = false
     result.add("{" &
-      "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
+      "\"command_stats_id\":" & storedText(row.commandStatsId) & "," &
       "\"declared_cap_bytes\":" & $row.declaredCapBytes & "," &
       "\"declared_by_uid\":" & $row.declaredByUid & "," &
       "\"declared_unix_millis\":" & $row.declaredUnixMillis &
@@ -11075,6 +11082,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           diagInvalidArgument, "invalid session group: " & problem,
           "the group comes from RUNQUOTA_SESSION"))
         return
+    # The session's name is shown in `runquota sessions --json` to its
+    # owner and to host administrators, so it must be text a strict reader
+    # can decode.
+    let badName = utf8Problem("a session name", msg.name)
+    if badName.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "invalid session name: " & badName,
+        "the name is the tool that registers the session"))
+      return
     when ClassSocketsServed:
       # WHO MAY CLAIM A CLASS IS THE SOCKET THE CONNECTION ARRIVED ON
       # (`runquota_daemon/class_claims`): the kernel decided at `connect(2)`,

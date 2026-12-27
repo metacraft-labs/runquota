@@ -53,6 +53,7 @@ import pinned_cpu_pressure
 import owner_uid
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
+import strict_utf8
 
 const
   SeedKey = "cli/seed-suite"
@@ -671,6 +672,57 @@ suite "stats_cli_verbs":
           total += entry["sample_count"].getInt
       check total == 3
       check "never combined" in wide.outText
+    finally:
+      daemon.stop()
+      closePooledConnections(dbPath)
+
+  # -------------------------------------------------------------------------
+  # A key an older daemon stored with a byte that is not UTF-8 is shown with
+  # U+FFFD: `stats top --json` stays readable for strict readers.
+  # -------------------------------------------------------------------------
+
+  test "a stored key that is not UTF-8 is shown repaired, never as its bytes":
+    const OldKey = "old\xFFkey"
+    const Replacement = "\xEF\xBF\xBD"
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("utf8key")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let dbPath = state / "observations" / "observations.sqlite3"
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id",
+       "--ambient-sample-interval-millis", "0"])
+    try:
+      var client = connectDefault()
+      client.completeOneExecution(SeedKey, 20)
+      let realRows = waitForExecutions(dbPath, 1)
+      check realRows.len >= 1
+      client.close()
+      # The row as a daemon from before stats ids were repaired stored it:
+      # through the store library, as the daemon writes, on the live
+      # profile and owned by the caller, so `top` shows it.
+      let store = openObservationStore(dbPath)
+      store.insertSynthetic(realRows[0].hostId, realRows[0].runId, [
+        SyntheticRow(suffix: "u1", statsKey: OldKey,
+          profileId: realRows[0].hardwareId.get,
+          ownerUid: some(callerOwnerUid()), durationMillis: 100,
+          termination: tExited, exitStatus: 0, completeness: ccComplete)])
+      let top = runCli("stats", "top", "--json")
+      check top.code == 0
+      check strictUtf8(top.outText)
+      check ("old" & Replacement & "key") in top.outText
+      # CONTROL: the valid key beside it is shown exactly.
+      check SeedKey in top.outText
+      # Asked for by its bytes, the key is repaired on the wire (the
+      # concepts page's consequence): the answer is valid UTF-8 too.
+      let named = runCli("stats", "top", OldKey, "--json")
+      check strictUtf8(named.outText)
+      check "\xFF" notin named.outText
     finally:
       daemon.stop()
       closePooledConnections(dbPath)

@@ -228,7 +228,9 @@ when defined(linux) or defined(macosx):
         useDaemon(socket)
         var client = connectDefault()
         defer: client.close()
-        let names = ["plain", "quote\"d", "back\\slash", "not-utf8-\xff\xfe"]
+        # A name that is not UTF-8 is refused at registration (t_names_utf8);
+        # the `group_hex` label for one is t_capacity_metrics' case.
+        let names = ["plain", "quote\"d", "back\\slash", "\xC3\xA9tude"]
         for name in names:
           var session = client.registerSession("capacity", "0.1.0",
             SessionGroupDeclaration(name: name))
@@ -276,8 +278,8 @@ when defined(linux) or defined(macosx):
         check "runquota_group_cpu_used_seconds_total{owner_uid=\"" in text
         check "group=\"quote\\\"d\"" in text
         check "group=\"back\\\\slash\"" in text
-        check "group_hex=\"" & toHex("not-utf8-\xff\xfe").toLowerAscii() &
-          "\"" in text
+        check "group=\"\xC3\xA9tude\"" in text
+        check "group_hex=" notin text
         check "runquota_host_cpu_used_seconds_total 6.000000" in text
         check "runquota_host_finished_leases_total{totals=\"missing\"} 4" in text
         let status = rawCapacity(socket)

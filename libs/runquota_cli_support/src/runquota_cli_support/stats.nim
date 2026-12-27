@@ -80,6 +80,7 @@ import std/[algorithm, json, math, strutils, tables, times]
 
 from runquota_codec import jsonEscape
 import runquota_core
+from runquota_core/utf8_text import repairedUtf8
 import runquota_protocol
 
 type
@@ -747,7 +748,7 @@ proc metadataJson(view: StatsAnswerView): string =
   for caveat in view.caveats:
     caveats.add(jsonEscape(caveat))
   "\"verb\":" & jsonEscape($view.verb) &
-    ",\"stats_key\":" & jsonEscape(view.statsKey) &
+    ",\"stats_key\":" & jsonEscape(repairedUtf8(view.statsKey)) &
     ",\"status\":" & jsonEscape($view.status) &
     ",\"exit_code\":" & $exitCode(view.status) &
     ",\"capture_enabled\":" & (if view.captureEnabled: "true" else: "false") &
@@ -779,7 +780,9 @@ proc renderJson*(view: StatsAnswerView): string =
     for group in view.groups:
       var rows: seq[string] = @[]
       for entry in group.rankings:
-        rows.add("{\"stats_key\":" & jsonEscape(entry.statsKey) &
+        # A key an older daemon recorded may hold bytes that are not
+        # UTF-8; the JSON shows them as U+FFFD.
+        rows.add("{\"stats_key\":" & jsonEscape(repairedUtf8(entry.statsKey)) &
           ",\"sample_count\":" & $entry.sampleCount &
           ",\"total_duration_millis\":" & $entry.totalDurationMillis &
           ",\"max_duration_millis\":" & $entry.maxDurationMillis & "}")

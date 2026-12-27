@@ -15,7 +15,7 @@
 ## NO MOCKS: the real codec over real byte strings, and the client library's
 ## environment reader over the real process environment.
 
-import std/[os, unittest]
+import std/[os, strutils, unittest]
 
 import runquota_client
 import runquota_codec
@@ -112,4 +112,9 @@ suite "session group codec":
     check sessionGroupNameProblem("host:3").len == 0
     check sessionGroupNameProblem("").len > 0
     check sessionGroupNameProblem("a\nb").len > 0
+    # Strict UTF-8: the owner's and administrators' tools read the name in
+    # `status --json`.
+    check sessionGroupNameProblem("lane-\xC3\xA9").len == 0
+    for bad in ["lane-\xFF", "x\xED\xA0\x80", "cut\xE2\x82"]:
+      check "must be valid UTF-8" in sessionGroupNameProblem(bad)
     check sessionGroupNameProblem(newString(MaxSessionGroupBytes + 1)).len > 0

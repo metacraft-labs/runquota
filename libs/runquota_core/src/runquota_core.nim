@@ -3,6 +3,7 @@ from std/os import getAppFilename
 import runquota_core/types
 import runquota_core/memory_cap
 import runquota_core/source_commit
+import runquota_core/utf8_text
 
 export types, memory_cap, source_commit
 
@@ -77,7 +78,8 @@ proc classNameProblem*(name: string): string =
 proc sessionGroupNameProblem*(name: string): string =
   ## Why `name` cannot be a session group name, or "" when it can. Empty is
   ## not a name (it means "no group" on the wire); control bytes would make
-  ## the name unprintable in `runquota status`.
+  ## the name unprintable in `runquota status`, and bytes that are not
+  ## UTF-8 would make `runquota status --json` unreadable for strict readers.
   if name.len == 0:
     return "a session group name must not be empty"
   if name.len > MaxSessionGroupBytes:
@@ -86,4 +88,4 @@ proc sessionGroupNameProblem*(name: string): string =
   for ch in name:
     if ord(ch) < 0x20 or ord(ch) == 0x7f:
       return "a session group name must not contain control characters"
-  ""
+  utf8Problem("a session group name", name)
