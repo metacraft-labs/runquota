@@ -1,0 +1,95 @@
+#+TITLE: A queued lease request waited 38 minutes with no lease held, and nothing said why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: runquota @ 6807c175a
+  :area: libs/runquota_daemon/src/runquota_daemon.nim
+  :END:
+
+* Observed
+
+  Seen on 2026-12-23 with the system =runquotad= 0.1.3 of a shared x86_64
+  Linux build host. Its build was identified as =6807c175a= by the git blob
+  ids of =runquota_daemon.nim=, =runquota_daemon/types.nim= and
+  =runquota.nimble=.
+
+  =runquota jobserver --width 1:32 -- <command>= (no =--mem=, so 512 MiB per
+  slot) was started from a non-interactive shell, with standard error not a
+  terminal. Its lease request stayed queued for about 38 minutes, until the
+  command was stopped. During the wait, =runquota status= showed:
+
+  - leases 0, held 0 (what granted leases hold; the plain output does not
+    count the requests a pressure gate holds);
+  - the requesting user's interactive owner with queued 1, active 0;
+  - memory pressure low.
+
+  The bridge printed nothing: at that revision it announced a queued request
+  only when standard error was a terminal. That part is fixed: =runquota
+  jobserver= now says why a request waits, off a terminal too. =runquota run=
+  and =runquota acquire= still wait without a word.
+
+  The cause of the wait is unknown.
+
+* Expected
+
+  - A request that fits an empty ledger is granted.
+  - Otherwise the reason it waits is visible to whoever started it, whether
+    or not standard error is a terminal.
+
+* Evidence
+
+  Host metrics for the window (5-minute averages): available memory 14 to
+  31 GiB; CPU pressure 5 to 12 %. The CPU gate's defaults at that revision
+  are 22 % (closes) and 14 % (opens); the host's own settings were not
+  saved. The next day the same daemon process, not restarted, granted the
+  same user a lease in 3 ms.
+
+  The rest is by reading the code at =6807c175a=. Later revisions have more
+  reasons to wait, for example host load and room for a memory cap.
+
+  It was not the CPU pressure gate. =cpuGateInForce= returns false while the
+  CPU charged to resource-active host leases (=hostChargedCpuMilli=) is under
+  =effectivePressureFloorMilli=, which is by default at least one slot and
+  never 0. With no lease the charge is 0, so the gate holds nothing.
+
+  Admission passes ran throughout. The daemon answers every =GrantNext= at
+  once, with an empty batch if nothing was granted (=grantNextDecisions= runs
+  =tryPromoteQueued= first), and =requestLeaseWaiting= polls every 50 ms by
+  default. So each pass passed over the request, or ended before it. What can
+  do that in =tryPromoteQueuedOnce= with no lease held:
+
+  - =leaseFile.refusesGrants= (a lease file the daemon cannot read or create
+    stops every grant) or =leaseFile.hasFreeSlot= false; both end the pass;
+  - =benchmarkGateAllows= (benchmark isolation);
+  - =pressureAllows= (memory pressure, or a required pressure signal that is
+    missing);
+  - =fitsNow= false on an empty ledger (the CPU of the machine or of the
+    share group, memory, I/O slots, the owner's named pools, or what the
+    reservations of other classes keep);
+  - =fitsBackfillRoom= (room kept for another queued request);
+  - =fitMemoryWidth= (host memory, including memory set aside for a starved
+    request). A request for 512 MiB is large enough to be judged by it;
+  - =ioGateInForce=, for an I/O-heavy request only, and by default for about
+    10 s (=admission.pressure-max-hold=).
+
+  The daemon keeps a reason in the lease's =queueDiagnostic=, which =runquota
+  leases --json= shows while the request is queued. It names some of these
+  cases; others share the text "waiting for resource budget". No =--json=
+  output was saved, and the daemon had logged nothing in the window, so the
+  reason could not be recovered.
+
+* Suggested direction
+
+  While a request is queued like this, save =runquota leases --json= (the
+  =diagnostic= of the queued lease) and =runquota status --json=, which has
+  the gates' counts. Then fix the cause found that way, with a test that
+  fails without the fix.
+
+  Let =runquota run= and =runquota acquire= say once, after a threshold, that
+  their request is queued and why, as =runquota jobserver= does.
+
+* Related
+
+  None.
