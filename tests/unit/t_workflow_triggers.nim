@@ -219,9 +219,11 @@ suite "workflow admission":
 
   test "a pull request never gets the cache token that can push":
     ## Written with the pull request in the `&&` arm, the expression would
-    ## fall back to the push token whenever the pull-only one is empty.
+    ## fall back to the push token whenever the pull-only one is empty. Every
+    ## other event takes the pull-only token too, when there is one.
     const token = "attic-token: ${{ github.event_name != 'pull_request' && " &
-      "secrets.ATTIC_TOKEN || secrets.ATTIC_PULL_TOKEN }}"
+      "(secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || " &
+      "secrets.ATTIC_PULL_TOKEN }}"
     var tokens = 0
     for kind, path in walkDir(workflowDir):
       if path.splitFile().ext notin [".yml", ".yaml"]: continue
