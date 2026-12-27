@@ -1,0 +1,79 @@
+#+TITLE: In a user namespace without root, the daemon ignores every host file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ fc167afb
+  :area: libs/runquota_daemon/src/runquota_daemon/host_file_trust.nim
+  :END:
+
+* Observed
+
+  =tests/integration/t_class_sockets.nim= fails at =fc167afb= in 7 of its 8
+  cases. The same test text passes in all 8 at =557f5c36=, on the same Linux
+  host, with the same runner (=scripts/run_tests.sh=).
+
+  The test starts =runquotad= in a user namespace that maps accounts from
+  the subordinate id range, but not the host's root, and names a host file
+  with =--host-config=. The daemon does not use the file. Its listening line
+  says why:
+
+  #+begin_example
+  HOST FILE IGNORED: <file> is ignored and the built-in defaults are used:
+  / is owned by uid 65534; only an administrator (root) may be able to change
+  the host file and every folder on its path
+  #+end_example
+
+  With the defaults there are no declared classes, so no class socket is made
+  and the cases that need one fail.
+
+* Expected
+
+  A daemon started in such a namespace with a host file that nobody but its
+  own administrator can change uses that file, and the seven cases pass.
+
+* Cause
+
+  =e655573a= (2026-12-25: the host file is read only if administrators
+  alone can change it) walks the path from =/= and accepts a folder owned by
+  uid 0, or by the reading account for a file it names itself. In a user
+  namespace an owner that has no mapping is shown as the overflow uid, 65534
+  by default. The host's root is such an owner there, so the walk refuses =/=
+  itself, whatever file is named.
+
+* What it affects
+
+  - A =runquotad= from =e655573a= or later that is started inside such a
+    namespace, for example in a rootless container or a sandbox: it runs with
+    the built-in defaults, without the classes, pools and budgets of its file.
+  - The =runquota= command there: =config show= reports the file as ignored,
+    and other commands print that warning. At =fc167afb=, jobs were compared
+    with the commands of =8d9564b7= and of an earlier build, inside and
+    outside such a namespace. Waiting, refused, leased and unleased jobs
+    behaved the same.
+  - A daemon outside a user namespace is not affected.
+
+  Not tested: a container that runs a =runquotad= of its own with a host file
+  of its own.
+
+* Before a daemon with this rule is rolled out
+
+  Before a =runquotad= from =fc167afb= or later is installed on a host or
+  becomes the revision Reprobuild pins, two things are settled:
+
+  - this issue;
+  - the rule that a job without a stated, learned or declared size starts
+    only when 1 GiB of the budget is free, or a sixteenth of the budget on a
+    machine under 16 GiB (usage guide, =cli.md=): whether
+    that amount keeps such jobs waiting too long on a busy host.
+
+* The test stays as it is
+
+  =t_class_sockets= is neither skipped nor given other expectations. It stays
+  red until the daemon's behaviour or the test's namespace is settled:
+
+  - give the test's namespace a root folder that its own administrator owns,
+    which leaves the rule as it is; or
+  - define what the rule says about an owner the namespace cannot name. That
+    changes which files the daemon trusts, so it needs a review of its own.
