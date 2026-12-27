@@ -259,7 +259,7 @@ runquota acquire --cpu 4000 --mem 2gib -- cargo build --release
 |---|---|---|
 | `--cpu MILLI` | `1000` | Milli-CPU: `1000` is one logical CPU, so `--cpu 2` reserves 0.002 of a CPU, not two. |
 | `--mem SIZE` | 128 MiB | Memory the lease declares, as a [size](#sizes). A lease from the host asks for the larger of this and the largest peak recorded for the `--stats-key`. |
-| `--label TEXT` | `debug` | Shows up in `runquota leases`. |
+| `--label TEXT` | `debug` | Shows up in `runquota leases`. Any text that is valid UTF-8: the daemon refuses a lease whose label is not, as it would make `runquota leases --json` unreadable for strict readers. |
 | `--machine ID` | `local` | Which configured machine to draw from. |
 | `--stats-key KEY` | none | Keys the [estimate](/getting_started/concepts#estimate) lookup and the recorded row. Without `--mem`, a lease from the host is sized by the estimate alone when there is one. |
 | `--benchmark` | off | Marks the lease as a benchmark and waits for a grant rather than giving up if queued. |

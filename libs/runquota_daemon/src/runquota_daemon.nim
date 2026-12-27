@@ -32,6 +32,7 @@ import runquota_daemon/host_link
 import runquota_daemon/memory_caps
 import runquota_daemon/learned_width
 import runquota_daemon/memory_fit
+import runquota_daemon/label_text
 import runquota_admission
 import runquota_codec
 import runquota_core
@@ -11162,6 +11163,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         frame.header.requestId, msg.sessionId):
       daemon.admission.noteRejected(rejectRefused)
       return
+    # A LABEL THAT IS NOT UTF-8 would make `runquota leases --json`
+    # unreadable for every strict reader (`label_text`).
+    let badLabel = utf8Problem("a lease label", msg.label)
+    if badLabel.len > 0:
+      daemon.admission.noteRejected(rejectInvalid)
+      connection.sendResponse(rqLeaseDenied, frame.header.requestId,
+        encodeLeaseDenied(LeaseDeniedMessage(sessionId: msg.sessionId,
+          diagnostic: diagnostic(diagInvalidArgument, badLabel))))
+      return
     var expectedApplied = false
     # The range as admission will see it: a preferred width the client
     # marked as its default is replaced by the learned one here, once.
@@ -11276,7 +11286,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       return
     var code = diagOk
     var rejection = rejectInvalid
-    let refusal = daemon.subLeaseRefusal(context.peer, msg, code, rejection)
+    # A LABEL THAT IS NOT UTF-8 (`label_text`) is refused as `denied`, which
+    # the client takes as final: `invalid argument` would say the PARENT is
+    # unusable and send it to a host lease that refuses the same label.
+    var refusal = utf8Problem("a lease label", msg.label)
+    if refusal.len > 0:
+      code = diagDenied
+    else:
+      refusal = daemon.subLeaseRefusal(context.peer, msg, code, rejection)
     var decision: LeaseDecision
     if refusal.len > 0:
       daemon.admission.noteRejected(rejection)
@@ -11571,7 +11588,17 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           perSlotRequested(candidate.resources, width),
           candidate.estimate, candidate.expectedMemory, expectedApplied)
       let malformed = widthRefusal(width)
-      if malformed.len > 0:
+      # A label that is not UTF-8 (`label_text`): this candidate only.
+      let badLabel = utf8Problem("a lease label", candidate.label)
+      if badLabel.len > 0:
+        daemon.admission.noteRejected(rejectInvalid)
+        decisions.add(LeaseDecision(
+          clientCandidateId: candidate.clientCandidateId,
+          leaseId: leaseId(0),
+          kind: leaseDecisionDenied,
+          resources: effective,
+          diagnostic: diagnostic(diagInvalidArgument, badLabel)))
+      elif malformed.len > 0:
         daemon.admission.noteRejected(rejectInvalid)
         decisions.add(LeaseDecision(
           clientCandidateId: candidate.clientCandidateId,
@@ -12005,6 +12032,12 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var code = diagInvalidArgument
     var rejection = rejectInvalid
     var refusal = virtualMachineNameProblem(msg.name)
+    # The name becomes the lease's label when no label is given ("vm NAME"),
+    # so both must be UTF-8 (`label_text`).
+    if refusal.len == 0:
+      refusal = utf8Problem("a virtual machine name", msg.name)
+    if refusal.len == 0:
+      refusal = utf8Problem("a lease label", msg.label)
     if refusal.len == 0:
       refusal = daemon.virtualMachineNameTaken(owner, msg.name)
       if refusal.len > 0:
