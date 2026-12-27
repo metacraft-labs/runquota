@@ -1,0 +1,105 @@
+#+TITLE: The Windows handle-table test counts four more handles per captured process in CI
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-27
+  :observed_in: runquota @ 1710989b
+  :area: libs/runquota_core/src/runquota_core/child_process.nim
+  :END:
+
+* Observed
+
+  =t_child_process_windows_handle_leak= fails in the =windows-x64= job of the
+  workflow CI (reprobuild). It is the only one of 341 tests that failed there
+  at =1710989b=:
+
+  #+begin_example
+  process handle count grew by 200 over 50 captures (before=138 after=338); bound 10
+  #+end_example
+
+  The test calls =runCapturedProcess("cmd.exe", ["/c", "echo ..."])= 10 times
+  to warm up, reads =GetProcessHandleCount= for its own process, makes 50 more
+  calls and reads the count again. The growth must stay below 10. It is 200,
+  exactly 4 handles for each call.
+
+* Expected
+
+  The count stays flat, as it did when the test was written: =ccb11a19=
+  (2026-11-15) records a growth of 0 over 50 captures on a Windows 11 x64
+  host, and of 100 (2 per call) without its fix.
+
+* Evidence
+
+  The growth is 200 in each of the ten runs read, from 2026-12-11 to
+  2026-12-16, all on GitHub's =windows-2025= runner. Only the first count
+  varies, between 137 and 139.
+
+  | Run         | Commit     | Before | After |
+  |-------------+------------+--------+-------|
+  | 48805740480 | =c363437d= |    138 |   338 |
+  | 48878715865 | =d589f5a1= |    137 |   337 |
+  | 48894999154 | =d2552fa8= |    138 |   338 |
+  | 48998246158 | =027075a7= |    138 |   338 |
+  | 49035609198 | =db2b601f= |    138 |   338 |
+  | 49045576058 | =24c9fba2= |    138 |   338 |
+  | 49513465707 | =439f94e7= |    137 |   337 |
+  | 49646180424 | =ad20688d= |    139 |   339 |
+  | 49753211857 | =03aefe7f= |    138 |   338 |
+  | 49821352982 | =1710989b= |    138 |   338 |
+
+  Earlier runs were not read, so the first failing run is not known.
+
+  The code under test is unchanged on =agents=: =child_process.nim=
+  (blob =b921b6ee=), =spawn_guard.nim= (=08c8d663=) and the test itself
+  (=b6e307de=) are the same at =1710989b= and =0d7afa67=. The failure is
+  therefore expected there too.
+
+  By reading, at =0d7afa67=:
+
+  - The count covers the test process alone. A handle that =cmd.exe= holds in
+    its own process cannot appear in it. What can appear is a handle the test
+    process holds to or for a child: the process, its first thread, the ends
+    of its pipes, or a drain thread.
+  - The helper closes both drain-thread handles after joining them, and calls
+    =Process.close= on every path after a successful start.
+  - The test runs under Reprobuild's file monitor (=repro.nim=, the
+    =test_execute= actions). On Windows the monitor loads a library into the
+    test process and handles its process starts and handle closes, so handles
+    it keeps would be counted as well.
+  - No product code on Windows calls =runCapturedProcess=. Its only caller
+    outside the tests is =runTool= in =hardware.nim=, which is used for
+    =diskutil= on macOS. So this result does not show a leak in =runquotad=
+    on Windows. It does not rule one out either: the test never starts the
+    daemon.
+
+  The cause is unknown. Nothing was run on Windows for this record.
+
+* Suggested direction
+
+  These measurements would tell the causes apart:
+
+  1. Run the same test binary on the same runner twice, directly and under
+     =repro test=. Flat directly and 200 under =repro test= means the monitor
+     keeps the handles. 200 in both means the helper, Nim's =osproc= or the
+     toolchain does.
+  2. If it grows directly, measure two smaller loops in the same way: 50 times
+     =startProcess=, =waitForExit= and =close= without the drain threads, and
+     50 times creating, joining and closing two threads without a child. The
+     loop that grows names the part.
+  3. List the types of the handles that are left (process, thread, file,
+     event). Four per call of known types point to the call that opened them.
+  4. For the daemon, a measurement of its own: read =GetProcessHandleCount=
+     for a running =runquotad=, outside the monitor, before and after some
+     hundred leases that have been granted and released, once warmed up. A
+     count that grows with the leases is a leak in the daemon, whatever the
+     first three steps show.
+
+  Start with step 1, which needs no code change. If the monitor keeps the
+  handles, the defect belongs to it. The test should then run outside the
+  monitor instead of getting a higher bound, because a higher bound would
+  also hide the 2 handles per call that it was written to catch.
+
+* Related
+
+  None.
