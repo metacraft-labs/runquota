@@ -89,6 +89,7 @@ the unauthenticated docs to the LAN.
 | Content graph — front matter, section registration, dangling links and anchors | **No.** `std` only. | `../../tests/unit/t_docs_book_content.nim` — runs on every `just test` in the repository root |
 | Retired async API — no source or test uses IsoNim's old resource, suspense or transition API, and `src/` keeps no hand-written async wiring (generation counters, loading flags, loading phase enums) | **Yes** (`isonim`, for its shared scanner). | `tests/test_no_legacy_apis.nim` |
 | Dev-server wiring — themed stylesheet, reload-injected pages, watch-fires-reload | **Yes.** | `tests/test_dev.nim` |
+| Built client — search links and Enter stay under `/runquota`, the phone menu opens and closes at 400 px, a copy button writes the clipboard | **Yes**, plus Node.js and Chrome/Chromium. | `tests/test_built_client.nim` |
 
 The content suite lives in the repository's own test tree deliberately: the
 checks that catch a writer's mistakes must not be the ones that only run in a
