@@ -25,7 +25,8 @@ nim-cfg:
 # dangling link is reported in seconds rather than after an SSG run -- then the
 # framework-dependent ones. The retired-async-API gate goes before the build for
 # the same reason: it reads source files and needs no SSG run, and so does the
-# compile check of the server-side render entry.
+# compile check of the server-side render entry. After the build, the
+# built-client suite drives the hashed app.js the pages load.
 #
 # `t_docs_book_content` lives in the REPOSITORY's test tree, not here, because
 # it is `std`-only and therefore runs in every RunQuota workspace, including the
@@ -38,6 +39,7 @@ test:
     just check-ssr
     just build
     nim c -r --hints:off -o:build/test_dev tests/test_dev.nim
+    nim c -r --hints:off -o:build/test_built_client tests/test_built_client.nim
 
 build:
     nim c -r --hints:off -o:build/build src/build.nim
