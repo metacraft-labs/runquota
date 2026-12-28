@@ -1,0 +1,43 @@
+#+TITLE: An older service cannot go back to a history of schema 18 or 19
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: libs/runquota_observation_store/src/runquota_observation_store/schema.nim; the daemon's store open
+  :END:
+
+* Observed
+
+  The newest service writes schema 19 into the observation store. Going
+  back to an older service, for a rollback, keeps the file. The older
+  service refuses to open it: =refusing to open schema N, this build
+  understands at most M; ... capture is disabled=, reported in =runquota
+  status --json= as =store_status= and =store_report=. It still grants
+  leases, but records no history from then on. Schema-17 and schema-18
+  builds refuse alike. A schema-17 build, and a schema-18 build from
+  before the store warning (d27504da), show the refusal only in =status
+  --json=; a later build also prints it as a =warning:= line in plain
+  =runquota status=.
+
+  So there is no way back short of discarding the history: no
+  down-migration, and the refusal does not name a way back.
+
+* How to show it
+
+  Run the current service until its store is at schema 19, stop it, and
+  start a service built from a commit with schema 17 or 18 on the same
+  store. Leases are granted, =status --json= shows the refused store, and
+  =runquota stats= and =estimates= learn nothing new from that point.
+
+* Expected
+
+  One of these, decided in the observation-store spec first:
+
+  - a down-migration that an older release can run, or that the newer one
+    leaves behind (=runquota store downgrade --to 17=);
+  - schema changes that an older reader can ignore, so it keeps recording
+    in the columns it knows;
+  - at least, the refusal names the way back (export, then a fresh store).
+    Released builds cannot change, so this is for the builds to come.

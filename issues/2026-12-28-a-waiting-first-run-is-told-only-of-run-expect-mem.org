@@ -1,0 +1,40 @@
+#+TITLE: A waiting first run is told only of runquota run --expect-mem
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: runquota_daemon.nim, where capRoomHeld is set; the waiting texts
+  :END:
+
+* Observed
+
+  A first run whose cap would be the free memory waits until the room for
+  its cap is there. Its waiting MESSAGE is =waiting for memory room: X free
+  for its memory cap, needs Y=. The DETAIL ends with =Declare its peak
+  (runquota run --expect-mem) to be judged by your figure=.
+
+  - The hint is only in the detail. RunQuota's own launchers print the
+    message and the detail (=reasonText=). A client that shows only the
+    message shows no way out.
+  - The hint names only =runquota run --expect-mem=. =runquota jobserver
+    --expect-mem= now exists too, and a caller that reaches RunQuota
+    through another tool states the peak in that tool's own words.
+  - Other waits of a request with no stated size, when a learned figure
+    raised it above what was asked, name no way out at all (see
+    =2026-12-28-a-booking-raised-by-memory-kills-does-not-say-why.org=).
+
+* How to show it
+
+  On a daemon whose free memory is below the cap-room floor, run a fresh
+  stats key with =runquota jobserver --mem 128M -- true= and read its
+  waiting line: it names =runquota run --expect-mem=, not the flag of the
+  command that is waiting.
+
+* Expected
+
+  The way out is in the short message, or in a field of its own that every
+  client prints. It is worded for the request's own launcher (=run= or
+  =jobserver --expect-mem=), and generically (=state the run's expected
+  peak=) when the daemon cannot tell which launcher it is.

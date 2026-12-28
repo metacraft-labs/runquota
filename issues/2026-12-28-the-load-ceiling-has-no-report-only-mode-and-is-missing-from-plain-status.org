@@ -1,0 +1,36 @@
+#+TITLE: The load ceiling has no report-only mode and is missing from plain status
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: [admission] load-limit (host_config.nim); loadLimitJson in runquota_daemon.nim; runquota status text
+  :END:
+
+* Observed
+
+  - =[admission] load-limit= takes a multiple of the logical processors or
+    ="off"=. There is nothing between them: a host cannot measure what the
+    ceiling would hold before it holds anything.
+  - =runquota status --json= carries =load_limit= (source, load1,
+    limit_x, limit_load, holding, held, held_leases, passes_held), but
+    =runquota status= prints no line for it. A request the ceiling holds
+    says so in its waiting text, but the host-wide view does not show that
+    the ceiling is on, what it is, or that it holds anything.
+
+* How to show it
+
+  Set =load-limit = "1.0"= on a host whose one-minute load is above its
+  processor count, queue a request, and compare =runquota status= (nothing)
+  with =runquota status --json= (=holding: true=, the held lease).
+
+* Expected
+
+  - A report-only setting (for example =load-limit-mode = "report"=, or the
+    same form the memory cap uses: kill / advisory / off). It computes and
+    reports what the ceiling would hold (=would_hold=, counted per pass),
+    and holds nothing.
+  - A =load_limit:= line in =runquota status=, like the pressure gates'
+    lines: off, or the limit, the last load, and how many requests it holds
+    (or would hold).

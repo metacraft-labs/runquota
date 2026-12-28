@@ -1,0 +1,40 @@
+#+TITLE: An unknown key in the host file drops the whole file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: libs/runquota_daemon/src/runquota_daemon/host_config.nim (fail, readHostConfig); apps/runquotad/runquotad.nim; reload
+  :END:
+
+* Observed
+
+  =readHostConfig= raises =HostConfigError= on the first key it does not
+  know (=unknown key `X` in [admission]; ...=), and nothing of the file is
+  used:
+
+  - at start, =runquotad= prints the error and exits 2;
+  - on a reload, the reload is refused (logged as =host configuration not
+    reloaded, the budget in force is unchanged=, returned to the caller and
+    counted in =status= as =reloads_refused=), so every change in the new
+    file waits, the good ones too.
+
+  A key a newer release added, written by a newer =runquota config= or a
+  NixOS module, therefore stops an older daemon from starting, or holds back
+  every change at the next reload.
+
+* How to show it
+
+  Add =some-new-key = "1"= under =[admission]= of a host file that also
+  sets =load-limit=, then start a private daemon on it: exit 2, nothing
+  read. Or reload a running one: the reload is refused, and =load-limit= is
+  not applied either.
+
+* Expected
+
+  An unknown key is named, with its file and line, in the log, in
+  =runquota status= and in =runquota config show=, and skipped. The rest of
+  the file applies. A key that is known but has a bad value still refuses
+  the file as now, since a half-read budget is worse than none. If that
+  difference needs a rule, it goes into the host-configuration spec first.

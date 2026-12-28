@@ -1,0 +1,36 @@
+#+TITLE: A session group's status line does not show whose requests it holds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: libs/runquota_cli_support/src/runquota_cli_support.nim (printSessionGroups); the status JSON's session_groups
+  :END:
+
+* Observed
+
+  =runquota status= prints one =session_group:= line per group: its name,
+  owner uid, priority, class, and counts (=sessions=, =queued=, =active=,
+  =held_cpu_milli=, =held_memory_bytes=, waits). It names none of the
+  sessions or requests behind those counts. The =interactive= group holds
+  every session of an owner that named no group, so on a busy host it can
+  hold dozens of unrelated sessions and requests, and the line says only how
+  many there are.
+
+* How to show it
+
+  Start three =runquota run= commands with different stats keys under one
+  user, none naming a group, two of them queued, and read =runquota
+  status=: =session_group: interactive ... sessions=3 queued=2 active=1=.
+  Nothing in the text output says which sessions or stats keys those are.
+  =status --json= lists the sessions with their =session_group=, and
+  =runquota leases --json= the leases with their =session_id=, so a script
+  can join the two, but no command shows a group's requests to a person.
+
+* Expected
+
+  For each group, its queued and running requests (lease id, stats key or
+  label, session name), in a short form in =runquota status=, or a
+  =--group NAME= filter on =runquota leases= that prints them. Another owner's sessions
+  follow the rule the hold report uses: id and figures only.

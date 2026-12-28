@@ -1,0 +1,47 @@
+#+TITLE: A request wider than the CPU it can ever get is accepted and waits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 712ebebd
+  :area: possible / rangedResources in runquota_daemon.nim
+  :END:
+
+* Observed
+
+  A request wider than the host's CPU budget was seen accepted and left
+  waiting, instead of being refused with the amounts. Reading the code does
+  not yet show the path:
+
+  - =possible= refuses a minimum above the machine's =cpuSlots=, above its
+    shared CPU group's, and above what other classes' non-lending
+    reservations leave;
+  - a width range is judged by its MINIMUM (=rangedResources=), so a
+    preferred width above the budget is accepted on purpose and granted at
+    what is free;
+  - a budget lowered by a reload denies the queued requests that can no
+    longer fit (=denyQueuedThatCannotFit=).
+
+  The other paths checked also refuse or do not apply: the =OfferCandidates=
+  path calls the same =possible=; the oversubscribed room only loosens a
+  check that =possible= makes against the plain budget; a learned width
+  changes only the preferred width; and session groups have no CPU limit of
+  their own. So the path of the observed case is not yet found: the request
+  may have come through a launcher that asked again, or the budget it was
+  judged by was not the one in force when it waited.
+
+* How to show it
+
+  Still to be reproduced. Record, for a request that is never refused and
+  never granted, its =runquota leases --json= row (width range, effective
+  resources), the =runquota status --json= budget at the time, and the
+  host file's history. A request that =possible= would refuse now, but that
+  is still queued, is the defect.
+
+* Expected
+
+  A request that can never be granted under the budget in force is refused
+  at once, naming the limit that refuses it and the amounts, as =possible=
+  does for the machine budget. A preferred width above the budget stays
+  accepted and is capped at the grant, as now.
