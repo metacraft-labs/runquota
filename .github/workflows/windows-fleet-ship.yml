@@ -48,8 +48,8 @@ concurrency:
 jobs:
   fleet-ship-task:
     name: MSI, scheduled task and spool DACL
-    # A fork's pull request gets no secrets, so it could not build the MSI
-    # (the pinned tooling is private); it runs for this repository's own.
+    # Runs for this repository's own pull requests, not for a fork's. It uses
+    # no secret: everything the build fetches is public.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2025
     timeout-minutes: 120
@@ -60,14 +60,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate CI token
-        id: token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # The tooling revision release.yml builds releases with, so this MSI
       # is built the way a released one is.
       - name: Check out the pinned release tooling
@@ -76,7 +68,6 @@ jobs:
           repository: metacraft-labs/metacraft-github-actions
           ref: a4276c79a0599169b6fd036a7d99640eb6dc51dc
           path: .release-tools
-          token: ${{ steps.token.outputs.token }}
           persist-credentials: false
 
       - name: Set tool paths
@@ -90,15 +81,14 @@ jobs:
         shell: pwsh
         run: ./.release-tools/release-tools/setup-windows.ps1
 
-      # The token that fetches the pinned source dependencies reaches this
-      # step's processes only, as in release-tools.yml.
       - name: Build and package the MSI
-        shell: bash
+        shell: pwsh
         env:
-          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
-          pwsh -NoProfile -File ./scripts/release/build.ps1 -Target "$RELEASE_TARGET"
+          # No login is needed. If GitHub refuses a fetch, Git fails at once
+          # instead of waiting for someone to sign in.
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: never
+        run: ./scripts/release/build.ps1 -Target $env:RELEASE_TARGET
 
       - name: Install, ship from the scheduled task, check the spool
         shell: pwsh
