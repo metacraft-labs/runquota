@@ -1,0 +1,58 @@
+#+TITLE: A booking raised by memory kills does not say why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: runquota @ 176e3327
+  :area: libs/runquota_daemon/src/runquota_daemon.nim (effectiveResources, waitingDiagnostic, lease inspection)
+  :END:
+
+* Observed
+
+  A request that sends neither a client estimate nor an expected peak is
+  admitted at the larger of its reservation and the key's learned admission
+  figure (=effectiveResources=). After two memory kills among the key's last
+  eight finishes, that figure is at least 2 x max(the larger kill's peak,
+  the memory the killed lease held) (=memoryKillFigure=), capped at the
+  machine's memory budget. The learned figure is keyed by the session scope and
+  the stats key, not by the width.
+
+  So a =runquota jobserver --width 2 --mem 20G= run, after two kills of the
+  same key at width 4 that peaked near 18.4 GiB in leases of 16 GiB, is
+  booked at about 36.9 GiB: almost
+  twice what its caller asked. That follows the rule. But nothing tells the
+  caller so:
+
+  - =runquota leases --json= shows the booked =resources.memory_bytes=, and
+    nothing about what was asked or why it is higher;
+  - a request that waits for the larger figure says =waiting for resource
+    budget= or =waiting on host memory=, as one that asked for that much;
+  - the launcher prints the booked figure without the reason.
+
+  From outside, a booking twice the request looks like a fault, and the way
+  out (state the run's peak with =--expect-mem=) is not named anywhere on
+  the way.
+
+* Expected
+
+  When a learned figure raises a request above what its caller asked, the
+  lease says so, in words and in the inspection data:
+
+  - =runquota leases --json=: what was asked, what was booked, and why
+    (the key's learned figure; doubled after N memory kills, the last at
+    TIME);
+  - the waiting text and the launcher's waiting line, for example: =asked
+    20 GiB, booked 36.9 GiB: this key was killed twice for memory; state
+    --expect-mem to decide yourself=.
+
+  Shown only: no admission decision changes.
+
+* Notes
+
+  - The rule itself stays (decided 2026-12-28): memory does not grow evenly
+    with the width, and a caller who knows the run's peak states it with
+    =--expect-mem=, which =runquota jobserver= now takes as =runquota run=
+    does.
+  - The figure is computed when the request arrives, so the reason can be
+    recorded on the lease row at that point, beside =expectedMemoryApplied=.
