@@ -1,10 +1,15 @@
 ## A `connect` whose `Hello` fails closes the connection it opened before it
 ## raises, whichever step failed: the daemon refused the `Hello`, answered it
 ## with something other than `HelloOk`, answered with a `HelloOk` that does
-## not decode, or never answered within the handshake timeout.
+## not decode, never answered within the handshake timeout, or closed the
+## connection instead of answering.
+##
+## AND IT SAYS WHICH. No answer in time and a closed connection are different
+## faults: the first is a busy or stuck daemon, the second one that is gone.
+## Each case checks what the error says.
 ##
 ## WHY. `connect` opens the transport first and then sends the `Hello`. On
-## each of those four paths it used to raise with the half-built client, and
+## each of the first four paths it used to raise with the half-built client, and
 ## its open socket, dropped: a one-shot launcher kept the descriptor until it
 ## exited, a caller that retries or a long-lived process that probes the
 ## endpoint accumulated them, and the daemon kept each accepted connection
@@ -19,7 +24,8 @@
 ##   * The listener: the stub, once it has answered (or, for the timeout case,
 ##     deliberately not answered), waits for the peer's end of stream and
 ##     exits 0 only if it sees one. A connection still open after its bound
-##     exits non-zero.
+##     exits non-zero. Not where the stub itself hangs up: it can no longer
+##     see the peer, so there the descriptor count alone shows a leak.
 ##
 ## THE STUB SERVER, AND WHY IT IS ONE. The real `runquotad` cannot be made to
 ## answer a `Hello` with a malformed `HelloOk`, a frame of another kind, or
@@ -34,7 +40,8 @@
 ##
 ## FALSIFIABILITY. Removing the close on `connect`'s error path leaves the
 ## descriptor open: the client-side count check fails in every case, and the
-## stub times out waiting for end of stream and exits non-zero.
+## stub times out waiting for end of stream and exits non-zero, except where
+## it hung up itself.
 
 import ../support/reasoned_skip
 import std/[os, unittest]
@@ -122,6 +129,12 @@ when defined(linux):
         requestId, "\xff\xff\xff"))
     of "silent":
       discard
+    of "hang-up":
+      # Closed without an answer. The client's end of stream cannot be read
+      # any more, so the listener's view is not part of this case.
+      connection.close()
+      listener.close()
+      quit(stubExitClosed)
     else:
       quit("unknown stub mode " & mode, 2)
     let closed = connection.peerClosed(closeWaitMs)
@@ -177,7 +190,7 @@ when defined(linux):
         continue
       result.add(fd & " -> " & target)
 
-  template failedConnectLeavesNothingOpen(mode: string) =
+  template failedConnectLeavesNothingOpen(mode, says: string) =
     ## A template, not a proc: `check` marks the enclosing `test` failed
     ## only when it expands inside the test's body. Called from a proc, a
     ## failed check prints its message and the test still reports OK.
@@ -190,15 +203,19 @@ when defined(linux):
       removeDir(socketPath.parentDir)
     let before = openDescriptors()
     var raised = false
+    var message = ""
     try:
       var client = connect(unixEndpoint(socketPath))
       # Unreachable when the stub misbehaves as told; closed so a broken
       # stub fails the `raised` check below rather than leaking.
       client.close()
-    except RunQuotaClientError:
+    except RunQuotaClientError as error:
       raised = true
+      message = error.msg
     let after = openDescriptors()
     check raised
+    checkpoint message
+    check says in message
     check after == before
     # The listener's view: it saw the connection closed.
     check stub.waitForExit() == stubExitClosed
@@ -206,18 +223,24 @@ when defined(linux):
   suite "a failed Hello closes the connection it opened":
 
     test "a refused Hello":
-      failedConnectLeavesNothingOpen("refuse")
+      failedConnectLeavesNothingOpen("refuse", "this client is refused")
 
     test "a Hello answered by something other than HelloOk":
-      failedConnectLeavesNothingOpen("wrong-kind")
+      failedConnectLeavesNothingOpen("wrong-kind",
+        "daemon did not answer Hello with HelloOk")
 
     test "a HelloOk that does not decode":
-      failedConnectLeavesNothingOpen("bad-hello-ok")
+      failedConnectLeavesNothingOpen("bad-hello-ok", "invalid HelloOk payload")
 
     test "a Hello never answered within the handshake timeout":
       putEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS", $silentHandshakeTimeoutMs)
       defer: delEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS")
-      failedConnectLeavesNothingOpen("silent")
+      failedConnectLeavesNothingOpen("silent",
+        "daemon did not answer within " & $silentHandshakeTimeoutMs & " ms")
+
+    test "a Hello whose connection the daemon closes":
+      failedConnectLeavesNothingOpen("hang-up",
+        "daemon closed the RQSP connection")
 
 else:
   # Not exercised here, and said so: a file that compiled to an empty

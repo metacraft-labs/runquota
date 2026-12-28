@@ -3672,8 +3672,13 @@ proc ioDeadline(timeoutMs: int): MonoTime =
   getMonoTime() + initDuration(milliseconds = min(int64(timeoutMs), MaxTimeoutMs))
 
 proc remainingMs(deadline: MonoTime): int =
-  ## Milliseconds left before ``deadline``, clamped to what ``poll`` accepts.
-  int(min((deadline - getMonoTime()).inMilliseconds, int64(high(cint))))
+  ## Milliseconds left before ``deadline``, rounded up and clamped to what
+  ## ``poll`` accepts. Rounded up, so that 0 means the deadline has passed: a
+  ## wait that ended up to a millisecond early would leave the caller's own
+  ## clock saying that there was still time.
+  let left = (deadline - getMonoTime()).inNanoseconds
+  if left <= 0: 0
+  else: int(min((left - 1) div 1_000_000 + 1, int64(high(cint))))
 
 when defined(windows):
   proc winReadExact(handle: WinHandle; size: int; data: var string;
@@ -3771,10 +3776,14 @@ proc readExactSocket(socket: Socket; size: int; data: var string;
         let fd = socket.getFd()
         var fds = TPollfd(fd: cast[cint](fd), events: POLLIN, revents: 0)
         let rc = poll(addr(fds), Tnfds(1), cint(remainingMs))
-        if rc <= 0:
-          # rc == 0: timed out; rc < 0: poll() error. Either way the
-          # handshake cannot make progress — fail rather than block.
+        if rc < 0:
+          # A poll() error: the handshake cannot make progress, so fail
+          # rather than block. EINTR too, on purpose: a stop signal must not
+          # wait for the answer or for the rest of the limit.
           return false
+        if rc == 0:
+          # The deadline check above decides whether the time is up.
+          continue
     let part = socket.recv(remaining)
     if part.len == 0:
       return false

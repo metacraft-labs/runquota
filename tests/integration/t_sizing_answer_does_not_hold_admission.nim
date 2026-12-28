@@ -134,11 +134,9 @@ when defined(linux) or defined(macosx):
         execs.add(row)
       doAssert store.appendBatch(runs, execs), store.lastError
 
-  # HOW LONG AN ASKER WAITS FOR ITS ANSWER. A timeout is reported by the
-  # client as "daemon closed the RQSP connection" (`receiveFrame` returns
-  # false for both), so a budget too short for a loaded host reads as a
-  # dropped connection. Three answers that share two slots can take several
-  # times one answer's time there; every asker still must be answered.
+  # HOW LONG AN ASKER WAITS FOR ITS ANSWER. Three answers that share two
+  # slots can take several times one answer's time on a loaded host; every
+  # asker still must be answered.
   const AnswerBudgetMillis = 600_000
 
   proc slowQuery(): QuerySizingMessage =

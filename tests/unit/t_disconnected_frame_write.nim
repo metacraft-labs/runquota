@@ -62,6 +62,38 @@ when defined(posix):
     doAssert frame.header.requestId == 7 and frame.payload == "probe"
     0
 
+  proc exerciseBoundedRead(): int =
+    # A read that gives up on a silent peer has waited its whole bound. Its
+    # caller looks at its own clock to tell "no answer in time" from "closed",
+    # and a wait that ended a fraction of a millisecond early would make it
+    # say "closed". Repeated, because a loaded host can hide an early end.
+    const
+      Rounds = 20
+      BoundMs = 20
+    var handles: array[2, cint]
+    doAssert posix.socketpair(posix.AF_UNIX, posix.SOCK_STREAM, 0, handles) == 0
+    var reader = LocalConnection(kind: endpointUnixSocket,
+      socket: newSocket(SocketHandle(handles[0]), net.AF_UNIX,
+        net.SOCK_STREAM, IPPROTO_NONE))
+    defer: reader.close()
+    let peer = newSocket(SocketHandle(handles[1]), net.AF_UNIX,
+      net.SOCK_STREAM, IPPROTO_NONE)
+    var frame: RqspFrame
+    var early = 0
+    for _ in 1 .. Rounds:
+      let started = getMonoTime()
+      doAssert not reader.receiveFrame(frame, BoundMs)
+      if getMonoTime() - started < initDuration(milliseconds = BoundMs):
+        inc early
+    if early > 0:
+      echo early, " of ", Rounds, " reads ended before their bound"
+      return 5
+    # A peer that hangs up ends the wait at once.
+    peer.close()
+    let started = getMonoTime()
+    doAssert not reader.receiveFrame(frame, 60_000)
+    if getMonoTime() - started < initDuration(milliseconds = 30_000): 0 else: 6
+
   proc exerciseSilentPeer(mode: string): int =
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
@@ -205,12 +237,15 @@ when defined(posix):
     let mode = paramStr(2)
     if mode == "huge-timeout":
       quit(exerciseHugeTimeout())
+    if mode == "bounded-read":
+      quit(exerciseBoundedRead())
     if mode in ["silent", "partial", "register", "status", "slow"]:
       quit(exerciseSilentPeer(mode))
     quit(exerciseWrite(mode.startsWith("disconnected"),
       if mode.endsWith("-bounded"): 150 else: 0))
 
-  proc checkWrite(mode: string) =
+  template checkWrite(mode: string) =
+    # A template: a check that fails in a proc does not mark the case FAILED.
     # A suppressed EPIPE can spin forever inside std/net.send. Supervise the
     # call in a child so this regression fails without wedging the test runner.
     let child = startSupervisedChild(getAppFilename(),
@@ -225,6 +260,9 @@ when defined(posix):
   suite "local frame writes":
     test "a connected peer receives the complete frame":
       checkWrite("connected")
+
+    test "a bounded read of a silent peer waits its whole bound":
+      checkWrite("bounded-read")
 
     test "a disconnected peer raises an OS error without hanging":
       checkWrite("disconnected")

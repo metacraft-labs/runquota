@@ -355,18 +355,30 @@ proc readResponse(client: var RunQuotaClient; requestId: uint64;
     let responseDeadline =
       if timeoutMs > 0: startedNs + int64(timeoutMs) * 1_000_000
       else: 0'i64
+
+    proc failUnanswered(client: var RunQuotaClient) =
+      client.abandonRequest(requestId)
+      client.lastDiagnostic = diagnostic(diagProtocol,
+        "daemon did not answer within " & $timeoutMs & " ms")
+      raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
     while true:
       var remainingMs = timeoutMs
       if responseDeadline != 0:
         let remainingNs = responseDeadline - getMonoTime().ticks
         if remainingNs <= 0:
-          client.abandonRequest(requestId)
-          client.lastDiagnostic = diagnostic(diagProtocol,
-            "daemon response deadline exceeded")
-          raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+          client.failUnanswered()
         remainingMs = int((remainingNs + 999_999) div 1_000_000)
       var frame: RqspFrame
       if not client.connection.receiveFrame(frame, remainingMs):
+        # `receiveFrame` says no for an answer that did not come in time, for
+        # a closed connection, and for a frame it cannot read. It does not
+        # give up on a silent peer before the limit, so the clock tells the
+        # first from the others: a busy daemon must not be reported as one
+        # that is gone. The exception is a signal that interrupts the wait,
+        # which is still reported as closed.
+        if responseDeadline != 0 and getMonoTime().ticks >= responseDeadline:
+          client.failUnanswered()
         client.abandonRequest(requestId)
         client.lastDiagnostic = diagnostic(diagProtocol, "daemon closed the RQSP connection")
         raise newException(RunQuotaClientError, client.lastDiagnostic.message)
