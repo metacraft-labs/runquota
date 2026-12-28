@@ -17,7 +17,9 @@
     # in every Nix version.
     isonim.url = "git+https://github.com/metacraft-labs/isonim?ref=agents&submodules=1";
 
-    isonim-docs.url = "github:metacraft-labs/isonim-docs/dev";
+    # `dev` does not yet contain f6b81cbf, where the static client keeps the
+    # site prefix on search links. `agents` does, as the isonim input above.
+    isonim-docs.url = "github:metacraft-labs/isonim-docs/agents";
     isonim-docs.inputs.isonim.follows = "isonim";
 
     nim-everywhere = {

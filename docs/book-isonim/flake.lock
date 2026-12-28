@@ -2930,16 +2930,16 @@
         "standard-hook-source": "standard-hook-source"
       },
       "locked": {
-        "lastModified": 1794247811,
-        "narHash": "sha256-Z8P1MYaWU7oNyEooWvJrYfNnstQ3NzlXfUgeSEDBl8c=",
+        "lastModified": 1798239920,
+        "narHash": "sha256-xsi+sbqdzHvwSqeVaBUm3q5we9K/lM/ll4Krl7kDw44=",
         "owner": "metacraft-labs",
         "repo": "isonim-docs",
-        "rev": "5dd8c58859c4f9ad9abb31e558e303fb5f6a711d",
+        "rev": "aaa6b019d6bb71b5285beea294ae5cadb7b12874",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
-        "ref": "dev",
+        "ref": "agents",
         "repo": "isonim-docs",
         "type": "github"
       }
