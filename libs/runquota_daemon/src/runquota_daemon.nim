@@ -2553,9 +2553,29 @@ proc storeWarning(daemon: RunQuotaDaemon): string =
       observationStoreReport(daemon.observationStore)
 
 proc warningsJson(daemon: RunQuotaDaemon): string =
-  ## `warnings`: what the caller should be told whatever it asked for.
+  ## `warnings`: what the caller should be told whatever it asked for. A
+  ## host-file key the reader skipped is one: the budget in force is not the
+  ## one the file says, and only these lines say so.
+  var items: seq[string] = @[]
   let store = daemon.storeWarning()
-  "[" & (if store.len > 0: jsonEscape(store) else: "") & "]"
+  if store.len > 0:
+    items.add(jsonEscape(store))
+  for entry in daemon.config.hostConfigSkipped:
+    items.add(jsonEscape("host file " & entry.skippedText()))
+  "[" & items.join(",") & "]"
+
+proc hostConfigSkippedJson(daemon: RunQuotaDaemon): string =
+  ## `host_config_skipped`: the same entries, one object each.
+  result = "["
+  for i, entry in daemon.config.hostConfigSkipped:
+    if i > 0:
+      result.add(",")
+    result.add("{\"path\":" & jsonEscape(entry.path) &
+      ",\"line\":" & $entry.line &
+      ",\"section\":" & jsonEscape(entry.section) &
+      ",\"key\":" & (if entry.key.len > 0: jsonEscape(entry.key) else: "null") &
+      "}")
+  result.add("]")
 
 proc leaseFileJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   let file = daemon.leaseFile
@@ -4928,6 +4948,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     # next one: a file it refused is named here with the version found.
     ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
     ",\"lease_file\":" & daemon.leaseFileJson(viewer) &
+    ",\"host_config_skipped\":" & daemon.hostConfigSkippedJson() &
     ",\"warnings\":" & daemon.warningsJson() & "}"
 
 proc planJson(plan: openArray[LeasePlanPhase]): string =
@@ -10596,6 +10617,7 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
       next.cpuShareGroups[group] = cpuShareGroup(group, next.cpuSlots)
   next.hostConfigSource = host.sourcePath
   next.hostConfigIgnored = host.ignoredReason
+  next.hostConfigSkipped = host.skipped
   # THE CLASS SOCKETS LAST, because they are the one part of a reload with
   # an effect outside this process: every check above has passed, so a
   # refusal here is the only way the reload can still fail, and it leaves
@@ -12773,6 +12795,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         echo "runquotad: host configuration reloaded: " & reloadReport(answer)
         if daemon.config.hostConfigIgnored.len > 0:
           echo "runquotad: " & daemon.config.hostConfigIgnored
+        for entry in daemon.config.hostConfigSkipped:
+          echo "runquotad: " & entry.skippedText()
         if earlierHostConfigNotice().len > 0:
           echo "runquotad: " & earlierHostConfigNotice()
       except CatchableError:
@@ -15726,6 +15750,12 @@ proc serve*(config: DaemonConfig): int =
       "; HOST FILE IGNORED: " & config.hostConfigIgnored.replace("\n", " ")
     elif config.hostConfigSource.len == 0:
       "; no host file at " & config.hostConfigPath & ": built-in defaults"
+    else: "") &
+    # Keys of the host file this build skipped: the budget in force is not
+    # quite the one the file says, so said where a degradation is said.
+    (if config.hostConfigSkipped.len > 0:
+      "; HOST FILE KEYS SKIPPED: " &
+        config.hostConfigSkipped.skippedText()
     else: "") &
     # Said whether the host file is read, ignored or missing.
     (if earlierHostConfigNotice().len > 0:

@@ -217,9 +217,7 @@ suite "the [admission] table":
         # `oversubscription` is a key (a quoted fraction) since classes
         # and the oversubscription target were added.
         ("[admission]\noversubscription = 0\n", "double-quoted"),
-        ("[admission]\noversubmission = \"0\"\n",
-            "unknown key `oversubmission`"),
-        ("[admissions]\n", "unknown table")]:
+        ("[admissions.x]\n", "unknown table")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -423,8 +421,8 @@ suite "[enforcement] cgroups":
         ("[enforcement]\ncgroups = \"yes\"\n",
             "cgroups must be \"on\" or \"off\""),
         ("[enforcement]\ncgroups = on\n", "double-quoted"),
-        ("[enforcement]\ncpu = \"on\"\n",
-            "unknown key `cpu` in [enforcement]")]:
+        ("[enforcement]\ncpu x = \"on\"\n",
+            "not a bare key")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -463,9 +461,7 @@ suite "[enforcement] job-priority":
     for (text, needle) in [
         ("[enforcement]\njob-priority = \"yes\"\n",
          "job-priority must be \"on\" or \"off\""),
-        ("[enforcement]\njob-priority = on\n", "double-quoted"),
-        ("[enforcement]\nweight = \"on\"\n",
-            "unknown key `weight` in [enforcement]")]:
+        ("[enforcement]\njob-priority = on\n", "double-quoted")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -507,9 +503,7 @@ suite "[enforcement] qos":
     check parseHostConfig("", "test.toml").enforcementQos.get(false) == false
     for (text, needle) in [
         ("[enforcement]\nqos = \"yes\"\n", "qos must be \"on\" or \"off\""),
-        ("[enforcement]\nqos = on\n", "double-quoted"),
-        ("[enforcement]\nweight = \"on\"\n",
-            "unknown key `weight` in [enforcement]")]:
+        ("[enforcement]\nqos = on\n", "double-quoted")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:

@@ -257,9 +257,9 @@ pressure-max-hold = "10s"
 pressure-hold-grants = "4"
 ```
 
-A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
-as it refuses an unknown key: it does not start, and a reload is refused.
-Upgrade the daemon before setting it.
+A `runquotad` older than `pressure-hold-grants` refuses the file (it predates unknown-key
+skipping): it does not start, and a reload is refused. Upgrade the
+daemon before setting it.
 
 The floor and the timer delay grants under pressure but never bound them,
 and *some* `avg10` stops rising long before a host stops getting busier. So
@@ -290,7 +290,8 @@ load-limit = "3"             # x the logical processors, or "off"
 the load is read, whether it could be, the last reading, the processors, the
 limit and the load it stands for, whether the last pass held anything for
 it, which requests it held, and how many passes it has held. A `runquotad`
-older than `load-limit` refuses a file that sets it, and so does a client:
+older than `load-limit` refuses the file (it predates unknown-key
+skipping), and so does a client:
 clients read `[enforcement]` from the same file, and one that refuses it goes
 on without cgroup placement. While a host still runs older clients, leave the
 key out of the file and start the daemon with `--load-limit 3` (or
@@ -348,9 +349,10 @@ io-pressure-low = "30"
 io-heavy-rate = "64MiB/s"
 ```
 
-A `runquotad` older than this table refuses a file that has it: it does not
-start, and a reload is refused with the budget in force unchanged. Upgrade
-the daemon before adding the table.
+A `runquotad` older than this table refuses the file (it predates unknown-key
+skipping): it does not start, and a reload is refused with
+the budget in force unchanged. Upgrade the daemon before adding the
+table.
 
 A third gate watches memory stalls, on Linux. A host can have plenty of
 memory free and still stall on it (reclaim, thrashing, swap), and new work
@@ -771,7 +773,31 @@ told from a current one. On Windows the host source stays the
 `GlobalMemoryStatusEx` load reading, without the fit rule; the
 `deterministic-file` and `unavailable` sources apply no fit rule.
 
-A `runquotad` older than this table refuses a file that has it.
+A `runquotad` older than this table refuses the file (it predates unknown-key
+skipping).
+
+### Unknown keys and tables
+
+A key or table this `runquotad` does not know is **named and skipped**, and
+everything else in the file applies. It is named once, with its file and
+line:
+
+- on the daemon's listening line at start (`HOST FILE KEYS SKIPPED: ...`),
+  and in its log on every reload;
+- by `runquota status`, one `warning:` line each, and in `status --json` as
+  `host_config_skipped` (a list of `{path, line, section, key}`; `key` is
+  null for a whole table);
+- by `runquota config show` after the keys it read, and by `runquota config
+  reload` after its answer.
+
+A line that does not parse, a known key with a value it refuses, and a wrong
+`schema` still refuse the whole file. `runquota config set` still refuses a
+key it does not know. A misspelled key is therefore skipped, not refused:
+its default is used and the warning is the only sign, so a deployment should
+read `host_config_skipped` after a reload and fail on a non-empty list. A
+daemon without unknown-key skipping (release v0.1.3, and every build before this change;
+they report the same version) refuses the whole file for any unknown key or
+table.
 
 ### Changing it: `runquota config`
 

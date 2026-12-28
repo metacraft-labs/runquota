@@ -224,12 +224,12 @@ suite "runquota config and a running daemon":
     check "one runquotad serves the whole host" in tooBig.diagnostic.detail
 
     # ---- A hand edit that does not parse changes nothing ---------------
-    writeFile(file, readFile(file) & "[network]\n")
+    writeFile(file, readFile(file) & "[[network]]\n")
     let broken = runCli("config", "reload")
     check broken.code == 1
     check "runquotad did not reload" in broken.output
     check file & ":" in broken.output
-    check "unknown table" in broken.output
+    check "unsupported table header" in broken.output
     check "budget in force is unchanged" in broken.output
     let show = runCli("config", "show", "--file", file)
     check "memory_bytes = 8589934592 (8 GiB)" in show.output
@@ -237,7 +237,7 @@ suite "runquota config and a running daemon":
     # And `config set` refuses to build on a file it cannot read.
     let refused = runCli("config", "set", "pools.compile", "2", "--file", file)
     check refused.code == 1
-    check "unknown table" in refused.output
+    check "unsupported table header" in refused.output
 
     # ---- unset returns a key to its default ----------------------------
     writeFile(file, "schema = \"runquota.host-config.v1\"\n[machine]\n" &
@@ -253,6 +253,52 @@ suite "runquota config and a running daemon":
     small3.lease.release()
     one.closeSession()
     two.closeSession()
+
+  test "an unknown key or table is named and skipped, and the rest applies":
+    # The daemon guide, "Unknown keys and tables", through a real daemon. Mutation: a reader that refuses again stops the
+    # daemon at start (no bind); one that drops the entries leaves status,
+    # its JSON, `config show` and `config reload` without them.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("skipped")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socket = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let file = root / "runquotad.toml"
+    putEnv("RUNQUOTA_SOCKET", socket)
+    writeFile(file, "schema = \"runquota.host-config.v1\"\n" &
+      "[machine]\nmemory_bytes = " & $(6'u64 * GiB) & "\n" &
+      "colour = \"blue\"\n" &
+      "[network]\nmtu = 9000\n")
+    var daemon = startDaemon(socket, file, state)
+    defer: daemon.stop()
+    let startup = daemon.startup.join("\n")
+    checkpoint startup
+    check file & ":4: unknown key `colour` in [machine], skipped" in startup
+    check file & ":5: unknown table `[network]` and its keys, skipped" in
+      startup
+    # The rest of the file is in force.
+    let json = runCli("status", "--json")
+    check json.code == 0
+    check "\"memory_bytes\":" & $(6'u64 * GiB) in json.output
+    check "\"host_config_skipped\":[{\"path\":" in json.output
+    check "\"section\":\"machine\",\"key\":\"colour\"" in json.output
+    check "\"section\":\"network\",\"key\":null" in json.output
+    let plain = runCli("status")
+    check "warning: host file " & file &
+      ":4: unknown key `colour` in [machine], skipped" in plain.output
+    let show = runCli("config", "show", "--file", file)
+    check "memory_bytes = " & $(6'u64 * GiB) in show.output
+    check ":5: unknown table `[network]` and its keys, skipped" in show.output
+    # A reload of a file with a new unknown key succeeds and names it.
+    writeFile(file, readFile(file) & "[admission]\nload-mode = \"report\"\n")
+    let reload = runCli("config", "reload")
+    check reload.code == 0
+    check ":8: unknown key `load-mode` in [admission], skipped" in
+      reload.output
+    check "load-mode" in runCli("status", "--json").output
 
   test "a flag pins its key across a reload, and the verb says so":
     let privateOwner = bindPrivateBrokerOwnerToCaller()

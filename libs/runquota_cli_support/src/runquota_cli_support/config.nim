@@ -187,6 +187,10 @@ proc showFile(path: string): int =
   echo "  memory.critical = " & (
     if host.memoryCriticalPct.isSome: $host.memoryCriticalPct.get
     else: "unset -> default " & $DefaultMemoryCriticalPct)
+  # AFTER THE KEYS: what this build skipped, so a reader of the list above
+  # is not left to think the file has nothing else.
+  for entry in host.skipped:
+    echo "  " & entry.skippedText()
   0
 
 proc showDaemon(): int =
@@ -270,6 +274,15 @@ proc reloadDaemon(writtenPath: string): int =
     defer: client.close()
     let answer = client.reloadHostConfig()
     echo "runquotad reloaded its host configuration: " & reloadReport(answer)
+    # THE SKIPPED KEYS ARE READ HERE, from the file the daemon names, with
+    # the same reader: the reload answer does not carry them, and an older
+    # daemon would not send them. A file this client cannot read says
+    # nothing; `runquota status` names them from the daemon.
+    try:
+      for entry in readHostConfig(answer.configPath).skipped:
+        echo "  " & entry.skippedText()
+    except CatchableError:
+      discard
     if writtenPath.len > 0 and
         normalizedPath(answer.configPath) != normalizedPath(writtenPath):
       echo "note: that daemon reads " & answer.configPath & ", not " &

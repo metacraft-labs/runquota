@@ -138,7 +138,6 @@ suite "reading the class keys":
         ("[reservation.c i]\n", "may hold only letters"),
         ("[reservation." & repeat('a', 65) & "]\n", "longer than 64"),
         ("[reservation.ci]\n[reservation.ci]\n", "appears twice"),
-        ("[reservation.ci]\ncpu = 1000\n", "unknown key `cpu`"),
         ("[reservation.ci]\ncpu-milli = -1\n", "non-negative integer"),
         ("[reservation.ci]\nlend = \"true\"\n", "lend must be true or false"),
         ("[reservation.ci]\nlend = yes\n", "lend must be true or false")]:

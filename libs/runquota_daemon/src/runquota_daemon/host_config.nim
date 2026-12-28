@@ -430,8 +430,25 @@ type
       ## Not empty when a file existed but another account could have
       ## changed it (`host_file_trust`): every key is its default, and this
       ## is the one line a reader prints about it.
+    skipped*: seq[SkippedHostKey]
+      ## Keys and tables the reader does not model, in file order. Each is
+      ## named once by the daemon's log, the reload answer, `status` and
+      ## `config show`.
 
   HostConfigError* = object of ValueError
+
+  SkippedHostKey* = object
+    ## A key or table the reader does not model, skipped rather than
+    ## refusing the file (the daemon guide, "Unknown keys and tables"). A newer release's key must not stop an older
+    ## daemon or freeze its reloads; a known key is still applied whole or
+    ## the file is refused.
+    path*: string
+    line*: int
+    section*: string
+      ## The table it was in; "" at the top level.
+    key*: string
+      ## "" when the entry is the table header itself, whose keys are
+      ## skipped with it and not listed one by one.
 
 proc isHttpsUrl*(url: string): bool =
   ## `https://` and a host after it.
@@ -457,6 +474,26 @@ proc isLoopbackHttpUrl*(url: string): bool =
 proc fail(path: string; lineNo: int; msg: string) {.noreturn.} =
   raise newException(HostConfigError,
     path & ":" & $lineNo & ": " & msg & " (runquota host configuration)")
+
+proc skippedText*(entry: SkippedHostKey): string =
+  ## One line for a skipped entry: the file and line, what was skipped, and
+  ## that it was skipped -- the reader's whole remedy is in which key.
+  result = entry.path & ":" & $entry.line & ": "
+  if entry.key.len == 0:
+    result.add("unknown table `[" & entry.section & "]` and its keys")
+  elif entry.section.len == 0:
+    result.add("unknown top-level key `" & entry.key & "`")
+  else:
+    result.add("unknown key `" & entry.key & "` in [" & entry.section & "]")
+  result.add(", skipped (runquota host configuration)")
+
+proc skippedText*(entries: seq[SkippedHostKey]): string =
+  ## Every skipped entry on one line, `; ` between them: for the daemon's
+  ## listening line, which must stay one line.
+  for i, entry in entries:
+    if i > 0:
+      result.add("; ")
+    result.add(entry.skippedText())
 
 proc isBareKey(name: string): bool =
   ## A bare TOML key: letters, digits, `_` and `-`
@@ -794,6 +831,26 @@ proc reservationClassOf(section: string): string =
   else:
     ""
 
+const KnownHostConfigTables* = ["machine", "pools", "admission", "benchmark",
+    "enforcement", "memory", "fleet"]
+  ## The fixed tables the reader models; `[reservation.<class>]` besides.
+  ## Any other table is skipped with its keys (`SkippedHostKey`).
+
+proc knownTablesText(): string =
+  for name in KnownHostConfigTables:
+    result.add("[" & name & "], ")
+  result.add("or [reservation.<class>]")
+
+proc skipKey(config: var HostConfig; path: string; lineNo: int;
+             section, key: string) =
+  ## Record a key the reader does not model. The line still has the
+  ## subset's shape: a key that is not bare is a syntax error, not a newer
+  ## release's key, and is refused like one.
+  if not key.isBareKey:
+    fail(path, lineNo, "key `" & key & "` is not a bare key")
+  config.skipped.add(SkippedHostKey(path: path, line: lineNo,
+    section: section, key: key))
+
 proc parseHostConfig*(text, path: string;
                       platform = currentHostConfigPlatform()): HostConfig =
   ## The file at `path` (its text), read for `platform` -- this host's,
@@ -802,6 +859,7 @@ proc parseHostConfig*(text, path: string;
   result.reservations = initOrderedTable[string, ClassReservation]()
   result.sourcePath = path
   var section = ""
+  var skippingTable = false
   var lineNo = 0
   for rawLine in text.splitLines():
     inc lineNo
@@ -812,6 +870,7 @@ proc parseHostConfig*(text, path: string;
       if not line.endsWith("]") or line.startsWith("[["):
         fail(path, lineNo, "unsupported table header `" & line & "`")
       section = line[1 .. ^2].strip()
+      skippingTable = false
       let reserved = reservationClassOf(section)
       if reserved.len > 0:
         let problem = reservationClassProblem(reserved)
@@ -821,11 +880,16 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "table `[" & section & "]` appears twice")
         result.reservations[reserved] = newClassReservation()
         continue
-      if section notin ["machine", "pools", "admission", "benchmark",
-          "enforcement", "memory", "fleet"]:
-        fail(path, lineNo, "unknown table `[" & section & "]`; expected " &
-          "[machine], [pools], [admission], [benchmark], [enforcement], " &
-          "[memory], [fleet] or [reservation.<class>]")
+      if section notin KnownHostConfigTables:
+        # A TABLE THIS READER DOES NOT MODEL: named once, and every key up
+        # to the next header skipped with it (`skippingTable`).
+        if not section.isBareKey:
+          fail(path, lineNo, "unknown table `[" & section & "]`, and not a " &
+            "bare key; expected " & knownTablesText())
+        result.skipped.add(SkippedHostKey(path: path, line: lineNo,
+          section: section))
+        skippingTable = true
+        continue
       if section == "fleet":
         if result.fleetConfigured:
           fail(path, lineNo, "table `[fleet]` appears twice")
@@ -836,10 +900,15 @@ proc parseHostConfig*(text, path: string;
       fail(path, lineNo, "expected `key = value`, got `" & line & "`")
     let key = line[0 ..< eq].strip()
     let value = line[eq + 1 .. ^1].strip()
+    if skippingTable:
+      if not key.isBareKey:
+        fail(path, lineNo, "key `" & key & "` is not a bare key")
+      continue
     case section
     of "":
       if key != "schema":
-        fail(path, lineNo, "unknown top-level key `" & key & "`")
+        result.skipKey(path, lineNo, "", key)
+        continue
       if value != "\"" & HostConfigSchema & "\"":
         fail(path, lineNo, "schema must be \"" & HostConfigSchema &
           "\", got " & value)
@@ -865,8 +934,7 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "write_bytes_per_sec out of range: " & $v)
         result.writeBytesPerSec = some(v)
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [machine]; " &
-          "expected memory_bytes, cpu_milli or write_bytes_per_sec")
+        result.skipKey(path, lineNo, "machine", key)
     of "pools":
       # Checked before the value: the key is what the subset cannot hold,
       # and a hand edit must not size a pool `runquota config set` refuses.
@@ -1002,14 +1070,7 @@ proc parseHostConfig*(text, path: string;
             "such as \"0.1\" for ten percent, got " & value)
         result.oversubscriptionPermille = some(permille)
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
-          "expected order, max-wait, share-between-users, " &
-          "small-jobs-pass, predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
-          "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
-          "io-pressure-low, io-heavy-rate, memory-pressure-high, " &
-          "memory-pressure-low, memory-pressure-min-hold, " &
-          "memory-pressure-max-hold, memory-pressure-open-step, load-limit " &
-          "or oversubscription")
+        result.skipKey(path, lineNo, "admission", key)
     of "memory":
       # The memory-heavy admission rules (`memory_fit`).
       case key
@@ -1021,8 +1082,7 @@ proc parseHostConfig*(text, path: string;
       of "critical":
         result.memoryCriticalPct = some(parsePercent(key, value, path, lineNo))
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [memory]; " &
-          "expected floor_bytes, warning or critical")
+        result.skipKey(path, lineNo, "memory", key)
     of "benchmark":
       case key
       of "allowed-users":
@@ -1038,8 +1098,7 @@ proc parseHostConfig*(text, path: string;
         if key == "max-hold": result.benchmarkMaxHoldMillis = some(millis)
         else: result.benchmarkMaxQueueWaitMillis = some(millis)
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [benchmark]; " &
-          "expected allowed-users, allowed-groups, max-queue-wait or max-hold")
+        result.skipKey(path, lineNo, "benchmark", key)
     of "fleet":
       case key
       of "hub":
@@ -1081,9 +1140,7 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "[fleet] defer-while-leased must be true or " &
             "false, got " & value)
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [fleet]; " &
-          "expected hub, token-file, hub-ca-file, share-owners, " &
-          "agent-owners or defer-while-leased")
+        result.skipKey(path, lineNo, "fleet", key)
     of "enforcement":
       case key
       of "cgroups":
@@ -1134,8 +1191,7 @@ proc parseHostConfig*(text, path: string;
             value)
         result.memoryCapFactorMilli = some(milli)
       else:
-        fail(path, lineNo, "unknown key `" & key & "` in [enforcement]; " &
-          "expected cgroups, job-priority, qos, memoryCap or memoryCapFactor")
+        result.skipKey(path, lineNo, "enforcement", key)
     else:
       let reserved = reservationClassOf(section)
       if reserved.len == 0:
@@ -1205,8 +1261,7 @@ proc parseHostConfig*(text, path: string;
           else:
             entry.allowedGroups = parseStringArray(value, path, lineNo)
         else:
-          fail(path, lineNo, "unknown key `" & key & "` in [" & section &
-            "]; expected " & ReservationKeys.join(", "))
+          result.skipKey(path, lineNo, section, key)
         result.reservations[reserved] = entry
   # THE THRESHOLDS ARE JUDGED TOGETHER, after the defaults fill an absent
   # one: a gate that closes above 4 and opens only below 5 would reopen at

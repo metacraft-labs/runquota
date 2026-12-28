@@ -69,8 +69,12 @@ suite "[benchmark] table":
     expect HostConfigError: discard parseHostConfig(Head &
         "max-hold = \"0s\"\n", "t")
     expect HostConfigError: discard parseHostConfig(Head & "max-hold = 5\n", "t")
-  test "an unknown key is refused":
-    expect HostConfigError: discard parseHostConfig(Head & "x = \"1s\"\n", "t")
+  test "an unknown key is named and skipped, and the rest applies":
+    let host = parseHostConfig(Head & "x = \"1s\"\nmax-hold = \"2m\"\n", "t")
+    check host.skipped.len == 1
+    check host.skipped[0].section == "benchmark"
+    check host.skipped[0].key == "x"
+    check host.benchmarkMaxHoldMillis == some(120_000'i64)
   test "absent keys leave the defaults to the daemon":
     let host = parseHostConfig(Head, "t")
     check host.benchmarkMaxHoldMillis.isNone

@@ -638,6 +638,10 @@ when isMainModule:
     config.resolveBudget(host)
     config.hostConfigSource = host.sourcePath
     config.hostConfigIgnored = host.ignoredReason
+    # A KEY THIS BUILD DOES NOT MODEL is named and skipped, not a refusal:
+    # a newer release's key must not stop an older daemon. Named on the
+    # listening line, which keeps the startup at three lines.
+    config.hostConfigSkipped = host.skipped
   except HostConfigError as err:
     echo "runquotad: " & err.msg
     quit 2

@@ -81,9 +81,7 @@ suite "the [memory] table of the host file":
         ("[memory]\nwarning = \"high\"\n", "warning must be a percentage"),
         ("[memory]\nwarning = 70\n", "expected a double-quoted string"),
         ("[memory]\nfloor_bytes = -1\n", "host.toml:2"),
-        ("[memory]\nfloor_bytes = \"2.5GiB\"\n", "host.toml:2"),
-        ("[memory]\nceiling = \"90\"\n",
-          "unknown key `ceiling` in [memory]")]:
+        ("[memory]\nfloor_bytes = \"2.5GiB\"\n", "host.toml:2")]:
       let msg = refusal(text)
       checkpoint text & " -> " & msg
       check expected in msg

@@ -80,7 +80,8 @@ when defined(posix):
       # `nix/host-config.nix` has no option that renders it.
       var missing: seq[string] = @[]
       for name, value in fieldPairs(cfg):
-        when name == "sourcePath" or name == "ignoredReason":
+        when name == "sourcePath" or name == "ignoredReason" or
+            name == "skipped":
           # Facts about the reading, not settings a module renders.
           discard
         else:
@@ -160,18 +161,11 @@ when defined(posix):
       check cfg.memoryCriticalPct == some(90.5)
 
     test "the file names every table the reader knows":
-      # Fails when the reader gains a table and its refusal of an unknown one
-      # is updated, but the module's file has no such header.
-      var refusal = ""
-      try:
-        discard parseHostConfig("[no-such-table]\n", "probe")
-      except HostConfigError as err:
-        refusal = err.msg
-      let expected = refusal[refusal.find("expected ") + "expected ".len ..
-        refusal.find(" (runquota host configuration") - 1]
-      var tables: seq[string] = @[]
-      for part in expected.replace(" or ", ", ").split(", "):
-        tables.add(part.strip())
+      # Fails when the reader gains a table (`KnownHostConfigTables`) and the
+      # module's file has no such header.
+      var tables: seq[string] = @["[reservation.<class>]"]
+      for name in KnownHostConfigTables:
+        tables.add("[" & name & "]")
       check tables.len >= 6
       for header in tables:
         if header == "[reservation.<class>]":

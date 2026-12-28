@@ -268,6 +268,10 @@ type
       ## Not empty when the host file existed but was ignored because another
       ## account could have changed it (`HostConfig.ignoredReason`): the
       ## budget in force is the built-in one. Set with `hostConfigSource`.
+    hostConfigSkipped*: seq[SkippedHostKey]
+      ## Keys and tables of the host file the reader does not model, skipped
+      ## (`HostConfig.skipped`). Set with `hostConfigSource`; shown in
+      ## `status` as warnings.
     retentionMaxDeferredSweeps*: int
       ## How many consecutive sweeps a live lease may defer before one
       ## runs anyway. A prune competes for the disk the work runs on, so

@@ -74,10 +74,11 @@ suite "host config":
   test "refuses what it does not model, naming file and line":
     check refusal("schema = \"runquota.host-config.v2\"\n").contains(
       "host.toml:1:")
-    check refusal("[machine]\nmemory = 5\n").contains("host.toml:2:")
-    check refusal("[network]\n").contains("unknown table")
+    check refusal("[network.x]\n").contains("not a bare key")
     check refusal("[[machine]]\n").contains("unsupported table header")
-    check refusal("colour = 1\n").contains("unknown top-level key")
+    check refusal("[machine]\nmemory bytes = 5\n").contains("not a bare key")
+    check refusal("[network]\nmtu x = 1\n").contains("not a bare key")
+    check refusal("[network]\nmtu\n").contains("expected `key = value`")
     check refusal("[machine]\nmemory_bytes = 1.5e9\n").contains("integer")
     check refusal("[machine]\nmemory_bytes = -1\n").contains("integer")
     check refusal("[machine]\nmemory_bytes = 0x10\n").contains("integer")
@@ -89,6 +90,58 @@ suite "host config":
       "out of range")
     check refusal("[pools]\ncompile = [1, 2]\n").contains("integer")
     check refusal("[pools]\ncompile = 0\n").contains("positive")
+
+  test "a key or table it does not model is named and skipped; the rest applies":
+    # The daemon guide, "Unknown keys and tables".
+    # Mutation: a reader that refuses again fails the parse; one that skips
+    # a whole known table, or the table after an unknown one, loses the
+    # budget or the pool checked here; one that drops the entries fails the
+    # list.
+    let host = parseHostConfig(
+      "schema = \"runquota.host-config.v1\"\n" &           # 1
+      "colour = \"blue\"\n" &                              # 2
+      "[machine]\n" &                                      # 3
+      "cpu_milli = 4000\n" &                               # 4
+      "memory-bytes = 5\n" &                               # 5
+      "[network]\n" &                                      # 6
+      "mtu = 9000\n" &                                     # 7
+      "memory_bytes = 1\n" &                               # 8
+      "[pools]\n" &                                        # 9
+      "compile = 3\n" &                                    # 10
+      "[enforcement]\n" &                                  # 11
+      "cgroups = \"off\"\n" &                              # 12
+      "cpu-weight = \"on\"\n" &                            # 13
+      "[reservation.ci]\n" &                               # 14
+      "cpu = 1000\n", "host.toml")                         # 15
+    check host.cpuMilli == some(4000'u64)
+    # `memory_bytes` under the unknown [network] is that table's, not
+    # [machine]'s: skipped with it.
+    check host.memoryBytes.isNone
+    check host.pools["compile"] == 3'u32
+    check host.enforcementCgroups == some(false)
+    check host.reservations.hasKey("ci")
+    var seen: seq[string] = @[]
+    for entry in host.skipped:
+      seen.add($entry.line & " " & entry.section & " " & entry.key)
+    check seen == @["2  colour", "5 machine memory-bytes", "6 network ",
+      "13 enforcement cpu-weight", "15 reservation.ci cpu"]
+    check host.skipped[0].skippedText() ==
+      "host.toml:2: unknown top-level key `colour`, skipped " &
+      "(runquota host configuration)"
+    check host.skipped[1].skippedText() ==
+      "host.toml:5: unknown key `memory-bytes` in [machine], skipped " &
+      "(runquota host configuration)"
+    check host.skipped[2].skippedText() ==
+      "host.toml:6: unknown table `[network]` and its keys, skipped " &
+      "(runquota host configuration)"
+
+  test "a known key's bad value is still refused, next to a skipped key":
+    # The skip is for keys the reader does not model, not for values it
+    # refuses: a file is never half-applied.
+    check refusal("[machine]\nmtu = 1\ncpu_milli = 0\n").contains(
+      "host.toml:3:")
+    check refusal("schema = \"runquota.host-config.v2\"\ncolour = 1\n").contains(
+      "host.toml:1:")
 
   test "a [pools] key outside the bare-key rule is refused, as config set refuses it":
     # The file's keys are bare TOML keys (`A-Z a-z 0-9 _ -`), so a pool whose
