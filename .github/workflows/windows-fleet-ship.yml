@@ -74,7 +74,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
-          ref: 2af8feb5fbdc1decdcab58d4bd4721cfa2e40c69
+          ref: a4276c79a0599169b6fd036a7d99640eb6dc51dc
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
@@ -90,19 +90,15 @@ jobs:
         shell: pwsh
         run: ./.release-tools/release-tools/setup-windows.ps1
 
-      - name: Authenticate pinned source dependencies
+      # The token that fetches the pinned source dependencies reaches this
+      # step's processes only, as in release-tools.yml.
+      - name: Build and package the MSI
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          SCOPED_GIT_AUTH_REWRITES: "1"
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
-          source "$RELEASE_TOOLS/../git-auth/scoped-git-auth.sh"
-          scoped_git_auth_build
-          scoped_git_auth_emit >> "$GITHUB_ENV"
-
-      - name: Build and package the MSI
-        shell: pwsh
-        run: ./scripts/release/build.ps1 -Target $env:RELEASE_TARGET
+          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
+          pwsh -NoProfile -File ./scripts/release/build.ps1 -Target "$RELEASE_TARGET"
 
       - name: Install, ship from the scheduled task, check the spool
         shell: pwsh
