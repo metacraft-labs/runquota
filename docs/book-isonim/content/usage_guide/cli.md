@@ -31,7 +31,7 @@ usage:
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]
-  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]
+  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--time-limit DURATION] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--expect-mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [--stop-grace SECONDS] [-- COMMAND [ARG...]]
   runquota endpoint attest [--fd] -- COMMAND [ARG...]
@@ -357,6 +357,7 @@ runquota run --adapter list
 | `--entry-point E` | `RUNQUOTA_ENTRY_POINT` | The entry point the run is (`build`, `test`, a CI job name), recorded with it as `--project` is. |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--lane NAME` | none | Run the step in [session group](/getting_started/concepts#session-group) `NAME`, its lane, in place of a `RUNQUOTA_SESSION` it inherited, and give the command `RUNQUOTA_SESSION=NAME`, so the RunQuota clients it starts join the same lane. The group's priority is set as for any group: from `RUNQUOTA_SESSION_PRIORITY` when this step creates it, and with [`runquota session set NAME --priority`](#runquota-session-set) at any time. Use it for a step started as its own service unit (`systemd-run --user`), which inherits none of its launcher's environment and would otherwise be in a group named after the unit. A name that is not a valid group name (empty, over 128 bytes, or with control characters) exits 2 before the command starts. |
+| `--time-limit DURATION` | none | End the command when it has run this long: `90s`, `10m`, `2h`, at most `7d`. The time counts from the command's start; waiting for the lease does not count. The command gets SIGTERM and, after the stop grace, its cgroup is ended with everything in it (Windows: its Job Object, at once). Where it has no cgroup of its own (other systems, inside another lease, in a jobserver bridge, with no daemon), only the command itself is killed, and what it started may outlive it. The exit status is 124, whatever the command exits with, and the run is not recorded as a success. The limit is also stated to the daemon (a stop grace over a minute is added to it): with [`small-jobs-pass`](/usage_guide/daemon) on, a small job with a limit of at most 10 minutes may start past a large request that waits. A value that is not a duration exits 2. |
 | `--stop-grace SECONDS` | `RUNQUOTA_STOP_GRACE`, else 5 | **Linux:** how long the step may take to end once `run` is stopped (SIGTERM, or SIGHUP unless `run` was started under `nohup`; not Ctrl-C) or killed, before its cgroup is ended with everything still in it: 0 to 3600 seconds, whole or decimal. Only for a step in a cgroup of its own outside the caller's unit, with [placement](#priority-below-admission) on; elsewhere it has no effect: on other systems, inside another lease's tree, joined to a jobserver bridge, or with no daemon. A bad value exits 2; a `RUNQUOTA_STOP_GRACE` that is not one is reported, and 5 applies. |
 | `--label TEXT` | `run <program>` | Names this one run (a job id, a ticket) on its lease, where `runquota leases` shows it. It is **never part of the stats key**: runs with different labels and one `--stats-key` are recorded and learned as one command, so put a run's id here, not into the key. Letters, digits and `. _ : / @ -`, 1 to 80 bytes; anything else exits 2 before anything starts. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
@@ -640,6 +641,7 @@ no adapter recognises is run unchanged; the lease is still held for its
 duration.
 
 **Exit codes.** The command's exit code, or `128 + signal` if it was killed.
+`124` when it was ended at its `--time-limit`.
 **2** for bad arguments; **1** when the daemon refused or lost
 the lease so the command never ran; **127** when the command could not be
 started. The lease is released when the command ends, whatever its status.

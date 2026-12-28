@@ -135,6 +135,16 @@ proc withStateDependentPeak*(request: ResourceRequest): ResourceRequest =
   result = request
   result.stateDependentPeak = true
 
+proc withTimeLimit*(request: ResourceRequest; millis: uint64): ResourceRequest =
+  ## Says that the caller ENDS THE COMMAND when it has run for `millis`
+  ## milliseconds (`TimeLimitBit`), counted from its start. Only a caller that
+  ## does so may say it: with `admission.small-jobs-pass` on, a daemon lets a
+  ## small job with a limit of 10 minutes or less start while a large request
+  ## waits, without having seen the command before. The daemon ends nothing
+  ## itself. Dropped for a daemon below ``TimeLimitMinor``.
+  result = request
+  result.timeLimitMillis = millis
+
 proc withDefaultMemory*(request: ResourceRequest): ResourceRequest =
   ## Says the request's memory is the client's BUILT-IN DEFAULT, a figure
   ## its caller did not choose (`MemoryIsDefaultBit`). Admission reserves it
@@ -1264,6 +1274,10 @@ proc supportsSizedSubLeases*(client: RunQuotaClient): bool =
   ## or later. Below it neither is sent.
   client.capabilities.protocolMinor >= SizedSubLeaseMinor
 
+proc supportsTimeLimit*(client: RunQuotaClient): bool =
+  ## The daemon reads a request's stated time limit (``withTimeLimit``).
+  client.capabilities.protocolMinor >= TimeLimitMinor
+
 proc expectedForDaemon(client: RunQuotaClient;
                        expected: ExpectedMemory): ExpectedMemory =
   ## The expected peak as this daemon may be sent it: unchanged at
@@ -1606,7 +1620,10 @@ proc requestLease*(session: var RunQuotaSession;
     stateDependentPeak: request.stateDependentPeak and
       session.client[].supportsStateDependentPeak(),
     memoryIsDefault: request.memoryIsDefault and
-      session.client[].supportsSizedSubLeases()
+      session.client[].supportsSizedSubLeases(),
+    timeLimitMillis:
+      if session.client[].supportsTimeLimit(): request.timeLimitMillis
+      else: 0'u64
   )
   var validDenial = false
   try:
@@ -1661,7 +1678,8 @@ proc toCandidate*(clientCandidateId: uint64;
     recordRequester: request.recordRequester,
     expectedMemory: request.expectedMemory,
     stateDependentPeak: request.stateDependentPeak,
-    memoryIsDefault: request.memoryIsDefault
+    memoryIsDefault: request.memoryIsDefault,
+    timeLimitMillis: request.timeLimitMillis
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1684,6 +1702,7 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
       session.client[].supportsStateDependentPeak()
     entry.memoryIsDefault = entry.memoryIsDefault and
       session.client[].supportsSizedSubLeases()
+    if not session.client[].supportsTimeLimit(): entry.timeLimitMillis = 0'u64
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))

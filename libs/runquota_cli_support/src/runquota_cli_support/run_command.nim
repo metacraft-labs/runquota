@@ -4,6 +4,7 @@
 ##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
 ##                [--expect-mem SIZE] [--state-dependent-peak]
 ##                [--adapter NAME] [--cap] [--lane NAME] [--label TEXT]
+##                [--time-limit DURATION]
 ##                [--verbose]
 ##                -- COMMAND [ARG...]
 ##
@@ -44,9 +45,14 @@
 ## and that is said on stderr before the command starts. A sub-lease has no
 ## cap of its own, so it carries none.
 ##
+## TIME LIMIT. `--time-limit 10m` ends the command when it has run that long,
+## counted from its start and not from the request: SIGTERM, then the stop
+## grace, then its cgroup is ended, as after a stop of `run` itself.
+##
 ## EXIT STATUS
 ##   the child's exit status when it ran;
 ##   128 + N when the child was killed by signal N (as `acquire` reports);
+##   124 when the command was ended at its `--time-limit`;
 ##   2   bad arguments;
 ##   1   the daemon refused or lost the lease, so the command never ran; or,
 ##       with `RUNQUOTA_STRICT`, no lease could be had or `--cap` could not
@@ -141,6 +147,8 @@ import runquota_protocol
 import runquota_cli_support/run_adapters
 import runquota_cli_support/launcher_enforcement
 import runquota_cli_support/bridge_join
+import runquota_cli_support/time_limit
+from runquota_cli_support/sizing_command import parseDuration
 import runquota_core/byte_sizes
 import runquota_daemon/host_config
 import runquota_process/cgroup_placement
@@ -201,6 +209,8 @@ type
     lane*: string
       ## `--lane NAME`: the session group this step runs in, or "" to keep
       ## the inherited `RUNQUOTA_SESSION` (LANE above).
+    timeLimitMillis*: int
+      ## `--time-limit DURATION` in milliseconds; 0 when not given.
     stopGraceMillis*: int
       ## `--stop-grace SECONDS` (or `RUNQUOTA_STOP_GRACE`), in milliseconds;
       ## -1 until given, and then the default (`DefaultStopGraceMillis`).
@@ -464,6 +474,15 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--state-dependent-peak":
       options.stateDependentPeak = true
       inc i
+    of "--time-limit":
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      var millis = 0'u64
+      if not parseDuration(given, millis) or millis > MaxTimeLimitMillis:
+        error = "--time-limit: '" & given & "' is not a duration such as " &
+          "90s, 10m or 2h (at most 7d)"
+        return false
+      options.timeLimitMillis = int(millis)
+      i += 2
     of "--stop-grace":
       if i + 1 >= args.len:
         error = "--stop-grace needs a number of seconds"
@@ -515,7 +534,8 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
       "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
       "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
-      "[--lane NAME] [--stop-grace SECONDS] [--label TEXT] -- COMMAND [ARG...]"
+      "[--lane NAME] [--time-limit DURATION] [--stop-grace SECONDS] " &
+      "[--label TEXT] -- COMMAND [ARG...]"
     return false
   true
 
@@ -584,7 +604,8 @@ proc exitCodeOf(completion: ProcessCompletion): int =
   elif completion.signaled: 128 + completion.signal
   else: 1
 
-proc runUnleased(command: seq[string]; env: seq[string]): int =
+proc runUnleased(command: seq[string]; env: seq[string];
+                 options: RunOptions): int =
   ## No daemon: run the command as given. STOP SIGNALS AS WITH A LEASE: the
   ## same handlers and the same launch, so a SIGTERM or SIGHUP is forwarded
   ## and the command's own end is reported, one before the launch starts
@@ -599,13 +620,21 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
         " before the command started")
       return 128 + int(early)
   try:
-    var child = launchForwarding(commandSpec(command, env = env,
-      stdio = inheritStdio, createProcessGroup = false))
+    var spec = commandSpec(command, env = env, stdio = inheritStdio,
+      createProcessGroup = false)
+    spec.timeLimitMillis = options.timeLimitMillis
+    var graceProblem = ""
+    spec.stopGraceMillis = stopGraceMillisFor(options.stopGraceMillis,
+      graceProblem)
+    if options.timeLimitMillis > 0 and graceProblem.len > 0:
+      # Without a limit the grace has no use here: no leaf of its own.
+      sayNotice("runquota run: " & graceProblem)
+    var child = launchForwarding(spec)
     let completion = child.waitForCompletion()
     when defined(posix):
       childEnded()
     child.close()
-    exitCodeOf(completion)
+    if child.timeLimitHit: child.sayTimeLimit("runquota run") else: exitCodeOf(completion)
   except CatchableError as error:
     sayNotice("runquota run: cannot start " & command[0] & ": " &
       error.msg)
@@ -862,8 +891,15 @@ when defined(posix):
       if options.verbose:
         sayNotice("runquota run: width " & $width & ": " &
           command.join(" "))
-      commandSpec(command, env = env, stdio = inheritStdio,
+      result = commandSpec(command, env = env, stdio = inheritStdio,
         createProcessGroup = false)
+      if options.timeLimitMillis > 0:
+        var graceProblem = ""
+        result.timeLimitMillis = options.timeLimitMillis
+        result.stopGraceMillis = stopGraceMillisFor(options.stopGraceMillis,
+          graceProblem)
+        if graceProblem.len > 0:
+          sayNotice("runquota run: " & graceProblem)
     let explicitWidth = use == bwuExplicit
     runInsideBridge(jobserver, "runquota run", clientVersion,
       runLeaseLabel(options), statsKey, options.minWidth,
@@ -945,7 +981,8 @@ proc runRun*(args: seq[string];
       # No grant, so no width to cap at; never silently.
       sayNotice("runquota run: --cap not enforced: no daemon " &
         "answered, so there is no granted width to cap at")
-    return runUnleased(options.command, @[StatsKeyEnvVar & "=" & statsKey])
+    return runUnleased(options.command, @[StatsKeyEnvVar & "=" & statsKey],
+      options)
   defer: client.close()
   # AN ENDPOINT REACHED BY ITS ATTESTATION IS SAID SO, where the caller
   # asked to hear how the connection was made (`attestationNotice`).
@@ -1131,6 +1168,14 @@ proc runRun*(args: seq[string];
         request = request.withExpectedMemory(options.expectedMemoryBytes)
       if sendStateDependent:
         request = request.withStateDependentPeak()
+      if options.timeLimitMillis > 0:
+        # Enforced here whatever the daemon; one that reads it may take the
+        # command for a short one. An older one is not sent it. A wrong
+        # `RUNQUOTA_STOP_GRACE` is reported at the launch.
+        var unread = ""
+        request = request.withTimeLimit(statedLimitMillis(
+          options.timeLimitMillis,
+          stopGraceMillisFor(options.stopGraceMillis, unread)))
       if options.ioClassDeclared:
         request = request.withIoClass(options.ioClass)
       try:
@@ -1302,6 +1347,7 @@ proc runRun*(args: seq[string];
       # empty (protocol spec, "A step ends with its launcher's stop").
       spec.stopEndsLeaf = true
       spec.stopVerb = "runquota run"
+      spec.timeLimitMillis = options.timeLimitMillis
       var graceProblem = ""
       spec.stopGraceMillis = stopGraceMillisFor(options.stopGraceMillis,
         graceProblem)
@@ -1381,7 +1427,9 @@ proc runRun*(args: seq[string];
     child.close()
     # The command's verdict, settled before anything that talks to the
     # daemon: a daemon lost at the finish must not change it.
-    code = exitCodeOf(completion)
+    code =
+      if child.timeLimitHit: child.sayTimeLimit(
+          "runquota run") else: exitCodeOf(completion)
     ran = true
     if not settle.leafEmpty:
       # Processes of the stopped step are still there: the lease is NOT
@@ -1393,7 +1441,9 @@ proc runRun*(args: seq[string];
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
     # a command's shape from, and predictive admission reads that shape.
-    let outcome = finishOutcome(completion)
+    var outcome = finishOutcome(completion)
+    if child.timeLimitHit:
+      outcome = timeLimitOutcome(outcome)
     var capBlock = completion.finishMemoryCap(memoryCap)
     # THE REPORT FIRST: it is about the command that just ended, and it
     # must be said even when the daemon is gone by the time the finish is

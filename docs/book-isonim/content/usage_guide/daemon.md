@@ -167,9 +167,12 @@ request that has waited longer than `max-wait` collects its capacity. A request
 behind it may then use capacity that would otherwise be kept for it, when it
 is **small** (at most 4 CPUs and 8 GiB, no I/O slots, no pool) and **known to
 be short**: the daemon remembers at least 3 successful runs of its stats key
-that ended within 10 minutes, at that width or a narrower one, none of the
-key's last 16 runs took longer, whatever their width or end, and none has been
-going for longer right now. It gets its minimum width. A request whose memory
+that ended within 10 minutes, at that width or a narrower one and since the
+last long one there, none of the key's last 16 runs took longer, whatever
+their width or end, and none has been going for longer right now. A job that
+states a time limit of at most 10 minutes (`runquota run --time-limit 10m --
+CMD`), after which it is ended, is short the first time already. It gets its
+minimum width. A request whose memory
 grows with its width does not pass. Once the large request could start if only
 the small jobs ended, no further one starts that it would have to wait for. So
 small jobs delay it by at most about 10 minutes, unless one runs longer: that

@@ -95,13 +95,14 @@ proc asUser(user = 1000'u64): PeerIdentity =
   PeerIdentity(kind: peerIdentityUser, userId: user, groupId: user)
 
 proc ask(daemon: var RunQuotaDaemon; key: string; cpu: uint32;
-         memory: uint64; user = 1000'u64): uint64 =
+         memory: uint64; user = 1000'u64; limit = 0'u64): uint64 =
   let lease = daemon.createQueuedLease(sessionId(1), daemon.nextLeaseId, "t",
     key, resourceVector(milliCpu(cpu), bytes(memory)), priorityNormal,
     leasePurposeWork)
   # A stated peak: no request here waits for room for a first run's cap.
   daemon.leases[lease.id.value].expectedMemoryBytes = memory
   daemon.leases[lease.id.value].peer = asUser(user)
+  daemon.leases[lease.id.value].timeLimitMillis = limit
   discard daemon.tryPromoteQueued()
   lease.id.value
 
@@ -654,3 +655,14 @@ suite "small jobs past a held request":
       daemon.remember(Short, Minute, runs = 3, width = 1000)
       discard daemon.tryPromoteQueued()
       check daemon.granted(small)
+
+  test "a job with a time limit of 10 minutes passes the first time":
+    # No run of it is known. Fails when the limit is not read, and when any
+    # limit is taken for a short one.
+    for (limit, passes) in [(10 * Minute, true), (10 * Minute + 1, false),
+                            (0'u64, false)]:
+      checkpoint($limit)
+      var daemon = testDaemon("limit-" & $limit)
+      discard daemon.hold()
+      let small = daemon.ask("never-seen", 2000, 2'u64 * GiB, limit = limit)
+      check daemon.granted(small) == passes

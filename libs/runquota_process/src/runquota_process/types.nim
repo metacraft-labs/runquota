@@ -98,6 +98,12 @@ type
     stopGraceMillis*: int
       ## How long a stopped tree may take to end before its own leaf is
       ## killed (`--stop-grace`, `RUNQUOTA_STOP_GRACE`; 5000 by default).
+    timeLimitMillis*: int
+      ## How long the command may run, from its start; 0: no limit. At its
+      ## end `waitForCompletion` stops the step as a SIGTERM to the launcher
+      ## would (Windows: ends its Job Object) and sets
+      ## `LaunchedProcess.timeLimitHit`. On POSIX only for a launch made with
+      ## `launchForwarding`, whose stop it uses.
     stopVerb*: string
       ## How the launcher names itself in the leaf guard's line on stderr
       ## (`runquota run`, `runquota acquire`).
@@ -475,6 +481,12 @@ type
       ## before it.
     stopGraceMillis*: int
       ## `CommandSpec.stopGraceMillis`, kept for the wait.
+    timeLimitMillis*: int
+      ## `CommandSpec.timeLimitMillis`, kept for the wait.
+    timeLimitHit*: bool
+      ## The command was still running at its time limit and was told to end.
+    timeLimitKilled*: bool
+      ## It had no cgroup of its own and was killed after the stop grace.
     stopLeafKilled*: bool
       ## The launcher's stop grace ran out and the own leaf was killed.
     stopKilledCount*: int

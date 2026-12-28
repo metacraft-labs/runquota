@@ -96,6 +96,7 @@ when defined(posix):
   import runquota_process/stop_forwarding
 import runquota_protocol
 import runquota_cli_support/jobserver_env
+import runquota_cli_support/time_limit
 
 export jobserver_env
 
@@ -359,7 +360,7 @@ when defined(posix):
     ## explicitly (a flag); only then are tokens taken for it.
     ## Exit status: the command's, 128 + N for a command killed by signal
     ## N or a wait for tokens ended by signal N, 127 when the command cannot
-    ## be started.
+    ## be started, 124 when it was ended at the time limit its spec carries.
     # MIN is not waited for here: the implicit token is the minimum.
     discard minWidth
     let wanted =
@@ -481,10 +482,13 @@ when defined(posix):
     child.close()
     result.completion = completion
     result.ran = true
-    result.code = exitCodeOf(completion)
+    result.code =
+      if child.timeLimitHit: child.sayTimeLimit(who) else: exitCodeOf(completion)
     if reported:
       try:
-        lease.finish(outcome = finishOutcome(completion),
+        lease.finish(outcome =
+          if child.timeLimitHit: timeLimitOutcome(finishOutcome(completion))
+            else: finishOutcome(completion),
           peakMemoryBytes = completion.peakResidentMemoryBytes,
           processCount = completion.processCount,
           totals = completion.totals,

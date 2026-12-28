@@ -442,6 +442,9 @@ type
     memoryIsDefault*: bool
       ## ``resources.memory`` is the client's built-in default, not a figure
       ## its caller chose (`SizedSubLeaseMinor`; see `MemoryIsDefaultBit`).
+    timeLimitMillis*: uint64
+      ## The client ends the command when it has run this long
+      ## (`TimeLimitMinor`; see `TimeLimitBit`); 0: no limit stated.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -510,6 +513,8 @@ type
       ## candidate's requester flags word, and nothing else.
     memoryIsDefault*: bool
       ## As `LeaseRequestMessage.memoryIsDefault`.
+    timeLimitMillis*: uint64
+      ## As `LeaseRequestMessage.timeLimitMillis`.
 
   CandidateOfferMessage* = object
     sessionId*: SessionId

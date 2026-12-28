@@ -2207,6 +2207,7 @@ when defined(windows):
       ioSeries: windowsIoSeries,
       profileSampler: windowsSampler,
       launchMonoMillis: getMonoTime().ticks div 1_000_000,
+      timeLimitMillis: spec.timeLimitMillis,
       info: LaunchResult(
         processId: processId,
         processGroupId: processId,
@@ -3000,6 +3001,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       ownLeafLost: spec.stopEndsLeaf and outsideCaller and inCgroup and
         ownLeafInodeAt == 0'u64,
       stopGraceMillis: spec.stopGraceMillis,
+      timeLimitMillis: spec.timeLimitMillis,
       stopVerb: spec.stopVerb,
       memoryCap: memoryCap,
       memoryCapBytes: spec.memoryCapBytes,
@@ -4375,12 +4377,50 @@ const FallbackWaitMillis = 10
   ## (`exit_watch`), or a reaped root whose descendants still hold its
   ## output pipes open.
 
+proc runMillis(child: LaunchedProcess): int =
+  ## How long the command has run, on the monotonic clock.
+  int(getMonoTime().ticks div 1_000_000 - child.launchMonoMillis)
+
+proc enforceTimeLimit(child: var LaunchedProcess) =
+  ## `CommandSpec.timeLimitMillis`: at its end the step gets what a stop of
+  ## the launcher gives it, SIGTERM to the command and then the stop grace,
+  ## after which its own cgroup is ended (`stopDeadlineNs`). Without a cgroup
+  ## of its own the command itself is killed then; what it started may
+  ## outlive it, as after a stop. A step already being stopped keeps that
+  ## stop's grace WHERE THE GRACE ENDS IT (an own leaf); elsewhere a command
+  ## that ignores the stop still has its limit. Windows has no gentle stop: the Job Object is ended.
+  if child.timeLimitMillis <= 0 or child.doneFlag:
+    return
+  let ran = child.runMillis()
+  if not child.timeLimitHit:
+    if ran < child.timeLimitMillis:
+      return
+    when defined(posix):
+      when defined(linux):
+        if child.stopDeadlineNs() > 0:
+          child.timeLimitMillis = 0
+          return
+      child.timeLimitHit = true
+      forwardStop(SIGTERM)
+    else:
+      child.timeLimitHit = true
+      child.timeLimitKilled = true
+      child.killNow()
+  elif not child.timeLimitKilled and
+      ran >= child.timeLimitMillis + max(0, child.stopGraceMillis):
+    child.timeLimitKilled = true
+    when defined(linux):
+      if child.stopDeadlineNs() > 0:
+        return
+    child.killNow()
+
 proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
   ## How long `waitForCompletion` may block before something it does is
   ## due: the next tree sample (`tree-sampling`), the next profile reading
   ## (`profiles` / `sizing-data`), the next reading of the tree's need
   ## (`memory-need`), the next reading of a macOS memory cap,
-  ## or the timeout (`timeout` ms after the launch, -1 for none). -1 when
+  ## the command's time limit, or the timeout (`timeout` ms after the launch,
+  ## -1 for none). -1 when
   ## nothing is due at all: only the exit or output can end the wait. Never
   ## negative otherwise; 0 when something is already due.
   result = -1
@@ -4392,6 +4432,12 @@ proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
     result.consider(child.startedSeconds * 1000.0 + float(timeout) -
       now * 1000.0)
   if not child.doneFlag:
+    if child.timeLimitMillis > 0:
+      let left = child.timeLimitMillis - child.runMillis()
+      if not child.timeLimitHit:
+        result.consider(float(left))
+      elif not child.timeLimitKilled:
+        result.consider(float(left + max(0, child.stopGraceMillis)))
     if child.treeSampling:
       result.consider((max(child.lastTelemetrySampleSeconds,
         child.startedSeconds) + treeSampleIntervalSeconds - now) * 1000.0)
@@ -4417,6 +4463,7 @@ proc waitForCompletion*(child: var LaunchedProcess;
     while true:
       if child.pollCompletion():
         break
+      child.enforceTimeLimit()
       when defined(linux):
         # THE LAUNCHER WAS STOPPED and its stop grace has run out while the
         # root still runs (it ignored the signal, or is still ending): the
@@ -4519,6 +4566,7 @@ proc waitForCompletion*(child: var LaunchedProcess;
     while true:
       if child.pollCompletion():
         break
+      child.enforceTimeLimit()
 
       let elapsed = int((epochTime() - child.startedSeconds) * 1000.0)
       if timeout >= 0 and elapsed >= timeout:

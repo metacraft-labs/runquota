@@ -3473,7 +3473,8 @@ proc smallJobMayPass(daemon: var RunQuotaDaemon; lease: LeaseRow;
   ## `admission.small-jobs-pass`: whether `lease`, which the free capacity
   ## fits but the held request's backfill limits refuse, may be granted past
   ## it all the same. It must be small, on the held request's machine, and
-  ## known to end within `SmallJobMillis`. A range whose memory grows with
+  ## end within `SmallJobMillis`: by its stated time limit, or known from its
+  ## record. A range whose memory grows with
   ## its width (`memoryPerSlotBytes`) is judged small at no single figure,
   ## and does not pass.
   ##
@@ -3489,7 +3490,7 @@ proc smallJobMayPass(daemon: var RunQuotaDaemon; lease: LeaseRow;
       minimum.memory.value > SmallJobMemoryBytes or
       (lease.memoryPerSlotBytes > 0'u64 and
         lease.cpuPreferredMilli > lease.cpuMinMilli) or
-      minimum.namedPools.len > 0 or lease.commandStatsId.len == 0 or
+      minimum.namedPools.len > 0 or
       lease.sessionId.value notin daemon.sessions or
       daemon.backfillHeldId notin daemon.leases:
     return false
@@ -3500,15 +3501,19 @@ proc smallJobMayPass(daemon: var RunQuotaDaemon; lease: LeaseRow;
       not daemon.machineFor(minimum.resolvedMachineId(), machine) or
       minimum.ioSlots(machine.ioSlots) > 0'u32:
     return false
-  let key = estimateTableKey(
-    daemon.sessions[lease.sessionId.value].sessionScope(),
-    lease.commandStatsId)
-  if key notin daemon.cpuEstimates or
-      not daemon.cpuEstimates[key].knownToEndWithin(minimum.cpu.value,
-        SmallJobMillis, SmallJobKnownRuns):
-    return false
-  if daemon.commandLongNow(lease, monoMillis()):
-    return false
+  # SHORT: its client ends it in time, or its command is known to end so. A
+  # limit above the bound says nothing against a record of shorter runs.
+  if lease.timeLimitMillis == 0'u64 or
+      lease.timeLimitMillis > uint64(SmallJobMillis):
+    let key = estimateTableKey(
+      daemon.sessions[lease.sessionId.value].sessionScope(),
+      lease.commandStatsId)
+    if lease.commandStatsId.len == 0 or key notin daemon.cpuEstimates or
+        not daemon.cpuEstimates[key].knownToEndWithin(minimum.cpu.value,
+          SmallJobMillis, SmallJobKnownRuns):
+      return false
+    if daemon.commandLongNow(lease, monoMillis()):
+      return false
   daemon.refreshIoPressure(monoMillis())
   if daemon.smallJobsDiskHold().len > 0:
     return false
@@ -5154,6 +5159,8 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # Whether the request said its peak depends on state outside the
       # command, which keeps its memory cap off the learned basis.
       "\"state_dependent_peak\":" & $lease.stateDependentPeak & "," &
+      "\"time_limit_millis\":" & (if lease.timeLimitMillis > 0'u64:
+        $lease.timeLimitMillis else: "null") & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -12039,6 +12046,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemon.storeInsideLease(queued.id.value, context.insideAnswer)
     context.insideStored.add(queued.id.value)
     daemon.leases[queued.id.value].stateDependentPeak = msg.stateDependentPeak
+    daemon.leases[queued.id.value].timeLimitMillis = msg.timeLimitMillis
     daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
       expectedApplied)
     daemon.leases[queued.id.value].memoryIsFigure = context.memoryIsRealFigure(
@@ -12460,6 +12468,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         context.insideStored.add(lease.id.value)
         daemon.leases[lease.id.value].stateDependentPeak =
           candidate.stateDependentPeak
+        daemon.leases[lease.id.value].timeLimitMillis =
+          candidate.timeLimitMillis
         daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
           expectedApplied)
         daemon.leases[lease.id.value].memoryIsFigure =

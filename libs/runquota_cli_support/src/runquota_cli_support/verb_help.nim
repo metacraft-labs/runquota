@@ -519,7 +519,7 @@ const
     "    the need_runs runs read to their end; null is not measured\n"),
     VerbHelp(verb: "run",
       synopsis:
-    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]\n" &
+    "  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--time-limit DURATION] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
@@ -535,8 +535,9 @@ const
     "    --label TEXT names this run on its lease (runquota leases); never\n" &
     "    part of the stats key, so runs with different labels and one key\n" &
     "    are learned together. Letters, digits and . _ : / @ -, 80 at most.\n" &
+    "    --time-limit 10m ends the command when it has run that long.\n" &
     "    Exits with the command's\n" &
-    "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
+    "    status, 124 at the time limit, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
     "    cannot start\n",
       details:
     "  flags:\n" &
@@ -557,13 +558,19 @@ const
     "    --adapter NAME|none|list how the grant reaches COMMAND\n" &
     "    --cap                    enforce the granted width\n" &
     "    --lane NAME              the session group the step runs in\n" &
+    "    --time-limit DURATION    end COMMAND when it has run this long (90s,\n" &
+    "                             10m, 2h; at most 7d): SIGTERM, then the stop\n" &
+    "                             grace, then its cgroup is ended (without one,\n" &
+    "                             what COMMAND started may outlive it).\n" &
+    "                             Waiting for the lease doesn't count\n" &
     "    --stop-grace SECONDS     how long a stopped step may take to end\n" &
     "                             before its cgroup is killed (default 5;\n" &
     "                             RUNQUOTA_STOP_GRACE)\n" &
     "    --label TEXT             this run's name on its lease (default\n" &
     "                             run <program>); not part of KEY\n" &
     "    --verbose, -v            say what was granted and passed\n" &
-    "  exit status: COMMAND's; 1 no lease; 2 usage error; 127 COMMAND\n" &
+    "  exit status: COMMAND's; 1 no lease; 2 usage error; 124 COMMAND was\n" &
+    "    ended at its --time-limit; 127 COMMAND\n" &
     "    cannot start. --help after -- is COMMAND's, not runquota's\n" &
     "  signals: SIGTERM and SIGHUP are passed to COMMAND. Started in the\n" &
     "    background by a script (runquota run ... &), COMMAND keeps SIGINT\n" &

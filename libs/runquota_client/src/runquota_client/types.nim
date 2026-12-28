@@ -136,6 +136,9 @@ type
       ## only to a daemon at ``StateDependentPeakMinor`` or above (an older
       ## one refuses the requester flag); check
       ## ``supportsStateDependentPeak`` to tell a caller it was dropped.
+    timeLimitMillis*: uint64
+      ## The caller ends the command after this many milliseconds; 0: no
+      ## limit (`withTimeLimit`).
     memoryIsDefault*: bool
       ## ``withDefaultMemory``: ``resources.memory`` is this client's
       ## built-in default. Sent only to a daemon at ``SizedSubLeaseMinor``

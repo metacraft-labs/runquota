@@ -25,7 +25,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 41'u16 else: 41'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 42'u16 else: 42'u16)
+  ## MINOR 42 (`TimeLimitMinor`) ON BOTH ARMS: a request may state the time
+  ## after which its client ends the command.
+  ##
   ## MINOR 41 (`MemoryFiguresMinor`) ON BOTH ARMS: a finish may carry the
   ## memory its tree could not give back and the memory and swap peaks of the
   ## tree's own cgroup. The launchers here send them with `memory-need` on; a
@@ -438,9 +441,16 @@ const MemoryIsDefaultBit* = 8'u32
   ## chose (a plain `runquota run`'s 128 MiB). It is still reserved on the
   ## host as before; the bit only keeps sized sub-leases of the lease from
   ## being held to it (`SubLeaseSizedBit`). No bytes follow it.
+const TimeLimitBit* = 16'u32
+  ## Bit 4 of a request's requester flags word (`TimeLimitMinor`): the client
+  ## ends the command when it has run for a stated time, given as a u64 in
+  ## milliseconds (never 0) after the expected peak's, in `RequestLease`; in
+  ## `OfferCandidates` as one more parallel list. Only a client that enforces
+  ## the end may state it: the daemon takes the command for a short one on
+  ## its strength (`admission.small-jobs-pass`).
 const KnownRequesterFlags =
   RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit or
-    MemoryIsDefaultBit
+    MemoryIsDefaultBit or TimeLimitBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
 const FleetExportMinor* = 26'u16
@@ -613,6 +623,11 @@ const LeaseWitnessMinor* = 40'u16
   ## Client to daemon only, and gated: an older daemon refuses a
   ## `LeaseRunning` with bytes it does not know, so a client sends it none
   ## and such a daemon judges a lost lease by its child alone, as before.
+const TimeLimitMinor* = 42'u16
+  ## The first minor whose `RequestLease` and `OfferCandidates` may carry a
+  ## command's TIME LIMIT (`TimeLimitBit`), and whose lease inspection shows
+  ## it (`time_limit_millis`). Gated in the client: an older daemon refuses a
+  ## requester flag it does not know.
 const MemoryFiguresMinor* = 41'u16
   ## The first minor whose `LeaseFinished` may carry the tree's MEMORY
   ## FIGURES (presence bit 10 of the totals block, `FinishMemoryFigures`).
@@ -1355,7 +1370,7 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   # the width block is written whenever it is: a request with one CPU value
   # writes that value at both ends, which every daemon reads as that value.
   let anyFlag = msg.recordRequester or msg.expectedMemory.present or
-    msg.stateDependentPeak or msg.memoryIsDefault
+    msg.stateDependentPeak or msg.memoryIsDefault or msg.timeLimitMillis > 0'u64
   if msg.width.present or anyFlag:
     let width =
       if msg.width.present: msg.width
@@ -1370,11 +1385,14 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
     if msg.expectedMemory.present: flags = flags or ExpectedMemoryBit
     if msg.stateDependentPeak: flags = flags or StateDependentPeakBit
     if msg.memoryIsDefault: flags = flags or MemoryIsDefaultBit
+    if msg.timeLimitMillis > 0'u64: flags = flags or TimeLimitBit
     w.writeU32(flags)
   # The expected peak (`ExpectedMemoryMinor`) follows the flags word that
   # announces it.
   if msg.expectedMemory.present:
     w.writeU64(msg.expectedMemory.bytes)
+  if msg.timeLimitMillis > 0'u64:
+    w.writeU64(msg.timeLimitMillis)
   w.data
 
 proc wireStatsId*(raw: string): string =
@@ -1445,6 +1463,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   var stateDependentPeak = false
   var memoryIsDefault = false
   var expectedMemory = ExpectedMemory(present: false, bytes: 0'u64)
+  var timeLimitMillis = 0'u64
   if r.remaining != 0:
     var flags: uint32
     if not r.readU32(flags): return false
@@ -1457,12 +1476,16 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
     if (flags and ExpectedMemoryBit) != 0'u32:
       expectedMemory.present = true
       if not r.readU64(expectedMemory.bytes): return false
+    if (flags and TimeLimitBit) != 0'u32:
+      if not r.readU64(timeLimitMillis): return false
+      if timeLimitMillis == 0'u64: return false
   if r.remaining != 0: return false
   msg = LeaseRequestMessage(
     recordRequester: recordRequester,
     expectedMemory: expectedMemory,
     stateDependentPeak: stateDependentPeak,
     memoryIsDefault: memoryIsDefault,
+    timeLimitMillis: timeLimitMillis,
     sessionId: sessionId(id),
     label: label,
     commandStatsId: commandStatsId,
@@ -1608,6 +1631,7 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
   var anyExpected = false
   var anyStateDependent = false
   var anyDefault = false
+  var anyTimeLimit = false
   for candidate in msg.candidates:
     if candidate.width.present:
       anyRange = true
@@ -1619,10 +1643,13 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       anyStateDependent = true
     if candidate.memoryIsDefault:
       anyDefault = true
+    if candidate.timeLimitMillis > 0'u64:
+      anyTimeLimit = true
   # The requester flags block (`DaemonRunMinor`) follows the width block,
   # which is then written too; the expected-peak block (`ExpectedMemoryMinor`)
   # follows the flags block, which is then written too.
-  let anyFlags = anyRecord or anyExpected or anyStateDependent or anyDefault
+  let anyFlags = anyRecord or anyExpected or anyStateDependent or
+    anyDefault or anyTimeLimit
   if anyRange or anyFlags:
     w.writeU32(uint32(msg.candidates.len))
     for candidate in msg.candidates:
@@ -1641,12 +1668,17 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       if candidate.expectedMemory.present: flags = flags or ExpectedMemoryBit
       if candidate.stateDependentPeak: flags = flags or StateDependentPeakBit
       if candidate.memoryIsDefault: flags = flags or MemoryIsDefaultBit
+      if candidate.timeLimitMillis > 0'u64: flags = flags or TimeLimitBit
       w.writeU32(flags)
   if anyExpected:
     w.writeU32(uint32(msg.candidates.len))
     for candidate in msg.candidates:
       w.writeU64(if candidate.expectedMemory.present:
         candidate.expectedMemory.bytes else: 0'u64)
+  if anyTimeLimit:
+    w.writeU32(uint32(msg.candidates.len))
+    for candidate in msg.candidates:
+      w.writeU64(candidate.timeLimitMillis)
   w.data
 
 proc decodeCandidateOffer*(payload: string;
@@ -1670,6 +1702,7 @@ proc decodeCandidateOffer*(payload: string;
     for i in 0 ..< candidates.len:
       if not r.readWidthFields(candidates[i].width): return false
   var anyExpected = false
+  var limited: seq[bool] = @[]
   if r.remaining != 0:
     var flagged: uint32
     if not r.readU32(flagged): return false
@@ -1682,6 +1715,7 @@ proc decodeCandidateOffer*(payload: string;
       candidates[i].stateDependentPeak =
         (flags and StateDependentPeakBit) != 0'u32
       candidates[i].memoryIsDefault = (flags and MemoryIsDefaultBit) != 0'u32
+      limited.add((flags and TimeLimitBit) != 0'u32)
       if (flags and ExpectedMemoryBit) != 0'u32:
         candidates[i].expectedMemory.present = true
         anyExpected = true
@@ -1701,6 +1735,15 @@ proc decodeCandidateOffer*(payload: string;
         # A figure for a candidate whose bit is clear says two things at
         # once; refuse it rather than pick one.
         return false
+  # The time limits, by the same rule: the list is there exactly when some
+  # candidate set the bit, with a figure for those and 0 for the others.
+  if true in limited:
+    var limits: uint32
+    if not r.readU32(limits): return false
+    if limits != count: return false
+    for i in 0 ..< candidates.len:
+      if not r.readU64(candidates[i].timeLimitMillis): return false
+      if (candidates[i].timeLimitMillis > 0'u64) != limited[i]: return false
   if r.remaining != 0: return false
   msg = CandidateOfferMessage(sessionId: sessionId(sessionRaw),
       candidates: candidates)

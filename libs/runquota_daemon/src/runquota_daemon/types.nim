@@ -660,6 +660,10 @@ type
     statedMemoryBytes*: uint64
       ## The size the request stated for this run (`statedMemory`), 0 when
       ## it stated none. For the run's row (`stated_memory_bytes`) only.
+    timeLimitMillis*: uint64
+      ## The time after which the client ends the command, as the request
+      ## stated it (`TimeLimitBit`), 0 when it stated none. Read by
+      ## `admission.small-jobs-pass`; the daemon enforces nothing.
     stateDependentPeak*: bool
       ## The request said the command's peak depends on state the command
       ## does not name (`StateDependentPeakBit`): its grant's memory cap is
