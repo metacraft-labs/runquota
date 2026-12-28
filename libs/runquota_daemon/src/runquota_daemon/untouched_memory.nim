@@ -31,16 +31,23 @@
 ##   leases placed in one shared leaf are judged together:
 ##   the sum of their reservations less the leaf's figure. In a leaf that
 ##   also holds an old lease, at most what the young ones have not used by
-##   their own trees' `VmRSS` counts;
+##   their own trees' `VmRSS` counts. WORK THAT LEFT THE LEAF is added: a
+##   command that starts part of itself with `systemd-run --scope` keeps
+##   those processes in its tree, and their memory is charged to the scope.
+##   So the use is the leaf's figure plus the `VmRSS` of the tree's processes
+##   outside it. Not the larger of the two: that would miss one half of a
+##   job that works in both, and would count shared pages once per process
+##   in a job that never left;
 ## * otherwise, the sum of `VmRSS` over the child and its descendants.
 ##   The cgroup the child is in is then its launcher's, which also holds
 ##   processes outside the lease (the agent session that started it), and
 ##   is never read.
 ##
-## Apart from the unit case, everything here errs towards a smaller untouched figure (shared pages
-## counted per process, page cache charged to a leaf, a process that left
-## the tree not counted), so the rule errs towards granting, never towards
-## holding a request the host could run.
+## A process that left both the tree and the leaf (a daemon that detached)
+## is like the unit's: its memory counts as unused while the lease is young.
+## Everything else here errs towards a smaller untouched figure (shared pages
+## counted per process, page cache charged to a leaf), and so towards
+## granting.
 ##
 ## Reads happen only when the daemon asks, which it does only in an
 ## admission pass that reads the host memory sample: a pass that judges no
@@ -185,10 +192,20 @@ proc childrenByParent(procRoot: string): Table[uint64, seq[uint64]] =
   except OSError:
     discard
 
-proc linuxTreeRss*(procRoot: string; rootPid: uint64): uint64 =
+proc isWithin(cgroupPath, dir: string): bool =
+  ## Whether `cgroupPath` is `dir` or below it, where its memory is charged
+  ## to `dir` as well.
+  cgroupPath == dir or cgroupPath.startsWith(dir & "/")
+
+proc linuxTreeRss*(procRoot: string; rootPid: uint64;
+                   outside = ""): uint64 =
   ## The sum of `VmRSS` over `rootPid` and its descendants. 0 when the root
   ## cannot be read (it has exited): a lease whose process is gone has used
   ## nothing that is still resident.
+  ##
+  ## With `outside`, a cgroup's path, only of the processes that are not in
+  ## that cgroup. One whose cgroup cannot be read has just exited, and is
+  ## left out.
   if rootPid == 0'u64:
     return 0'u64
   var visited = initHashSet[uint64]()
@@ -206,8 +223,10 @@ proc linuxTreeRss*(procRoot: string; rootPid: uint64): uint64 =
     if status.len == 0:
       continue
     let rss = parseKibField(status, "VmRSS")
-    if rss.ok:
-      result = saturatingAdd(result, rss.bytes)
+    if rss.ok and rss.bytes > 0'u64:
+      let path = if outside.len > 0: cgroupPathOf(procRoot, pid) else: ""
+      if outside.len == 0 or (path.len > 0 and not path.isWithin(outside)):
+        result = saturatingAdd(result, rss.bytes)
     var found = false
     let children = childrenOf(procRoot, pid, found)
     if found:
@@ -257,9 +276,10 @@ proc untouchedMemory*(held: openArray[HeldLeaseMemory];
                       procRoot, cgroupFs: string): UntouchedMemory =
   ## The untouched memory of the young leases in `held`: per lease, reserved
   ## less current use; per shared placement leaf, the leases' reservations
-  ## together less the leaf's `memory.current` (read once per leaf), and,
-  ## with an old lease among them, at most what the young ones' own trees
-  ## have not used. Reads nothing when no lease is young.
+  ## together less the leaf's `memory.current` (read once per leaf) and
+  ## what their trees use outside the leaf, and, with an old lease among
+  ## them, at most what the young ones' own trees have not used. Reads
+  ## nothing when no lease is young.
   var anyYoung = false
   for lease in held:
     if not lease.old and lease.reservedBytes > 0'u64:
@@ -271,6 +291,7 @@ proc untouchedMemory*(held: openArray[HeldLeaseMemory];
   var leafReserved = initOrderedTable[string, uint64]()
   var leafYoung = initTable[string, seq[HeldLeaseMemory]]()
   var leafHasOld = initHashSet[string]()
+  var leafPids = initTable[string, seq[uint64]]()
   for lease in held:
     if lease.reservedBytes == 0'u64:
       continue
@@ -288,6 +309,7 @@ proc untouchedMemory*(held: openArray[HeldLeaseMemory];
         if leafCurrent[path].ok:
           leafReserved[path] = saturatingAdd(
             leafReserved.getOrDefault(path, 0'u64), lease.reservedBytes)
+          leafPids.mgetOrPut(path, @[]).add(lease.childPid)
           if lease.old: leafHasOld.incl(path)
           else: leafYoung.mgetOrPut(path, @[]).add(lease)
           continue
@@ -302,7 +324,12 @@ proc untouchedMemory*(held: openArray[HeldLeaseMemory];
     let young = leafYoung.getOrDefault(path)
     if young.len == 0:
       continue
-    var untouched = saturatingSub(reserved, leafCurrent[path].bytes)
+    var used = leafCurrent[path].bytes
+    for pid in leafPids.getOrDefault(path):
+      if used >= reserved:
+        break
+      used = saturatingAdd(used, linuxTreeRss(procRoot, pid, outside = path))
+    var untouched = saturatingSub(reserved, used)
     if path in leafHasOld:
       # An old lease's unused part must not stand in for a young one's that
       # is already used up. Only here: the leaf's own figure is the better

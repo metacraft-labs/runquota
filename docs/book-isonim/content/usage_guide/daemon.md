@@ -664,7 +664,8 @@ build has grown, would both fit the same free memory.
     `shared` leaf, which those trees and older launchers use, holds several,
     so the leases in it are judged together; when one of them is older than
     20 minutes, no more counts than the younger ones' own processes leave
-    unused.
+    unused. Processes of the tree that run outside the leaf, for example in
+    a `systemd-run --scope`, are added with their `VmRSS`.
   - Otherwise, on Linux, it is the sum of `VmRSS` over the child and its
     descendants
     ([proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html)).

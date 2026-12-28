@@ -5,7 +5,8 @@
 ## * which cgroups are RunQuota placement leaves;
 ## * a tree's `VmRSS`, through `task/<tid>/children` and, on a kernel
 ##   without those files, through every process's `PPid`;
-## * reservations less use, per lease and per shared leaf;
+## * reservations less use, per lease and per shared leaf, with the work a
+##   tree does outside its leaf;
 ## * the judgement: untouched memory comes off what fits, not off the
 ##   level.
 ##
@@ -148,6 +149,48 @@ when defined(linux):
       let untouched = untouchedMemory(held, root, fs)
       check untouched.bytes == 6'u64 * GiB + 3'u64 * GiB
       check untouched.leases == 3
+      removeDir(root)
+      removeDir(fs)
+
+    test "work of the tree outside its leaf is added to the leaf's figure":
+      # Fails when only the leaf is read (work in a `systemd-run --scope`
+      # counts as unused), when the larger of leaf and tree is taken, when
+      # processes inside the leaf are added as well, or a cgroup whose name
+      # only begins like the leaf's is taken to be inside it.
+      let root = scratch("left")
+      let fs = scratch("left-fs")
+      let cap = "/runquota.slice/group-a/cap-7-1"
+      let shared = "/runquota.slice/group-a/shared"
+      let scope = "/user.slice/u@1000.service/app.slice/run-x.scope"
+      for (path, current) in [(cap, 1'u64 * GiB), (shared, 2'u64 * GiB)]:
+        createDir(fs / path)
+        writeFile(fs / path / "memory.current", $current & "\n")
+      # Beside the leaf's 1 GiB: 3 in the scope, 2 in a neighbour. 100, 101
+      # and 104 are in the leaf, whose figure has them.
+      writeProcess(root, 100, 1'u64 * GiB, cgroup = cap,
+        children = @[101, 102, 103, 104])
+      writeProcess(root, 101, 1'u64 * GiB, parent = 100, cgroup = cap)
+      writeProcess(root, 102, 3'u64 * GiB, parent = 100, cgroup = scope)
+      writeProcess(root, 103, 2'u64 * GiB, parent = 100, cgroup = cap & "1")
+      writeProcess(root, 104, 1'u64 * GiB, parent = 100, cgroup = cap & "/x")
+      check linuxTreeRss(root, 100, outside = cap) == 5'u64 * GiB
+      let own = HeldLeaseMemory(leaseId: 1, reservedBytes: 12'u64 * GiB,
+        childPid: 100)
+      check untouchedMemory([own], root, fs) ==
+        UntouchedMemory(bytes: 6'u64 * GiB, leases: 1)
+      # In a shared leaf: the work of every lease in it.
+      writeProcess(root, 200, 0, cgroup = shared, children = @[201])
+      writeProcess(root, 201, 3'u64 * GiB, parent = 200, cgroup = scope)
+      writeProcess(root, 300, 0, cgroup = shared, children = @[301])
+      writeProcess(root, 301, 4'u64 * GiB, parent = 300, cgroup = scope)
+      var held = [
+        HeldLeaseMemory(leaseId: 2, reservedBytes: 8'u64 * GiB, childPid: 200),
+        HeldLeaseMemory(leaseId: 3, reservedBytes: 8'u64 * GiB, childPid: 300)]
+      check untouchedMemory(held, root, fs) ==
+        UntouchedMemory(bytes: 7'u64 * GiB, leases: 2)
+      # More than was reserved: nothing is left, and nothing wraps.
+      writeProcess(root, 102, 30'u64 * GiB, parent = 100, cgroup = scope)
+      check untouchedMemory([own], root, fs) == UntouchedMemory()
       removeDir(root)
       removeDir(fs)
 
