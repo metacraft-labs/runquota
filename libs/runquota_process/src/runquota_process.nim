@@ -3613,6 +3613,24 @@ when defined(linux):
     child.stopByFreeze = not leafGone(fd) and not hasKillFile(fd)
     discard child.killOwnLeafOf()
 
+  proc endOwnLeafBy(child: var LaunchedProcess; deadlineNs: int64;
+                    boundMillis: int): bool =
+    ## Waits until the tree's own leaf reads `populated 0`, ending it through
+    ## `cgroup.kill` once `deadlineNs` (CLOCK_MONOTONIC) has passed. False
+    ## when it still holds a process `boundMillis` after that.
+    let fd = cint(child.ownLeafFd)
+    let giveUp = max(deadlineNs, getMonoTime().ticks) +
+      int64(boundMillis) * 1_000_000'i64
+    while true:
+      if ownLeafPopulation(fd, child.ownLeafInode) == lpEmpty:
+        return true
+      let now = getMonoTime().ticks
+      if not child.stopLeafKilled and now >= deadlineNs:
+        child.killLeafForStop()
+      elif now >= giveUp:
+        return false
+      sleep(20)
+
 proc settleOwnLeaf*(child: var LaunchedProcess;
                     boundMillis = 30_000): LeafSettle =
   ## After the root is reaped. A STOPPED launcher (its stop rule on, a
@@ -3639,18 +3657,7 @@ proc settleOwnLeaf*(child: var LaunchedProcess;
     let deadline = child.stopDeadlineNs()
     if deadline > 0:
       result.stopped = true
-      let giveUp = max(deadline, getMonoTime().ticks) +
-        int64(boundMillis) * 1_000_000'i64
-      while true:
-        if ownLeafPopulation(fd, child.ownLeafInode) == lpEmpty:
-          break
-        let now = getMonoTime().ticks
-        if not child.stopLeafKilled and now >= deadline:
-          child.killLeafForStop()
-        elif now >= giveUp:
-          result.leafEmpty = false
-          break
-        sleep(20)
+      result.leafEmpty = child.endOwnLeafBy(deadline, boundMillis)
       result.killedCount = child.stopKilledCount
       result.killedNames = child.stopKilledNames
       result.byFreeze = child.stopByFreeze
@@ -4648,8 +4655,57 @@ proc waitForExit*(child: var LaunchedProcess; timeout = -1): int =
 
 proc cancelAndWait*(child: var LaunchedProcess;
     timeout = 3000): ProcessCompletion =
+  ## Ends the ROOT and reaps it. `timeout` counts from the launch, not from
+  ## this call, and a descendant that ignores SIGTERM can outlive the root:
+  ## a caller that must end the whole tree uses `cancelTree`.
   child.terminate()
   child.waitForCompletion(timeout)
+
+type TreeCancel* = object
+  ## What `cancelTree` did.
+  completion*: ProcessCompletion
+  hasOwnLeaf*: bool
+    ## The tree had a leaf of its own (Linux, a placed launch). Without one,
+    ## `treeEnded` says nothing about descendants that left the root.
+  treeEnded*: bool
+    ## No process of the tree is left, as far as `hasOwnLeaf` can tell. When
+    ## false the caller must not finish the lease: its memory is still used.
+  graceRanOut*: bool
+    ## Something was killed: the root, or a process its own leaf still held.
+  killedCount*: int
+    ## Processes the own leaf still held once the root was reaped and the
+    ## grace had run out. When the root outlived the grace the whole tree was
+    ## killed with it, and only what had not exited yet is counted here.
+  killedNames*: string
+
+proc cancelTree*(child: var LaunchedProcess; graceMillis = 3000;
+                 boundMillis = 30_000): TreeCancel =
+  ## Cancels a launch from the launcher's own decision, with no stop signal
+  ## of its own involved: SIGTERM to the tree, `graceMillis` FROM THIS CALL to
+  ## end, then SIGKILL. Where the tree has a leaf of its own, every process
+  ## in it is ended through that leaf, whatever the root did, and the call
+  ## returns once the leaf is empty (or `boundMillis` after the kill, with
+  ## `treeEnded` false). A root that outlives the grace gets one more second
+  ## (`waitForCompletion`).
+  let deadlineNs = getMonoTime().ticks +
+    int64(max(0, graceMillis)) * 1_000_000'i64
+  child.terminate()
+  let ranMillis = max(0, int((epochTime() - child.startedSeconds) * 1000.0))
+  result.completion = child.waitForCompletion(ranMillis + max(0, graceMillis))
+  result.graceRanOut = result.completion.timedOut
+  result.treeEnded = true
+  when defined(linux):
+    if child.ownLeafLost:
+      # It has a leaf of its own that this launcher could not open: nothing
+      # can tell that it is empty (`settleOwnLeaf`).
+      result.hasOwnLeaf = true
+      result.treeEnded = false
+    elif child.ownLeafInode != 0'u64:
+      result.hasOwnLeaf = true
+      result.treeEnded = child.endOwnLeafBy(deadlineNs, boundMillis)
+      result.killedCount = child.stopKilledCount
+      result.killedNames = child.stopKilledNames
+      result.graceRanOut = result.graceRanOut or child.stopLeafKilled
 
 proc close*(child: var LaunchedProcess) =
   when defined(posix):

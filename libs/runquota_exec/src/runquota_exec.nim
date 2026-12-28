@@ -380,10 +380,12 @@ proc endChildOfUnansweredLease*(child: var LaunchedProcess) =
   ## reaped it (§ Supervisor-Lost Orphan Policy), so it still owns it and
   ## ends it. `runquotad` never signals a client's tree.
   ##
-  ## SIGTERM first, then SIGKILL after `LostDaemonGraceMillis`; on Windows
+  ## SIGTERM first, then SIGKILL after `LostDaemonGraceMillis`, also for what
+  ## the child left in a cgroup of its own: no lease covers it. On Windows
   ## both are the Job Object's termination. Never raises.
   try:
-    discard child.cancelAndWait(LostDaemonGraceMillis)
+    discard child.cancelTree(LostDaemonGraceMillis,
+      boundMillis = LostDaemonGraceMillis)
     if child.running:
       child.killNow()
       discard child.waitForCompletion(LostDaemonGraceMillis)

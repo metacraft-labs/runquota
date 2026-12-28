@@ -22,6 +22,14 @@
 ##   descriptor reaches nothing: the new leaf's process lives. Mutation: the
 ##   kill written through the leaf's path (the decoy dies).
 ##
+## * Linux: `cancelTree`, called by a launcher that got no signal, ends a
+##   child that ignores TERM although its root has gone, and leaves a decoy
+##   outside the leaf alone. Mutation: `cancelAndWait` in its place (the
+##   child outlives the cancel).
+## * Its grace counts from the cancel. Mutation: the time already run left
+##   out of the wait (a job older than its grace is killed in its TERM
+##   handler).
+##
 ## The launcher is a fork of this test that leads a process group of its own
 ## and, for the placement cases, moves itself into a cgroup named like a
 ## unit (`caller-<pid>.scope`) inside the test root: so "the caller's unit"
@@ -425,6 +433,81 @@ when defined(linux):
           if not settle.leafEmpty: return 42
           if waited >= 3000: return 47 # waited the whole grace for nothing
           0)
+        check exited
+        check code == 0
+
+    proc cancelledRun(script: string; ranMillis, graceMillis: int): int =
+      ## Launches `script` WITHOUT the stop rule, lets it run `ranMillis`,
+      ## cancels it with `cancelTree`. No signal reaches this launcher. 0, or
+      ## the code of the first expectation that did not hold; a script that
+      ## traps TERM must have its descendant killed, any other must not.
+      let stubborn = script.startsWith("setsid")
+      let decoy = fork()
+      if decoy == 0:
+        discard execv(cstring(sleepExe), allocCStringArray([sleepExe, "30"]))
+        exitnow(126)
+      defer:
+        discard kill(decoy, SIGKILL)
+      let marker = getTempDir() / ("rq-own-cancel-" & $getpid())
+      removeFile(marker)
+      var child = launchProcess(plainSpec(["/bin/sh", "-c",
+        script.replace("MARKER", marker)], testRoot, "own-leaf-cancel"))
+      if child.ownLeafInode == 0'u64:
+        return 22
+      let descendant = waitForPid(marker)
+      removeFile(marker)
+      if descendant <= 0:
+        return 11
+      sleep(ranMillis)
+      let started = epochTime()
+      let cancelled = child.cancelTree(graceMillis, boundMillis = 3000)
+      let waited = int((epochTime() - started) * 1000.0)
+      child.close()
+      let gone = endsWithin(descendant, 1000)
+      if not gone:
+        discard kill(descendant, SIGKILL)
+        return 12 # the descendant outlived the cancel
+      if not cancelled.hasOwnLeaf: return 48
+      if not cancelled.treeEnded: return 42
+      if kill(decoy, 0) != 0: return 13 # reached outside the leaf
+      if stubborn:
+        if cancelled.killedCount < 1: return 41
+        if not cancelled.graceRanOut: return 45
+        if waited < graceMillis: return 43 # killed before the grace ran out
+        if waited > graceMillis + 2500: return 44
+      else:
+        if cancelled.killedCount != 0 or cancelled.graceRanOut:
+          return 46 # killed within the grace
+        if waited >= graceMillis: return 47 # waited the grace for nothing
+      0
+
+    test "cancelTree ends a child that ignores TERM after its root has gone":
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        # The root ends on TERM at once; its setsid child ignores TERM.
+        let (exited, code) = runInOwnGroup(proc (): int =
+          if not enterCaller(testRoot, "caller-" & $getpid() & ".scope"):
+            return 30
+          cancelledRun("setsid /bin/sh -c \"trap '' TERM; echo \\$\\$ > " &
+            "'MARKER'; exec " & sleepExe & " 30\" & exec " & sleepExe &
+            " 30", 0, 500))
+        check exited
+        check code == 0
+
+    test "control: cancelTree kills nothing that ends within the grace":
+      if testRoot.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      else:
+        # It has run longer than the grace when it is cancelled: the grace
+        # counts from the cancel, so its TERM handler still has time.
+        let (exited, code) = runInOwnGroup(proc (): int =
+          if not enterCaller(testRoot, "caller-" & $getpid() & ".scope"):
+            return 30
+          cancelledRun("trap '" & sleepExe & " 1.4; exit 0' TERM; echo $$ > " &
+            "'MARKER'; while :; do " & sleepExe & " 0.1; done", 2500, 2200))
         check exited
         check code == 0
 
