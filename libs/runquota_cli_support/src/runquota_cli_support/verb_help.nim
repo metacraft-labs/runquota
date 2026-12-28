@@ -570,7 +570,7 @@ const
     "    the stop grace is ended with its cgroup; so is it when run is killed\n"),
     VerbHelp(verb: "jobserver",
       synopsis:
-    "  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
+    "  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--expect-mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under one lease and serves it a GNU make jobserver (FIFO)\n" &
     "    of N-1 tokens for an N-slot grant, through MAKEFLAGS/CARGO_MAKEFLAGS;\n" &
     "    with RUNQUOTA_PARENT_LEASE set the lease is a sub-lease of that parent.\n" &
@@ -579,6 +579,9 @@ const
     "  flags:\n" &
     "    --width N|MIN:PREF   CPU slots to ask for\n" &
     "    --mem SIZE           memory to reserve (e.g. 512M, 2GiB, 4GB)\n" &
+    "    --expect-mem SIZE    the run's expected peak: a host lease is admitted\n" &
+    "                         at the larger of --mem and SIZE, whatever the\n" &
+    "                         command's learned figure (not sent for a sub-lease)\n" &
     "    --stats-key KEY      the key the run is recorded under\n" &
     "    --project P          the project the run works for\n" &
     "    --entry-point E      the entry point it runs\n" &

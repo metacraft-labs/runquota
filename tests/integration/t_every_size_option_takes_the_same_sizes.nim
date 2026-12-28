@@ -7,7 +7,7 @@
 ## another broke on a size that was fine before.
 ##
 ## THE CASES. One table of spellings goes through `run`, `acquire` and
-## `jobserver` (`--mem`), and through `run --expect-mem`:
+## `jobserver` (`--mem`), and through `run` and `jobserver` `--expect-mem`:
 ##
 ## * every good spelling is taken by all of them, and the lease the daemon
 ##   holds while the command runs (`runquota leases --json`, asked from
@@ -46,7 +46,8 @@ when defined(posix):
     Bad = ["", "0", "0G", "G", "-1", "1.5G", "1 G", "1Gi", "lots",
       "99999999999999999999", "20000000T"]
     MemVerbs = [("run", "--mem"), ("acquire", "--mem"),
-      ("jobserver", "--mem"), ("run", "--expect-mem")]
+      ("jobserver", "--mem"), ("run", "--expect-mem"),
+      ("jobserver", "--expect-mem")]
 
   proc runBad(daemon: NestedDaemon; args: openArray[string]):
       tuple[output: string; code: int] =

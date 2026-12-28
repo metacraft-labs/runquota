@@ -1,8 +1,15 @@
 ## `runquota jobserver`: hold one lease for a command and serve it a GNU make
 ## jobserver whose tokens are that lease's slots.
 ##
-##   runquota jobserver [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
-##                      [--verbose] -- COMMAND [ARG...]
+##   runquota jobserver [--width MIN[:PREF]] [--mem SIZE] [--expect-mem SIZE]
+##                      [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
+##
+## `--mem` is a reservation, which the command's learned memory figure may
+## raise. `--expect-mem SIZE` states the run's peak, as `runquota run`'s
+## does: a host lease is then admitted at the larger of the reservation and
+## SIZE, and the learned figure is not consulted for admission (it still
+## sets the cap). It is not sent for a sub-lease, whose memory the parent
+## was already charged, nor to a daemon that predates it; both are said.
 ##
 ## This is the bridge for tools that already speak the GNU make jobserver
 ## protocol (GNU make 4.4, cargo and rustc, ninja 1.13, GCC's
@@ -329,6 +336,9 @@ type
     preferredWidth*: int ## 0 until resolved
     memoryBytes*: uint64 ## 0 = the default for the lease kind
     memoryGiven*: bool
+    expectedMemoryBytes*: uint64
+      ## `--expect-mem SIZE`: the expected peak to send on a host lease, or
+      ## 0 for none.
     statsKey*: string
     project*: string
     entryPoint*: string
@@ -470,6 +480,15 @@ proc parseJobserverArgs*(args: seq[string]; options: var JobserverOptions;
         return false
       options.memoryGiven = true
       i += 2
+    of "--expect-mem":
+      # The size parser every RunQuota command line shares, as `run`'s.
+      var size = 0'u64
+      let given = if i + 1 < args.len: args[i + 1] else: ""
+      if not parseByteSize(given, size):
+        error = byteSizeRefusal("--expect-mem", given)
+        return false
+      options.expectedMemoryBytes = size
+      i += 2
     of "--project":
       if i + 1 >= args.len or args[i + 1].len == 0:
         error = "--project needs a value"
@@ -499,7 +518,7 @@ proc parseJobserverArgs*(args: seq[string]; options: var JobserverOptions;
       return false
   if options.command.len == 0:
     error = "missing command; usage: runquota jobserver [--width MIN[:PREF]] " &
-      "[--mem SIZE] [--stats-key KEY] -- COMMAND [ARG...]"
+      "[--mem SIZE] [--expect-mem SIZE] [--stats-key KEY] -- COMMAND [ARG...]"
     return false
   true
 
@@ -1671,6 +1690,12 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get())
+      if options.expectedMemoryBytes > 0'u64:
+        # NOTHING TO SIZE: a sub-lease draws on memory the parent was
+        # already charged, so the request carried no expected peak.
+        say("runquota jobserver: --expect-mem not sent: the lease is a " &
+          "sub-lease of parent lease " & $parent.get() & ", whose memory " &
+          "the host already charged")
       return true
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
@@ -1697,6 +1722,14 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     error = client.subLeaseUpgradeRefusal(parent.get())
     return false
   var lastError = ""
+  # THE EXPECTED PEAK goes only on a host lease, and only to a daemon that
+  # reads it: an older one refuses the requester flag that announces it,
+  # and would refuse the whole request. Said, never silently dropped.
+  let sendExpected = options.expectedMemoryBytes > 0'u64 and
+    client.supportsExpectedMemory()
+  if options.expectedMemoryBytes > 0'u64 and not sendExpected:
+    say("runquota jobserver: --expect-mem not sent: the daemon predates " &
+      "expected-peak hints")
   if client.supportsNegotiatedWidths():
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest
     # width that is free and moves it while the command runs; the ladder
@@ -1723,6 +1756,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       request = request.withMemoryPerSlot(bytes(DefaultMemoryPerSlot))
     if not options.memoryGiven:
       request = request.withDefaultMemory()
+    if sendExpected:
+      request = request.withExpectedMemory(options.expectedMemoryBytes)
     request.commandStatsId = statsKey
     let memoryText =
       if perSlot: formatBinaryBytes(DefaultMemoryPerSlot) & " per slot"
@@ -1755,6 +1790,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       bytes(options.hostMemoryFor(width)))
     if not options.memoryGiven:
       request = request.withDefaultMemory()
+    if sendExpected:
+      request = request.withExpectedMemory(options.expectedMemoryBytes)
     request.commandStatsId = statsKey
     try:
       lease = session.requestLeaseWaiting(request,

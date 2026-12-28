@@ -32,7 +32,7 @@ usage:
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]
   runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--lane NAME] [--stop-grace SECONDS] [--label TEXT] [--verbose] -- COMMAND [ARG...]
-  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
+  runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--expect-mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [--stop-grace SECONDS] [-- COMMAND [ARG...]]
   runquota endpoint attest [--fd] -- COMMAND [ARG...]
 ```
@@ -1037,7 +1037,8 @@ form) in a fresh private directory, removed when the command ends.
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | As for `run`. |
-| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease, as a [size](#sizes). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
+| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease, as a [size](#sizes). Tokens carry only CPU, so memory is reserved here. It is a reservation: a figure learned under the stats key raises it, explicit or not (after two memory kills that figure is twice the killed run's peak); state `--expect-mem` to decide yourself. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
+| `--expect-mem SIZE` | none | As for `run`: the peak you expect the command to reach. A host lease is admitted at the larger of `--mem` and SIZE, whatever figure the daemon learned for the stats key. It is not sent for a sub-lease, whose memory the parent was already charged, nor to a daemon that predates it; `jobserver` says so on stderr. |
 | `--stats-key KEY` | `run/<program>@<project>` | As for `run`. |
 | `--verbose`, `-v` | off | Print the lease, the tokens served and returned, and any width flag removed. |
 
