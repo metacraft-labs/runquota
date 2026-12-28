@@ -600,14 +600,24 @@ admission pass:
    above `critical` it is *critical*. Either level holds memory-heavy
    requests; the two differ only in what status and metrics report.
 
-**Memory reserved but not yet used counts as taken.** The host's available
-memory still counts the part of a running lease's reservation that its
-processes have not used yet. So rule 1 judges against the available memory
-less, for every lease still held, its reserved memory minus what its process
-tree uses now (never less than zero). Without this, two 12 GiB grants made a
-few minutes apart, before the first build has grown, would both fit the same
-free memory.
+**Memory a new lease has reserved but not yet used counts as taken.** The
+host's available memory still counts the part of a running lease's
+reservation that its processes have not used yet. So rule 1 judges against the
+available memory less, for every lease granted in the last 20 minutes, its
+reserved memory minus what its process tree uses now (never less than zero).
+Without this, two 12 GiB grants made a few minutes apart, before the first
+build has grown, would both fit the same free memory.
 
+- After 20 minutes the unused part no longer counts. A reservation covers a
+  command's peak, and most commands stay below it most of the time: counted
+  for every lease, a busy host would grant nothing more. *The limit of this:*
+  a build that first needs its memory after 20 minutes, in a late link step
+  for example, finds it taken if other jobs were granted meanwhile.
+  The same holds for a command that starts its process late.
+- A command that waits for a service unit (`systemd-run --wait`) counts whole
+  for its 20 minutes: its work runs in the unit, where the daemon does not see
+  what it uses. A lease held for such a unit can therefore keep other
+  memory-heavy jobs waiting longer than needed, for at most that time.
 - A lease's current use is read only from its own tree.
   - On Linux, when the tree is in a RunQuota placement leaf (a `cap-…` or
     `shared` cgroup below `runquota.slice/group-<name>` or
@@ -616,7 +626,9 @@ free memory.
     (`RUNQUOTA_MEMORY_CAP=none`, or `memoryCap = "off"` in the host file) and
     the leaf lies inside the systemd unit the run was started in. A
     `shared` leaf, which those trees and older launchers use, holds several,
-    so the leases in it are judged together.
+    so the leases in it are judged together; when one of them is older than
+    20 minutes, no more counts than the younger ones' own processes leave
+    unused.
   - Otherwise, on Linux, it is the sum of `VmRSS` over the child and its
     descendants
     ([proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html)).
@@ -624,6 +636,7 @@ free memory.
     lease.
   - On macOS it is the tree's resident memory.
 - A lease that has not reported its process yet has used nothing.
+- Leases of an earlier daemon run are not counted after a restart.
 - Memory used outside leases, such as an agent session, is counted once,
   through the available memory.
 - These figures are read only in a pass that reads the host for a
@@ -666,15 +679,16 @@ pass, memory is set aside for queued memory-heavy requests that are starved
 order: each only while the requests set aside so far, its own included, plus
 one floor for all of them, is at most the available memory plus its curing
 memory, and only when releasing that memory would bring the level below
-warning. Curing memory is what leases reserved that were already granted
+warning. Curing memory is what leases give back that were already granted
 when the request became starved, are still held, and have not yet cured for
 a full `admission.max-wait`: a lease cures for at most one max-wait from the
 first pass that sets memory aside on its strength (when the fit or the
 level, counting the requests already set aside, would not allow the request
 without that lease's memory), however many requests wait on it, so light work
 is held behind it for at most that long (such a lease may itself be waiting
-for light work, as `make` under a lease waits for its jobs). It is reserved
-memory, not what the lease's processes use. A lighter request is held by
+for light work, as `make` under a lease waits for its jobs). A lease younger
+than 20 minutes gives back its reservation, an older one what its processes
+use. A lighter request is held by
 set-asides for at most one `admission.max-wait` in all, from the first pass
 that held it, whichever leases and requests they were for; after that it is
 judged against the reading alone, so leases granted while a set-aside stands
@@ -707,10 +721,7 @@ for the budget, read nothing (unless memory is set aside in that pass, when
 they are judged against the reading already taken). Within one pass the
 reading is taken once, and the memory of every lease the pass already
 granted is taken off it before the next request is judged, because none of
-those commands has started yet. What the rule does not judge is memory a
-granted lease has reserved but its command has not yet touched: two heavy
-grants made in different passes before the first command has grown both see
-the same free memory.
+those commands has started yet.
 
 `runquota status` shows `memory_pressure_available: true` and, under
 `memory_pressure`, the source (`linux-proc-meminfo` or

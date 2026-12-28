@@ -2929,10 +2929,12 @@ proc heldLeaseMemory(daemon: RunQuotaDaemon): seq[HeldLeaseMemory] =
   ## parent's charge). Inside a pass, the leases this pass granted are left
   ## out: `grantedBytes` already takes them off the sample. A lease counts
   ## its child once it has reported one (`LeaseRunning` records it); before
-  ## that it has used nothing.
+  ## that it has used nothing. One of an earlier daemon run (no grant number)
+  ## is left out: this run does not know its age.
   let since =
     if daemon.memoryPass.active: daemon.memoryPass.startGrantSeq
     else: high(uint64)
+  let now = monoMillis()
   for id, lease in daemon.leases.pairs:
     if lease.state.isResourceActive and lease.parentLeaseId == 0'u64 and
         lease.grantSeq > 0'u64 and lease.grantSeq <= since and
@@ -2940,7 +2942,8 @@ proc heldLeaseMemory(daemon: RunQuotaDaemon): seq[HeldLeaseMemory] =
         lease.resources.memory.value > 0'u64:
       result.add(HeldLeaseMemory(leaseId: id,
         reservedBytes: lease.resources.memory.value,
-        childPid: lease.childProcessId))
+        childPid: lease.childProcessId,
+        old: now - lease.grantedAtMillis >= UntouchedYoungMillis))
 
 proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   ## The sample a memory-heavy grant decision is judged by. Within an
@@ -9328,8 +9331,9 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   ##   its curing memory. Two requests that one released lease could cure
   ##   would otherwise both be set aside, block each other, and block all
   ##   light work.
-  ## * CURING MEMORY is what leases reserved that were already granted when
-  ##   the request became starved (`starvedGrantSeq`), are still held, and
+  ## * CURING MEMORY is what leases give back when they end (`givesBack`:
+  ##   a young lease its reservation, an older one what it uses) that were
+  ##   already granted when the request became starved (`starvedGrantSeq`), are still held, and
   ##   have not yet cured for a full `admission.max-wait`
   ##   (`curedSinceMillis`). A lease granted after the request starved was
   ##   admitted because nothing was set aside, and would make an
@@ -9387,7 +9391,11 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
         other.resources.resolvedMachineId() == DefaultMachineId and
         (other.curedSinceMillis == 0'i64 or
          now - other.curedSinceMillis < maxWait):
-      curing.add((other.grantSeq, id, other.resources.memory.value))
+      curing.add((other.grantSeq, id, HeldLeaseMemory(leaseId: id,
+        reservedBytes: other.resources.memory.value,
+        childPid: other.childProcessId,
+        old: now - other.grantedAtMillis >= UntouchedYoungMillis).givesBack(
+          daemon.memoryProcRoot)))
   curing.sort(proc (x, y: tuple[seq: uint64; id: uint64; memory: uint64]): int =
     cmp(x.seq, y.seq))
   var prefix = newSeq[uint64](curing.len + 1)
@@ -9415,16 +9423,16 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
     let count = lo
     let cure = prefix[count]
     # LEVEL from the sample (how full the host is now); FIT from the sample
-    # less the held leases' untouched memory, which is not free. A curing
-    # lease's release gives back its whole reservation either way: its
-    # used part returns to the sample, its untouched part leaves the
-    # deduction.
+    # less the young leases' untouched memory, which is not free. A curing
+    # lease that ends gives back `givesBack`: added to the sample BEFORE the
+    # deduction, which may be larger than the sample and must not be cut to
+    # it first. For the level it is an upper bound: the unused part of a
+    # young lease leaves the deduction and never was missing in the sample.
     let capacity =
       if sample.availableBytes > high(uint64) - cure: high(uint64)
       else: sample.availableBytes + cure
     let fitCapacity =
-      if fitBase > high(uint64) - cure: high(uint64)
-      else: fitBase + cure
+      capacity - min(capacity, daemon.lastUntouched.bytes)
     let withShares =
       if shares > high(uint64) - memory: high(uint64) else: shares + memory
     let withFloor =

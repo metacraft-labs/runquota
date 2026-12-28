@@ -151,6 +151,58 @@ when defined(linux):
       removeDir(root)
       removeDir(fs)
 
+    test "an old lease has no untouched part; a young one beside it has":
+      # Fails when age is ignored, alone or in a shared leaf.
+      let root = scratch("old")
+      let fs = scratch("old-fs")
+      writeProcess(root, 100, 1'u64 * GiB)
+      writeProcess(root, 200, 1'u64 * GiB)
+      let old = HeldLeaseMemory(leaseId: 1, reservedBytes: 12'u64 * GiB,
+        childPid: 100, old: true)
+      let young = HeldLeaseMemory(leaseId: 2, reservedBytes: 4'u64 * GiB,
+        childPid: 200)
+      check untouchedMemory([old], root, fs) == UntouchedMemory()
+      check untouchedMemory([old, young], root, fs) ==
+        UntouchedMemory(bytes: 3'u64 * GiB, leases: 1)
+      # Granted long ago and never reported running.
+      check untouchedMemory([HeldLeaseMemory(leaseId: 3,
+        reservedBytes: 4'u64 * GiB, old: true)], root, fs) == UntouchedMemory()
+      # Together in a shared leaf: 16 GiB reserved and 2 used, but no more
+      # than the 3 the young lease's own tree has not used count.
+      let leaf = "/runquota.slice/group-a/shared"
+      writeProcess(root, 100, 1'u64 * GiB, cgroup = leaf)
+      writeProcess(root, 200, 1'u64 * GiB, cgroup = leaf)
+      createDir(fs / leaf)
+      writeFile(fs / leaf / "memory.current", $(2'u64 * GiB) & "\n")
+      check untouchedMemory([old, young], root, fs) ==
+        UntouchedMemory(bytes: 3'u64 * GiB, leases: 1)
+      # The young lease has used all it reserved: nothing counts, however
+      # little the old one uses.
+      writeProcess(root, 200, 4'u64 * GiB, cgroup = leaf)
+      check untouchedMemory([old, young], root, fs) == UntouchedMemory()
+      writeProcess(root, 200, 1'u64 * GiB, cgroup = leaf)
+      # The leaf is nearly full: what is left of it is all that counts.
+      writeFile(fs / leaf / "memory.current", $(15'u64 * GiB) & "\n")
+      check untouchedMemory([old, young], root, fs) ==
+        UntouchedMemory(bytes: 1'u64 * GiB, leases: 1)
+      removeDir(root)
+      removeDir(fs)
+
+    test "what a lease gives back: young its reservation, old its use":
+      # Fails when an old lease is taken to give back all it reserved.
+      let root = scratch("back")
+      writeProcess(root, 100, 1'u64 * GiB, children = @[101])
+      writeProcess(root, 101, 2'u64 * GiB, parent = 100)
+      proc lease(old: bool; pid = 100'u64; reserved = 16'u64 *
+          GiB): HeldLeaseMemory =
+        HeldLeaseMemory(leaseId: 1, reservedBytes: reserved, childPid: pid,
+          old: old)
+      check lease(false).givesBack(root) == 16'u64 * GiB
+      check lease(true).givesBack(root) == 3'u64 * GiB
+      check lease(true, reserved = 2'u64 * GiB).givesBack(root) == 2'u64 * GiB
+      check lease(true, pid = 0).givesBack(root) == 0'u64
+      removeDir(root)
+
     test "a leaf without memory.current falls back to the tree":
       # Fails when an unreadable leaf counts as zero use (its lease would
       # be deducted whole although its tree is resident).

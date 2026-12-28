@@ -1,11 +1,24 @@
-## UNTOUCHED MEMORY of the leases a daemon holds: each lease's reserved
-## memory less what its process tree uses now, never less than zero.
+## UNTOUCHED MEMORY of the YOUNG leases a daemon holds: each lease's
+## reserved memory less what its process tree uses now, never less than zero.
 ##
 ## The host's available memory (the memory-fit rule's sample) still counts
 ## a held lease's unused reservation as free, so two memory-heavy grants
 ## decided a few minutes apart, before the first one's tree has grown, can
 ## both "fit" the same memory. The fit rule therefore judges a memory-heavy
 ## grant against the sample less this module's total.
+##
+## ONLY OF YOUNG LEASES (granted less than `UntouchedYoungMillis` ago). A
+## reservation covers a command's peak, and most leases stay well below it
+## for most of their life. Counted for every lease, the gaps of a full host's
+## leases add up to more than the memory it has free, and no memory-heavy
+## request is granted any more. A tree that is going to grow mostly has by
+## then; what an older one takes later shows in the sample as it takes it.
+##
+## A LEASE WHOSE WORK RUNS IN A SERVICE UNIT (`systemd-run --wait`) COUNTS
+## WHOLE while it is young. The unit is outside the tree, so what it uses is
+## not seen here, and it has already left the sample: that part counts twice.
+## Leaving such a lease out instead would let several builds started that way
+## within minutes fit the same memory, the case this rule exists for.
 ##
 ## CURRENT USE comes from the lease's own tree, never from anything else:
 ##
@@ -16,13 +29,15 @@
 ##   `shared` leaf can hold several (those inside their caller's own unit
 ##   whose memory cap mode is off, and those of older launchers), so the
 ##   leases placed in one shared leaf are judged together:
-##   the sum of their reservations less the leaf's figure;
+##   the sum of their reservations less the leaf's figure. In a leaf that
+##   also holds an old lease, at most what the young ones have not used by
+##   their own trees' `VmRSS` counts;
 ## * otherwise, the sum of `VmRSS` over the child and its descendants.
 ##   The cgroup the child is in is then its launcher's, which also holds
 ##   processes outside the lease (the agent session that started it), and
 ##   is never read.
 ##
-## Everything here errs towards a smaller untouched figure (shared pages
+## Apart from the unit case, everything here errs towards a smaller untouched figure (shared pages
 ## counted per process, page cache charged to a leaf, a process that left
 ## the tree not counted), so the rule errs towards granting, never towards
 ## holding a request the host could run.
@@ -53,6 +68,9 @@ type
     childPid*: uint64
       ## The process the lease reported running; 0 when none was reported
       ## (granted, not yet started), which has used nothing.
+    old*: bool
+      ## Granted `UntouchedYoungMillis` ago or longer: it has no untouched
+      ## part of its own, and is needed only for the use of a shared leaf.
 
   UntouchedMemory* = object
     bytes*: uint64
@@ -64,6 +82,11 @@ type
   TreeUse = object
     ok: bool
     bytes: uint64
+
+const UntouchedYoungMillis* = 20 * 60_000'i64
+  ## How long a lease's unused reservation counts as taken. The case the rule
+  ## exists for: four builds of 12 GiB granted within 15 minutes on a host
+  ## with 62 GiB, each judged against memory the others had yet to take.
 
 const MaxTreeProcesses = 65_536
   ## A bound on one walk, so a malformed or enormous tree cannot stall an
@@ -205,7 +228,7 @@ proc readMemoryCurrent*(cgroupFs, cgroupPath: string): TreeUse =
   except ValueError: TreeUse()
 
 proc treeUse(procRoot: string; pid: uint64): uint64 =
-  ## A tree's current use where it is not in a placement leaf.
+  ## A tree's own resident memory.
   when defined(linux):
     linuxTreeRss(procRoot, pid)
   elif defined(macosx):
@@ -217,21 +240,45 @@ proc treeUse(procRoot: string; pid: uint64): uint64 =
     discard pid
     0'u64
 
+proc givesBack*(lease: HeldLeaseMemory; procRoot: string): uint64 =
+  ## How much the memory a grant is judged against grows when `lease` ends.
+  ## A young lease's whole reservation: its used part returns to the sample
+  ## and its unused part leaves the deduction. Of an old one only what it
+  ## uses, because its unused part is not deducted.
+  if not lease.old:
+    return lease.reservedBytes
+  when defined(linux) or defined(macosx):
+    if lease.childPid == 0'u64: 0'u64
+    else: min(lease.reservedBytes, treeUse(procRoot, lease.childPid))
+  else:
+    lease.reservedBytes
+
 proc untouchedMemory*(held: openArray[HeldLeaseMemory];
                       procRoot, cgroupFs: string): UntouchedMemory =
-  ## The untouched memory of `held`: per lease, reserved less current use;
-  ## per shared placement leaf, the leases' reservations together less the
-  ## leaf's `memory.current` (read once per leaf).
+  ## The untouched memory of the young leases in `held`: per lease, reserved
+  ## less current use; per shared placement leaf, the leases' reservations
+  ## together less the leaf's `memory.current` (read once per leaf), and,
+  ## with an old lease among them, at most what the young ones' own trees
+  ## have not used. Reads nothing when no lease is young.
+  var anyYoung = false
+  for lease in held:
+    if not lease.old and lease.reservedBytes > 0'u64:
+      anyYoung = true
+      break
+  if not anyYoung:
+    return
   var leafCurrent = initTable[string, TreeUse]()
   var leafReserved = initOrderedTable[string, uint64]()
-  var leafCount = initTable[string, int]()
+  var leafYoung = initTable[string, seq[HeldLeaseMemory]]()
+  var leafHasOld = initHashSet[string]()
   for lease in held:
     if lease.reservedBytes == 0'u64:
       continue
     if lease.childPid == 0'u64:
       # Granted, no process reported yet: it has used nothing.
-      result.bytes = saturatingAdd(result.bytes, lease.reservedBytes)
-      inc result.leases
+      if not lease.old:
+        result.bytes = saturatingAdd(result.bytes, lease.reservedBytes)
+        inc result.leases
       continue
     when defined(linux):
       let path = cgroupPathOf(procRoot, lease.childPid)
@@ -241,15 +288,30 @@ proc untouchedMemory*(held: openArray[HeldLeaseMemory];
         if leafCurrent[path].ok:
           leafReserved[path] = saturatingAdd(
             leafReserved.getOrDefault(path, 0'u64), lease.reservedBytes)
-          leafCount[path] = leafCount.getOrDefault(path, 0) + 1
+          if lease.old: leafHasOld.incl(path)
+          else: leafYoung.mgetOrPut(path, @[]).add(lease)
           continue
+    if lease.old:
+      continue
     let untouched = saturatingSub(lease.reservedBytes,
       treeUse(procRoot, lease.childPid))
     if untouched > 0'u64:
       result.bytes = saturatingAdd(result.bytes, untouched)
       inc result.leases
   for path, reserved in leafReserved.pairs:
-    let untouched = saturatingSub(reserved, leafCurrent[path].bytes)
+    let young = leafYoung.getOrDefault(path)
+    if young.len == 0:
+      continue
+    var untouched = saturatingSub(reserved, leafCurrent[path].bytes)
+    if path in leafHasOld:
+      # An old lease's unused part must not stand in for a young one's that
+      # is already used up. Only here: the leaf's own figure is the better
+      # one, because `VmRSS` counts a shared page once per process.
+      var ownUnused = 0'u64
+      for lease in young:
+        ownUnused = saturatingAdd(ownUnused, saturatingSub(lease.reservedBytes,
+          treeUse(procRoot, lease.childPid)))
+      untouched = min(untouched, ownUnused)
     if untouched > 0'u64:
       result.bytes = saturatingAdd(result.bytes, untouched)
-      result.leases += leafCount.getOrDefault(path, 0)
+      result.leases += young.len

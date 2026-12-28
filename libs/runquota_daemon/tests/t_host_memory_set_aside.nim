@@ -33,6 +33,7 @@ import runquota_daemon {.all.}
 import runquota_daemon/host_config
 import runquota_daemon/host_administrator
 import runquota_daemon/capacity_metrics
+import runquota_daemon/untouched_memory
 import runquota_ipc
 
 import ../../../tests/support/pinned_cpu_pressure
@@ -220,6 +221,51 @@ when defined(linux):
         check daemon.state(light) == leaseStateGranted
       check daemon.state(heavy) == leaseStateQueued
       removeDir(root)
+
+    proc cured(daemon: var RunQuotaDaemon; root: string; reserved, used,
+               available, wanted: uint64; old: bool): bool =
+      ## Whether memory is set aside for a starved request of `wanted` GiB
+      ## beside one lease of `reserved` that uses `used`: seen in a light
+      ## request of the other owner, which then waits.
+      let holder = daemon.offer(1, reserved * GiB)
+      check daemon.state(holder) == leaseStateGranted
+      const pid = 4_100_001'u64 # above the largest pid a kernel gives
+      createDir(root / "proc" / $pid / "task" / $pid)
+      writeFile(root / "proc" / $pid / "task" / $pid / "children", "")
+      writeFile(root / "proc" / $pid / "status",
+        "Name:\tx\nPPid:\t1\nVmRSS:\t" & $(used * GiB div 1024) & " kB\n")
+      daemon.leases[holder].childProcessId = pid
+      if old: daemon.leases[holder].grantedAtMillis -= UntouchedYoungMillis
+      writeMeminfo(root / "proc", 64'u64 * GiB, available * GiB)
+      let heavy = daemon.offer(1, wanted * GiB)
+      check daemon.state(heavy) == leaseStateQueued
+      sleep(int(MaxWaitMillis) * 2)
+      let light = daemon.offer(2, 256'u64 * MiB)
+      daemon.state(light) == leaseStateQueued
+
+    test "a lease cures with what its end really gives back":
+      # The first two: 30 GiB available, 34 and the floor wanted. A lease of
+      # 16 GiB, held for long, gives back what it uses: at 1 GiB that does not
+      # cure the request, so light work goes on; at 12 GiB it does. Fails when
+      # it is taken to give back its reservation.
+      # The last two: 5 GiB available and 8 and the floor wanted. A young
+      # lease of 24 GiB that uses 1 leaves 6 when it ends; one that uses 10
+      # leaves 15. Fails when its unused part, larger than what is available,
+      # is cut to that before its reservation is added.
+      for (reserved, used, available, wanted, old, sets) in [
+          (16'u64, 1'u64, 30'u64, 34'u64, true, false),
+          (16'u64, 12'u64, 30'u64, 34'u64, true, true),
+          (24'u64, 1'u64, 5'u64, 8'u64, false, false),
+          (24'u64, 10'u64, 5'u64, 8'u64, false, true)]:
+        checkpoint($reserved & " GiB reserved, " & $used & " used")
+        let root = scratch("cures")
+        let saved = saveEnv()
+        defer: restoreEnv(saved)
+        createDir(root / "proc")
+        writeMeminfo(root / "proc", 64'u64 * GiB, 60'u64 * GiB)
+        var daemon = testDaemon(root)
+        check daemon.cured(root, reserved, used, available, wanted, old) == sets
+        removeDir(root)
 
     test "not starved: nothing set aside":
       # The same curable shortfall as the first case, before the request has
