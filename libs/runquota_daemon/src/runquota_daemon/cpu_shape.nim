@@ -104,6 +104,16 @@ type
       ## Ring of the last ``ShapeHistory`` uncontended shapes.
     durations: Table[uint32, seq[uint64]]
       ## Granted width (milli-CPUs) -> ring of uncontended durations.
+    runMillis: Table[uint32, seq[uint64]]
+      ## Granted width -> ring of the durations of ALL representative runs,
+      ## contended ones too: what `knownToEndWithin` reads. A busy host
+      ## contends nearly every run, and a run that ended in time under
+      ## contention says so all the better.
+    recentMillis: seq[uint64]
+      ## Ring of the durations of the command's last runs, at any width and
+      ## with any end (failed, stopped and reclaimed ones too). A long one
+      ## is evidence against `knownToEndWithin` until as many later runs
+      ## have pushed it out.
     ioRates: seq[uint64]
       ## Ring of I/O rates, bytes per second over the run, from every
       ## finish whose totals and I/O totals are known.
@@ -233,9 +243,13 @@ proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
   if profile.present:
     shape = resample(profile, totals.durationMillis)
     estimate.accounted.pushRing(shape.accountedPermille(totals))
+  estimate.recentMillis.pushRing(totals.durationMillis)
   if not representative:
     inc estimate.unrepresentativeSkipped
     return
+  var runs = estimate.runMillis.getOrDefault(grantedMilli)
+  runs.pushRing(totals.durationMillis)
+  estimate.runMillis[grantedMilli] = runs
   case verdict
   of cvContended:
     inc estimate.contendedSkipped
@@ -373,3 +387,28 @@ proc expectedDurationMillis*(estimate: CpuShapeEstimate;
   ## uncontended run at that width has been seen.
   let ring = estimate.durations.getOrDefault(grantedMilli)
   if ring.len == 0: 0'u64 else: conservative(ring)
+
+proc knownToEndWithin*(estimate: CpuShapeEstimate; grantedMilli: uint32;
+                       millis: uint64; minRuns: int): bool =
+  ## Whether a run granted `grantedMilli` is known to end within `millis`:
+  ## at least `minRuns` successful runs that did are remembered at that width
+  ## or a narrower one, each AFTER THE LAST LONG ONE OF ITS WIDTH, and NONE OF THE COMMAND'S LAST `ShapeHistory` RUNS
+  ## took longer, at any width and whether it succeeded or not. A shorter
+  ## run at a wider width is no evidence: the same command may take longer
+  ## at this one. Nor is a run that failed quickly: it may push a long one
+  ## out of the last runs, so the successes must be newer than it. A single
+  ## long run is forgotten after as many later ones,
+  ## whatever their width or end: kept per width, or among the failed ones
+  ## alone, it would shut the command out for good.
+  for run in estimate.recentMillis:
+    if run > millis:
+      return false
+  var seen = 0
+  for width, runs in estimate.runMillis:
+    if width <= grantedMilli:
+      # The ring holds the oldest first.
+      for i in countdown(runs.high, 0):
+        if runs[i] > millis:
+          break
+        inc seen
+  seen >= minRuns

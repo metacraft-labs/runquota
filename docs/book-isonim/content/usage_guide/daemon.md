@@ -158,6 +158,28 @@ share-between-users = "drf"    # or "none"; default "drf"
 empty list are refused like any other malformed line. `--admission-max-wait-millis`
 overrides `max-wait` for that launch.
 
+`small-jobs-pass = "on"` (default `"off"`) keeps a host busy while a large
+request that has waited longer than `max-wait` collects its capacity. A request
+behind it may then use capacity that would otherwise be kept for it, when it
+is **small** (at most 4 CPUs and 8 GiB, no I/O slots, no pool) and **known to
+be short**: the daemon remembers at least 3 successful runs of its stats key
+that ended within 10 minutes, at that width or a narrower one, none of the
+key's last 16 runs took longer, whatever their width or end, and none has been
+going for longer right now. It gets its minimum width. A request whose memory
+grows with its width does not pass. Once the large request could start if only
+the small jobs ended, no further one starts that it would have to wait for. So
+small jobs delay it by at most about 10 minutes, unless one runs longer: that
+can happen where one key stands for quick and for slow work, after 16 quick
+runs. The record belongs to the stats key: give commands of
+very different length keys of their own (`runquota run --stats-key`).
+
+**Only while the disk is not the bottleneck.** No small job passes, whatever
+its I/O class, unless the daemon has a reading of the host's I/O pressure and
+it is below `io-pressure-low` (default 30). That needs the `io-pressure`
+measurement, which is off by default: with it off, or unreadable, none
+passes. `runquota status` says so under `admission_small_jobs_pass`: `on`, how
+many such jobs are `running`, and in `disk_hold` why the disk stops them.
+
 Four more keys turn on and tune **predictive admission**:
 
 ```toml

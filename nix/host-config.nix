@@ -260,6 +260,11 @@ in
           "drf"
           "none"
         ]) "`[admission] share-between-users`.";
+        smallJobsPass = nullable types.bool ''
+          `[admission] small-jobs-pass`: a small job known to be short may
+          start past a starved request that does not fit. Rendered `"on"` or
+          `"off"`.
+        '';
         predictive = nullable types.bool ''
           `[admission] predictive`: admit into predicted slack. Rendered
           `"on"` or `"off"`.
@@ -591,6 +596,7 @@ in
         entry "order" cfg.admission.order stringArray
         ++ entry "max-wait" cfg.admission.maxWait quoted
         ++ entry "share-between-users" cfg.admission.shareBetweenUsers quoted
+        ++ entry "small-jobs-pass" cfg.admission.smallJobsPass onOff
         ++ entry "predictive" cfg.admission.predictive onOff
         ++ entry "horizon" cfg.admission.horizon quoted
         ++ entry "pressure-high" cfg.admission.pressureHigh quoted

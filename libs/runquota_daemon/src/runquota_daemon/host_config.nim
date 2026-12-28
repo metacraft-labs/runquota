@@ -289,6 +289,8 @@ type
       ## `[admission] max-wait`; 0 turns the starvation bound off.
     shareBetweenUsers*: Option[string]
       ## `[admission] share-between-users`, one of `ShareBetweenUsersValues`.
+    admissionSmallJobsPass*: Option[bool]
+      ## `[admission] small-jobs-pass`, `"on"` or `"off"`.
     admissionPredictive*: Option[bool]
       ## `[admission] predictive`, `"on"` or `"off"`.
     admissionHorizonMillis*: Option[int64]
@@ -896,6 +898,13 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "share-between-users must be " &
             ShareBetweenUsersValues.join(" or ") & ", got " & value)
         result.shareBetweenUsers = some(share)
+      of "small-jobs-pass":
+        case parseQuoted(value, path, lineNo)
+        of "on": result.admissionSmallJobsPass = some(true)
+        of "off": result.admissionSmallJobsPass = some(false)
+        else:
+          fail(path, lineNo, "small-jobs-pass must be \"on\" or \"off\", " &
+            "got " & value)
       of "predictive":
         let raw = parseQuoted(value, path, lineNo)
         case raw
@@ -994,8 +1003,8 @@ proc parseHostConfig*(text, path: string;
         result.oversubscriptionPermille = some(permille)
       else:
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
-          "expected order, max-wait, share-between-users, predictive, " &
-          "horizon, pressure-high, pressure-low, pressure-floor, " &
+          "expected order, max-wait, share-between-users, " &
+          "small-jobs-pass, predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
           "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
           "io-pressure-low, io-heavy-rate, memory-pressure-high, " &
           "memory-pressure-low, memory-pressure-min-hold, " &
@@ -1500,7 +1509,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
     raise newException(HostConfigError, "unknown key `" & key &
       "`; expected machine.memory_bytes, machine.cpu_milli, pools.NAME or " &
       "admission.order, admission.max-wait, admission.share-between-users, " &
-      "admission.predictive, admission.horizon, admission.pressure-high, " &
+      "admission.small-jobs-pass, admission.predictive, " &
+      "admission.horizon, admission.pressure-high, " &
       "admission.pressure-low, admission.pressure-floor, " &
       "admission.pressure-max-hold, admission.pressure-hold-grants, " &
       "admission.io-pressure-high, admission.io-pressure-low, " &
@@ -1526,7 +1536,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
         "` " & PoolNameRule)
   of "admission":
     if result.name notin ["order", "max-wait", "share-between-users",
-        "predictive", "horizon", "pressure-high", "pressure-low",
+        "small-jobs-pass", "predictive", "horizon", "pressure-high",
+        "pressure-low",
         "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
         "io-pressure-high", "io-pressure-low", "io-heavy-rate",
         "memory-pressure-high", "memory-pressure-low",
@@ -1534,7 +1545,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
         "memory-pressure-open-step", "load-limit", "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
-        "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
+        "small-jobs-pass, predictive, horizon, pressure-high, " &
+        "pressure-low, pressure-floor, " &
         "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
         "io-pressure-low, io-heavy-rate, memory-pressure-high, " &
         "memory-pressure-low, memory-pressure-min-hold, " &

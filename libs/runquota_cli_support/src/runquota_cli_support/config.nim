@@ -45,8 +45,9 @@ const
     "  runquota config reload\n" &
     "    KEY is machine.memory_bytes (VALUE may be 96GiB, 512MiB, 64GB, ...),\n" &
     "    machine.cpu_milli, pools.NAME, admission.order (e.g.\n" &
-    "    starvation,fair-share,arrival), admission.max-wait (e.g. 90s) or\n" &
-    "    admission.share-between-users (drf or none). set/unset check the edit with the\n" &
+    "    starvation,fair-share,arrival), admission.max-wait (e.g. 90s),\n" &
+    "    admission.share-between-users (drf or none) or\n" &
+    "    admission.small-jobs-pass (on or off). set/unset check the edit with the\n" &
     "    daemon's own reader, write the file atomically, and ask the running\n" &
     "    daemon to reload it; reload asks it to re-read a file edited by hand.\n"
   configUsage* = configPathSynopsis & configShowSynopsis & configSetSynopsis &
@@ -141,6 +142,10 @@ proc showFile(path: string): int =
   echo "  admission.share-between-users = " & (
     if host.shareBetweenUsers.isSome: host.shareBetweenUsers.get
     else: "unset -> default drf")
+  let smallJobs = host.admissionSmallJobsPass
+  echo "  admission.small-jobs-pass = " & (
+    if smallJobs.isSome: (if smallJobs.get: "on" else: "off")
+    else: "unset -> default off")
   let predictive = host.admissionPredictive
   echo "  admission.predictive = " & (
     if predictive.isSome: (if predictive.get: "on" else: "off")

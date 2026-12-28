@@ -493,6 +493,14 @@ proc noteUrgentRun(plan: var AdmissionPlan; request: PendingRequest): bool =
   plan.urgentRun[owner] = after
   (before >= UrgentStartsInARow) != (after >= UrgentStartsInARow)
 
+proc addLoad*(plan: var AdmissionPlan; owner: string; load: OwnerLoad) =
+  ## Counts `load` towards what `owner` holds, from the next `next` on: for a
+  ## caller that left it out of `planAdmission`'s `load` at first.
+  var held = plan.load.getOrDefault(owner, OwnerLoad())
+  held.cpuMilli += load.cpuMilli
+  held.memoryBytes += load.memoryBytes
+  plan.load[owner] = held
+
 proc noteGranted*(plan: var AdmissionPlan; owner: string;
                   cpuMilli, memoryBytes: uint64; groupKey = "") =
   ## Record that the caller granted the request `next` returned last, of

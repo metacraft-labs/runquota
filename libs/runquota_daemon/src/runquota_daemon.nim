@@ -154,6 +154,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     admissionMaxWaitMillis: DefaultMaxWaitMillis,
     admissionOrder: @DefaultAdmissionOrder,
     shareBetweenUsers: sbuDrf,
+    smallJobsPass: false,
     predictiveAdmission: false,
     admissionHorizonMillis: DefaultAdmissionHorizonMillis,
     pressureHighPct: DefaultPressureHighPct,
@@ -292,6 +293,7 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
   ## the file's value or the default, recomputed whole on every reload so
   ## an unset key goes back to its default. No flag names them.
   config.predictiveAdmission = host.admissionPredictive.get(false)
+  config.smallJobsPass = host.admissionSmallJobsPass.get(false)
   # Recomputed with the other file-only keys, so an unset key goes back to
   # "none" on reload.
   config.writeBytesPerSec = int64(host.writeBytesPerSec.get(0'u64))
@@ -3316,6 +3318,179 @@ proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
         return false
   true
 
+const
+  SmallJobCpuMilli* = 4000'u32
+  SmallJobMemoryBytes* = 8'u64 * 1024'u64 * 1024'u64 * 1024'u64
+  SmallJobMillis* = 600_000'u64
+  SmallJobKnownRuns* = 3
+    ## `admission.small-jobs-pass`: what counts as a small job, how long it
+    ## may be known to run, and how many remembered runs make that known.
+
+proc heldFitsBeside(daemon: RunQuotaDaemon; ending: HashSet[uint64];
+                    cpuMilli = 0'u64; memoryBytes = 0'u64): bool =
+  ## Whether the held request would fit once the leases in `ending` have
+  ## ended, with `cpuMilli` and `memoryBytes` taken besides. Every other
+  ## lease counts as staying, and so does one in `ending` that has run for
+  ## longer than `SmallJobMillis` or lost its supervisor: nothing says any
+  ## more that it ends soon. Additions only, so nothing can wrap.
+  let held = daemon.leases[daemon.backfillHeldId]
+  var need = held.minimumResources()
+  # As in `fitsBackfillRoom`: a first run is held until there is room for
+  # its memory cap, not only for its reservation.
+  var heldRoom, heldBudget: uint64
+  need.memory = bytes(max(need.memory.value,
+    daemon.budgetCapRoomFor(held, heldRoom, heldBudget)))
+  var machine: MachineCapacity
+  if not daemon.machineFor(need.resolvedMachineId(), machine):
+    return false
+  let group = daemon.cpuShareGroupFor(machine)
+  var freedCpu, freedGroupCpu, freedMemory: uint64
+  let now = monoMillis()
+  for id in ending:
+    if id notin daemon.leases or
+        not isResourceActive(daemon.leases[id].state) or
+        daemon.leases[id].state == leaseStateSupervisorLost or
+        now - daemon.leases[id].grantedAtMillis > int64(SmallJobMillis):
+      continue
+    let lease = daemon.leases[id].resources
+    var leaseOn: MachineCapacity
+    if not daemon.machineFor(lease.resolvedMachineId(), leaseOn):
+      continue
+    if leaseOn.id == machine.id:
+      freedCpu += uint64(lease.cpu.value)
+      freedMemory += lease.memory.value
+    if daemon.cpuShareGroupFor(leaseOn).id == group.id:
+      freedGroupCpu += uint64(lease.cpu.value)
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(held.className, protectedCpu, protectedMemory)
+  let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let groupCpu = uint64(daemon.cpuShareGroupUsage.getOrDefault(group.id, 0'u32))
+  let takenCpu = cpuMilli + uint64(need.cpu.value) + protectedCpu
+  uint64(usage.cpu) + takenCpu <=
+      uint64(daemon.oversubscribed(machine.cpuSlots.value)) + freedCpu and
+    groupCpu + takenCpu <=
+      uint64(daemon.oversubscribed(group.cpuSlots.value)) + freedGroupCpu and
+    usage.memory + memoryBytes + need.memory.value + protectedMemory <=
+      machine.memoryBytes.value + freedMemory
+
+proc noteHeldTurn(daemon: var RunQuotaDaemon) =
+  ## THE HELD REQUEST'S TURN comes once it would fit if only the small jobs
+  ## granted past it (`smallJobsGranted`) ended. Remembered with those jobs,
+  ## per request and for as long as it waits: a hold that moves to another
+  ## request and back does not make it forget.
+  let id = daemon.backfillHeldId
+  if not daemon.config.smallJobsPass or id notin daemon.leases or
+      daemon.leases[id].state != leaseStateQueued or id in daemon.heldTurns:
+    return
+  if daemon.heldFitsBeside(daemon.smallJobsGranted):
+    daemon.heldTurns[id] = daemon.smallJobsGranted
+
+proc pruneSmallJobs(daemon: var RunQuotaDaemon) =
+  ## Forget the small jobs that have ended and the turns of requests that no
+  ## longer wait.
+  var ended: seq[uint64]
+  for id in daemon.smallJobsGranted:
+    if id notin daemon.leases or not isResourceActive(daemon.leases[id].state):
+      ended.add(id)
+  for id in ended: daemon.smallJobsGranted.excl(id)
+  ended.setLen(0)
+  for id in daemon.heldTurns.keys:
+    if id notin daemon.leases or daemon.leases[id].state != leaseStateQueued:
+      ended.add(id)
+  for id in ended: daemon.heldTurns.del(id)
+
+proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64)
+
+proc smallJobsDiskHold(daemon: RunQuotaDaemon): string =
+  ## Why no small job passes a held request on account of the disk, or "".
+  ## Another job on a disk that is the bottleneck makes everything on the
+  ## host slower, WHATEVER ITS I/O CLASS: a class is declared or learned, and
+  ## most requests have neither. So one passes only with a reading, and one
+  ## below `admission.io-pressure-low`, the threshold under which the I/O
+  ## gate would open again.
+  if not daemon.config.ioPressureOn:
+    "the io-pressure measurement is off"
+  elif not daemon.ioPressure.read:
+    "the disk's I/O pressure has not been read yet"
+  elif not daemon.ioPressure.lastSample.available:
+    "the disk's I/O pressure cannot be read: " &
+      daemon.ioPressure.lastSample.detail
+  elif daemon.ioPressure.lastSample.someAvg10Pct >=
+      daemon.config.ioPressureLowPct:
+    "the disk is busy: I/O pressure " &
+      $daemon.ioPressure.lastSample.someAvg10Pct & "%, not below " &
+      $daemon.config.ioPressureLowPct & "%"
+  else:
+    ""
+
+proc commandLongNow(daemon: RunQuotaDaemon; lease: LeaseRow; now: int64): bool =
+  ## Whether a run of `lease`'s command has been going for longer than
+  ## `SmallJobMillis` at this moment. It is in no record yet, and the next
+  ## one may be like it: one stats key can stand for very different work. A
+  ## lease that lost its supervisor has lost its session too, and is matched
+  ## by the key alone. One of an earlier daemon run carries no key.
+  if lease.commandStatsId.len == 0:
+    return false
+  let scope = daemon.sessions[lease.sessionId.value].sessionScope()
+  for other in daemon.leases.values:
+    if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
+        other.commandStatsId == lease.commandStatsId and
+        now - other.grantedAtMillis > int64(SmallJobMillis) and
+        (other.sessionId.value notin daemon.sessions or
+         daemon.sessions[other.sessionId.value].sessionScope() == scope):
+      return true
+
+proc smallJobMayPass(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                     minimum: ResourceVector): bool =
+  ## `admission.small-jobs-pass`: whether `lease`, which the free capacity
+  ## fits but the held request's backfill limits refuse, may be granted past
+  ## it all the same. It must be small, on the held request's machine, and
+  ## known to end within `SmallJobMillis`. A range whose memory grows with
+  ## its width (`memoryPerSlotBytes`) is judged small at no single figure,
+  ## and does not pass.
+  ##
+  ## THE HELD REQUEST KEEPS ITS TURN (`noteHeldTurn`). Once it has come, a
+  ## small job is granted only if the held request would fit beside it AND
+  ## beside everything else that runs, apart from the small jobs granted
+  ## before the turn. Judged alone, each of two overlapping jobs could leave
+  ## it room and both together none, and such jobs could follow one another
+  ## for ever. A lease granted within the ordinary limits counts as staying:
+  ## nothing says that it ends soon.
+  if not daemon.config.smallJobsPass or
+      minimum.cpu.value > SmallJobCpuMilli or
+      minimum.memory.value > SmallJobMemoryBytes or
+      (lease.memoryPerSlotBytes > 0'u64 and
+        lease.cpuPreferredMilli > lease.cpuMinMilli) or
+      minimum.namedPools.len > 0 or lease.commandStatsId.len == 0 or
+      lease.sessionId.value notin daemon.sessions or
+      daemon.backfillHeldId notin daemon.leases:
+    return false
+  let held = daemon.leases[daemon.backfillHeldId]
+  var machine: MachineCapacity
+  if held.state != leaseStateQueued or
+      held.resources.resolvedMachineId() != minimum.resolvedMachineId() or
+      not daemon.machineFor(minimum.resolvedMachineId(), machine) or
+      minimum.ioSlots(machine.ioSlots) > 0'u32:
+    return false
+  let key = estimateTableKey(
+    daemon.sessions[lease.sessionId.value].sessionScope(),
+    lease.commandStatsId)
+  if key notin daemon.cpuEstimates or
+      not daemon.cpuEstimates[key].knownToEndWithin(minimum.cpu.value,
+        SmallJobMillis, SmallJobKnownRuns):
+    return false
+  if daemon.commandLongNow(lease, monoMillis()):
+    return false
+  daemon.refreshIoPressure(monoMillis())
+  if daemon.smallJobsDiskHold().len > 0:
+    return false
+  daemon.noteHeldTurn()
+  if held.id.value notin daemon.heldTurns:
+    return true
+  daemon.heldFitsBeside(daemon.heldTurns[held.id.value],
+    uint64(minimum.cpu.value), minimum.memory.value)
+
 proc clearBackfillHold(daemon: var RunQuotaDaemon) =
   daemon.backfillHeldId = 0'u64
   daemon.backfillGrantedPast.clear()
@@ -4440,6 +4615,20 @@ proc backfillHoldJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     ",\"granted_past\":" & $granted &
     ",\"waiting_behind\":" & $behind & "}"
 
+proc smallJobsJson(daemon: RunQuotaDaemon): string =
+  ## `admission.small-jobs-pass` as in force: whether it is on, how many of
+  ## the jobs it let through still run, and why none passes now on account of
+  ## the disk (`null`: the disk does not stop them, or the switch is off).
+  ## The pressure is read while a request is held; without one there is
+  ## nothing to pass, and an old reading is not shown as today's.
+  let hold =
+    if daemon.config.smallJobsPass and (daemon.backfillHeldId != 0'u64 or
+        not daemon.config.ioPressureOn): daemon.smallJobsDiskHold()
+    else: ""
+  "{\"on\":" & $daemon.config.smallJobsPass &
+    ",\"running\":" & $daemon.smallJobsGranted.len &
+    ",\"disk_hold\":" & (if hold.len > 0: jsonEscape(hold) else: "null") & "}"
+
 proc ioPressureJson(daemon: RunQuotaDaemon): string =
   ## The I/O pressure gate as in force: whether the signal is measured, its
   ## source and last reading, the thresholds, the gate's state, and the
@@ -4709,6 +4898,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     ",\"admission_max_wait_millis\":" &
     $daemon.config.admissionMaxWaitMillis &
     ",\"admission_order\":[" & order.join(",") & "]" &
+    ",\"admission_small_jobs_pass\":" & daemon.smallJobsJson() &
     ",\"admission_share_between_users\":" &
       jsonEscape($daemon.config.shareBetweenUsers) &
     "," & daemon.admissionClassesJson() &
@@ -8412,10 +8602,33 @@ proc pendingRequest(daemon: RunQuotaDaemon; lease: LeaseRow;
     groupKey: lease.groupKey,
     fairShareCpu: fairShareFigure(group.recentCpuNow(now), group.heldCpuMilli))
 
-proc ownerLoads(daemon: RunQuotaDaemon): Table[string, OwnerLoad] =
+proc ownerLoads(daemon: RunQuotaDaemon;
+                smallJobs = true): Table[string, OwnerLoad] =
   ## What each owner's granted leases hold now, for dominant-resource
-  ## fairness between owners.
-  for lease in daemon.leases.values:
+  ## fairness between owners. Without `smallJobs`, the running leases that
+  ## `admission.small-jobs-pass` granted are left out (`smallJobLoads`).
+  for id, lease in daemon.leases.pairs:
+    if lease.state.isResourceActive and lease.parentLeaseId == 0'u64 and
+        (smallJobs or id notin daemon.smallJobsGranted):
+      let owner = ownerKeyOf(lease.peer)
+      var held = result.getOrDefault(owner, OwnerLoad())
+      held.cpuMilli += uint64(lease.resources.cpu.value)
+      held.memoryBytes += lease.resources.memory.value
+      result[owner] = held
+
+proc smallJobLoads(daemon: RunQuotaDaemon): Table[string, OwnerLoad] =
+  ## What `ownerLoads(smallJobs = false)` leaves out.
+  ##
+  ## WHY IT IS LEFT OUT while a starved request waits, up to the point where
+  ## the pass has its held request: small jobs pass a held request because
+  ## they are not to cost it anything. Counted, a user's small jobs would put
+  ## that user's large request behind another user's next one, which could
+  ## then take the room it waits for. Behind the hold they count: what
+  ## passes there is shared between users by what each really holds.
+  for id in daemon.smallJobsGranted:
+    if id notin daemon.leases:
+      continue
+    let lease = daemon.leases[id]
     if lease.state.isResourceActive and lease.parentLeaseId == 0'u64:
       let owner = ownerKeyOf(lease.peer)
       var held = result.getOrDefault(owner, OwnerLoad())
@@ -8880,7 +9093,8 @@ proc refreshCpuPressure(daemon: var RunQuotaDaemon; now: int64) =
 proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
   ## Read the I/O pressure signal into its gate, at most every
   ## `CpuPressureReadIntervalMillis` (500 ms), and only where a pass has an
-  ## io-heavy or exclusive-io request to judge. With the `io-pressure`
+  ## io-heavy or exclusive-io request to judge, or holds a request with
+  ## `admission.small-jobs-pass` on. With the `io-pressure`
   ## measurement off nothing is read, and the gate (never read) holds
   ## nothing.
   if daemon.config.ioPressureOn and daemon.ioPressure.due(now):
@@ -9406,7 +9620,9 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   let floor = daemon.config.memoryFloorBytes
   let fitBase = sample.availableBytes -
     min(sample.availableBytes, daemon.lastUntouched.bytes)
-  var plan = planAdmission(candidates, daemon.ownerLoads(),
+  # Only starved requests here: in the order the pass will try them
+  # (`smallJobLoads`).
+  var plan = planAdmission(candidates, daemon.ownerLoads(smallJobs = false),
     policy.policyForSome(pending, candidates))
   var candidate: PendingRequest
   var shares = 0'u64
@@ -9496,7 +9712,7 @@ proc ioGateInForce(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
   ## other request passes, so the CPUs held I/O work would have used go to
   ## the next request in order (backfill). No floor: a saturated disk is
   ## the reason to hold I/O-heavy work whoever saturated it. The signal is
-  ## read only here, for such a request, and an open gate or no signal
+  ## read here for such a request, and for `admission.small-jobs-pass`; an open gate or no signal
   ## (the `io-pressure` measurement off included) holds nothing.
   if not daemon.leases[id].isIoHeavy:
     return false
@@ -9810,6 +10026,13 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     daemon.grantQueuedLease(id, false)
     width
 
+  if daemon.config.smallJobsPass:
+    # Before anything is granted: what has ended since the last pass may
+    # have brought the held request's turn, and a request ahead of it may
+    # take the room again in this one.
+    daemon.pruneSmallJobs()
+    daemon.noteHeldTurn()
+
   # THE RESERVED PASS.
   if reservedPending.len == 0:
     daemon.urgentRunReserved.clear()
@@ -9910,7 +10133,19 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   for request in pending:
     if request.id notin grantedInPass:
       ordinary.add(request)
-  var plan = planAdmission(ordinary, daemon.ownerLoads(), policy)
+  # The small jobs granted past a hold are left out of their owners' shares
+  # until this pass has its held request (`smallJobLoads`).
+  var smallJobsLeftOut = false
+  if daemon.smallJobsGranted.len > 0:
+    for request in ordinary:
+      if request.isStarved(policy):
+        smallJobsLeftOut = true
+        break
+  let leftOut =
+    if smallJobsLeftOut: daemon.smallJobLoads()
+    else: initTable[string, OwnerLoad]()
+  var plan = planAdmission(ordinary,
+    daemon.ownerLoads(smallJobs = not smallJobsLeftOut), policy)
   # PREDICTIVE ADMISSION's view of the running leases, built only when a
   # reclaim-eligible request does not fit, and rebuilt after a grant from
   # free capacity changed what runs.
@@ -9957,9 +10192,13 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # so that what waits for room below waits for nothing else.
     let fitsFree = daemon.fitsNow(minimum,
       ownerKeyOf(lease.peer), className = lease.className)
-    let fitsLedger = fitsFree and
-      (not behindHold or daemon.fitsBackfillRoom(minimum,
-        ownerKeyOf(lease.peer)))
+    let withinLimits = not behindHold or daemon.fitsBackfillRoom(minimum,
+      ownerKeyOf(lease.peer))
+    # A SMALL, SHORT JOB may go beyond them where the host allows it, at its
+    # minimum width: wider was not what made it small.
+    let passesAsSmall = fitsFree and not withinLimits and
+      daemon.smallJobMayPass(lease, minimum)
+    let fitsLedger = fitsFree and (withinLimits or passesAsSmall)
     if fitsFree and not fitsLedger:
       # SHOWN ONLY: it fits the free capacity, but that is room the held
       # request is collecting; its diagnostic says so (`waitingDiagnostic`).
@@ -10063,9 +10302,12 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       if onGateTimer:
         daemon.noteGateTimerGrant(candidate.id, now)
       let width = daemon.grantFromFree(candidate.id, minimum,
-        atMinimum = daemon.closedForRange(lease, minimum, now))
+        atMinimum = passesAsSmall or
+          daemon.closedForRange(lease, minimum, now))
       if behindHold:
         daemon.chargeBackfill(candidate.id)
+      if passesAsSmall:
+        daemon.smallJobsGranted.incl(candidate.id)
       charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
       daemon.noteMemoryGateGrant(now)
@@ -10120,6 +10362,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         # ever taking what it needs (`fitsBackfillRoom`; before
         # 2026-12-09, nothing behind it was granted at all).
         holdThisPass = candidate.id
+        for owner, load in leftOut.pairs:
+          plan.addLoad(owner, load)
         if daemon.backfillHeldId != candidate.id:
           # A new hold: leases granted past an earlier one are ordinary
           # running work for this one, which waits for them to end.
@@ -10137,6 +10381,17 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # host memory, keeps its hold, its allowance and its past grants.
     daemon.clearBackfillHold()
   daemon.snapshotBackfillFree()
+  if daemon.config.smallJobsPass:
+    # In every pass, not only when a small job asks: otherwise its turn could
+    # come and go unnoticed.
+    if daemon.backfillHeldId != 0'u64:
+      # So that status can say whether the disk keeps small jobs waiting.
+      daemon.refreshIoPressure(now)
+    daemon.pruneSmallJobs()
+    daemon.noteHeldTurn()
+  elif daemon.smallJobsGranted.len > 0:
+    # Switched off by a reload while some still run: status counts them.
+    daemon.pruneSmallJobs()
   # What each machine and CPU group held at the end of this pass: a hold
   # that begins in the next pass collects what was released in between.
   daemon.usageAtLastPass = daemon.machineUsage

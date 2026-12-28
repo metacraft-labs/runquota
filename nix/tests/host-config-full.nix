@@ -20,6 +20,7 @@
     ];
     maxWait = "90s";
     shareBetweenUsers = "none";
+    smallJobsPass = true;
     predictive = true;
     horizon = "10s";
     pressureHigh = "12.5";

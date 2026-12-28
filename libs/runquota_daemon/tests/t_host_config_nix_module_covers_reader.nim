@@ -134,6 +134,7 @@ when defined(posix):
       check cfg.admissionOrder == some(@["starvation", "fair-share", "arrival"])
       check cfg.admissionMaxWaitMillis == some(90_000'i64)
       check cfg.shareBetweenUsers == some("none")
+      check cfg.admissionSmallJobsPass == some(true)
       check cfg.admissionPredictive == some(true)
       check cfg.admissionHorizonMillis == some(10_000'i64)
       check cfg.pressureHighPct == some(12.5)

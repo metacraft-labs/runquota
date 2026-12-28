@@ -222,7 +222,7 @@ services.runquotad.hostConfig = {
 
 Every table of the host file has options: `memoryBytes`, `cpuMilli`,
 `writeBytesPerSec` and `pools`; `admission` (`order`, `maxWait`,
-`shareBetweenUsers`, `predictive`, `horizon`, `pressureHigh`, `pressureLow`,
+`shareBetweenUsers`, `smallJobsPass`, `predictive`, `horizon`, `pressureHigh`, `pressureLow`,
 `oversubscription`); `benchmark` (`allowedUsers`, `allowedGroups`,
 `maxQueueWait`, `maxHold`); `enforcement` (`cgroups`, `jobPriority`, `qos`,
 `memoryCap`, `memoryCapFactor`); `memory` (`floorBytes`, `warning`,

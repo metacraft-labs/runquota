@@ -320,6 +320,10 @@ type
     reservations*: OrderedTable[string, ClassReservation]
       ## `[reservation.<class>]` of the host file, recomputed on every
       ## reload. They govern the `local` machine's budget.
+    smallJobsPass*: bool
+      ## The host file's `admission.small-jobs-pass`, off by default: a
+      ## small job known to be short may be granted past the held request
+      ## beyond its backfill limits (`smallJobMayPass`).
     predictiveAdmission*: bool
       ## The host file's `admission.predictive`, off by default: admit a
       ## queued request's minimum width into CPU the running leases' learned
@@ -1451,6 +1455,13 @@ type
       ## hold comes off the room, so backfill never takes what the held
       ## request needs. Cleared when the hold ends or moves to another
       ## request.
+    smallJobsGranted*: HashSet[uint64]
+      ## `admission.small-jobs-pass`: the running leases that rule granted
+      ## past a held request.
+    heldTurns*: Table[uint64, HashSet[uint64]]
+      ## Waiting requests whose turn has come while they were held, each
+      ## with the small jobs that ran then: what is granted past it after
+      ## them must leave it room (`noteHeldTurn`, `smallJobMayPass`).
     backfillAllowanceCpu*: uint64
     backfillAllowanceMemory*: uint64
     backfillAllowanceIo*: uint64

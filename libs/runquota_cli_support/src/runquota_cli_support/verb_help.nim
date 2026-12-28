@@ -266,9 +266,9 @@ const
     "  output: 'host configuration: PATH', then one 'KEY = VALUE' line\n" &
     "    per key (machine.memory_bytes, machine.cpu_milli, pools.NAME,\n" &
     "    admission.order, admission.max-wait,\n" &
-    "    admission.share-between-users, admission.predictive), then 'in\n" &
-    "    force (runquotad at SOCKET):' and the daemon's memory_bytes,\n" &
-    "    cpu_milli and pools\n" &
+    "    admission.share-between-users, admission.small-jobs-pass,\n" &
+    "    admission.predictive), then 'in force (runquotad at SOCKET):' and\n" &
+    "    the daemon's memory_bytes, cpu_milli and pools\n" &
     "  flags:\n" &
     "    --file PATH   a budget file other than the host's\n" &
     "  exit status: 0 shown; 1 the file or the daemon could not be read;\n" &
