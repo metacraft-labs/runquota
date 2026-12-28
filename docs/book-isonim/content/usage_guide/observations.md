@@ -64,6 +64,7 @@ measurement has a name and a switch:
 | `sizing-data` | the launching client: the tree's summed resident memory over time, the root's storage bytes at its exit, and (Reprobuild) each action's `after` list, see "Profiles and sizing" in the CLI guide (Linux and macOS) | off by default |
 | `memory-need` | the launching client: what the tree's cgroup holds that the kernel cannot take back at once (clean page cache is left out; pages still to be written, locked and swapped-out ones are in; so is what the kernel may not have counted yet, up to 128 pages for each CPU: on 32 CPUs a small command can read as up to 16 MiB, but never as more than it holds), read four times in the first second and then once a second, and the cgroup's peaks at the end (Linux 6.8 or newer, for a tree in a cgroup of its own) | off by default |
 | `memory-pressure` | the daemon: Linux PSI memory `full` avg10, behind the [memory-pressure gate](/usage_guide/daemon) | off by default; refused on macOS and Windows |
+| `lease-cpu` | the daemon: the CPU time of each running lease, once a minute, for `runquota pressure` | off by default; reads nothing on macOS and Windows |
 
 A switch is `NAME=on|off`, comma-separated and applied left to right;
 `all=on|off` covers every name. The daemon takes it as `runquotad

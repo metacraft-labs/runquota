@@ -120,7 +120,12 @@ suite "measurement switch parser":
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
        measureMetricsExport, measureIoPressure, measureFleetShip,
-       measureIoSeries, measureMemoryNeed, measureMemoryPressure}
+       measureIoSeries, measureMemoryNeed, measureMemoryPressure,
+       measureLeaseCpu}
+    # The leases' CPU time is read by the daemon, off by default until the
+    # overhead gate passes with it on.
+    check measurementRegistry[measureLeaseCpu].side == measuredByDaemon
+    check not measurementRegistry[measureLeaseCpu].defaultOn
     # The memory pressure signal is read by the daemon, off by default.
     check measurementRegistry[measureMemoryPressure].side == measuredByDaemon
     check not measurementRegistry[measureMemoryPressure].defaultOn

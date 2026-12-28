@@ -5,6 +5,9 @@
 
 import std/[json, strutils]
 
+import runquota_core/byte_sizes
+import ./queued_reason
+
 proc fixed(value: float64; digits = 2): string =
   formatFloat(value, ffDecimal, digits)
 
@@ -41,6 +44,59 @@ proc scopeLines(title: string; node: JsonNode): seq[string] =
       " s, " & $figures{"long_waits"}.getBiggestInt & " long)")
   result.add("  waits of 1 s or more: " &
     (if waits.len == 0: "none" else: waits.join(", ")))
+
+proc durationText(millis: BiggestInt): string =
+  let minutes = millis div 60_000
+  if minutes < 1: $(millis div 1000) & " s"
+  elif minutes < 120: $minutes & " min"
+  else: $(minutes div 60) & " h"
+
+proc leaseUseLines(use: JsonNode): seq[string] =
+  ## Who holds memory without using it. One line per running lease, the
+  ## largest unused memory first, and then what the words do not say.
+  if use.kind != JObject:
+    return @["leases' use: not read on this system"]
+  if use["leases"].len == 0:
+    return @["leases' use: no lease is running"]
+  result.add("leases, the largest unused memory first:")
+  var words: seq[string]
+  for lease in use["leases"]:
+    let word = lease{"state"}.getStr
+    words.add(word)
+    let used = lease{"used_bytes"}
+    var line = "  lease " & $lease{"lease_id"}.getBiggestInt & " " &
+      word.replace('_', ' ') & ": holds " &
+      formatBinaryBytes(uint64(lease{"reserved_bytes"}.getBiggestInt)) &
+          ", uses " &
+      (if used.isNil or used.kind != JInt: "unknown"
+        else: formatBinaryBytes(uint64(used.getBiggestInt)))
+    let cpu = lease{"cpu_millis"}
+    if not cpu.isNil and cpu.kind == JInt:
+      line.add(", " & fixed(float64(cpu.getBiggestInt) / 1000.0, 1) &
+        " s of CPU in the last " &
+        durationText(lease{"cpu_window_millis"}.getBiggestInt))
+    let age = lease{"age_millis"}
+    line.add((if age.isNil or age.kind != JInt:
+      ", started before this service did, "
+    else: ", started " & durationText(age.getBiggestInt) & " ago, ") &
+      (if lease{"other_owner"}.getBool: "another owner's"
+        else: printable(lease{"label"}.getStr)))
+    result.add(line)
+  if not use{"cpu_measured"}.getBool:
+    result.add("  The CPU time is off (runquotad --measurement " &
+      "lease-cpu=on), so no lease can be called idle or working.")
+  if "frozen" in words or "stopped" in words:
+    result.add("  frozen, stopped: it may hold its lease on purpose. Ask its " &
+      "owner before you continue or end it.")
+  if "idle" in words:
+    result.add("  idle: almost no CPU time. It may still wait for a GPU, the " &
+      "network or a server. Ask its owner before you end it.")
+  if "unknown" in words:
+    result.add("  unknown: a figure is missing, or work of it may run where " &
+      "this report does not look.")
+  if "not_visible" in words:
+    result.add("  not visible: small and without CPU time. It may only wait " &
+      "for work done elsewhere, such as a systemd unit.")
 
 proc renderPressureText*(answer: string): string =
   ## The answer as text: the host, then each group and open session that
@@ -92,6 +148,8 @@ proc renderPressureText*(answer: string): string =
             leaseWaits{"wait_total_millis"}.getBiggestInt) / 1000.0, 1) &
           " s in all, longest " & fixed(float64(
             leaseWaits{"wait_max_millis"}.getBiggestInt) / 1000.0, 1) & " s")
+  if root.hasKey("lease_use"):
+    lines.add(leaseUseLines(root["lease_use"]))
   if root{"reports_refused"}.getBiggestInt > 0:
     lines.add("reports refused: " & $root{"reports_refused"}.getBiggestInt)
   lines.join("\n")

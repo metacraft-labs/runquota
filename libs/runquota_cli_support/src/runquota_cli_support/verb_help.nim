@@ -369,10 +369,12 @@ const
     "    each group, session and class 'TITLE: N reports over S s (P% of\n" &
     "    reported wall time)', its 'some' and 'full' lines (avg10, avg60,\n" &
     "    avg300, total) and 'waits of 1 s or more: KIND COUNT (S s, N\n" &
-    "    long)', then 'reports refused: N'. --json: long_wait_millis,\n" &
-    "    host, groups[], sessions[], classes[], reports_refused; each\n" &
-    "    scope has reports, wall_micros, queue_only_reports, some, full\n" &
-    "    and waits\n"),
+    "    long)', then (Linux, without --group) one line per running lease\n" &
+    "    with what it holds and uses, the largest unused memory first,\n" &
+    "    then 'reports refused: N'. --json: long_wait_millis, host,\n" &
+    "    groups[], sessions[], classes[], lease_use, reports_refused;\n" &
+    "    each scope has reports, wall_micros, queue_only_reports, some,\n" &
+    "    full and waits; lease_use has cpu_measured and leases[]\n"),
     VerbHelp(verb: "pressure", subVerb: "report",
       synopsis:
     "  runquota pressure report [--class CLASS]\n" &

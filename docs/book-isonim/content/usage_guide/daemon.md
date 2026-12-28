@@ -1109,6 +1109,11 @@ the connection that registered its session; a refused report is counted.
 `runquota pressure` prints the figures and `runquota pressure --json`
 serves them (see [the CLI](/usage_guide/cli#build-wait-pressure)).
 
+With the `lease-cpu` measurement on (`--measurement lease-cpu=on`; Linux, off
+by default) the daemon also reads each running lease's CPU time once a minute,
+so that `runquota pressure` can say which leases hold memory without working.
+No grant depends on it.
+
 The export is the `metrics-export` measurement and is off unless a file is
 named. `runquota status --json` carries the same figures as `capacity`,
 whether or not a file is written (see

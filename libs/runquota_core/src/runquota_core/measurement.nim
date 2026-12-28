@@ -87,6 +87,10 @@ type
       ## admission gate (Linux PSI `full` avg10 of `/proc/pressure/memory`).
       ## Off, the signal is never read and the gate holds nothing. Linux
       ## only: on any other OS the daemon refuses it.
+    measureLeaseCpu = "lease-cpu"
+      ## Daemon: the CPU time of each running lease's tree, read once a
+      ## minute and kept for ten, for `runquota pressure` (Linux; inert
+      ## elsewhere). No admission decision reads it.
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -172,6 +176,11 @@ const
     # with it on: one file read per admission pass that has a new top-level
     # request to judge, at most every 500 ms.
     measureMemoryPressure: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED (Linux), AND OFF BY DEFAULT until the overhead gate passes
+    # with it on: one small file per lease and minute, or one walk of its
+    # process tree where it has no cgroup of its own.
+    measureLeaseCpu: MeasurementInfo(side: measuredByDaemon,
       implemented: true, defaultOn: false),
   ]
 

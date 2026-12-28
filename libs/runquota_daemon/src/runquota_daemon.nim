@@ -22,6 +22,7 @@ import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
 import runquota_daemon/log_budget
+import runquota_daemon/lease_use
 import runquota_daemon/inside_lease
 import runquota_daemon/parent_watch
 import runquota_daemon/socket_activation
@@ -170,6 +171,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     ioPressureFile: DefaultIoPressureFile,
     ioPressureOn: measureIoPressure in defaultMeasurements(),
     memoryPressureOn: measureMemoryPressure in defaultMeasurements(),
+    leaseCpuOn: measureLeaseCpu in defaultMeasurements(),
     memoryPsiFile: DefaultMemoryPressureFile,
     memoryPressureHighPct: DefaultMemoryPressureHighPct,
     memoryPressureLowPct: DefaultMemoryPressureLowPct,
@@ -212,6 +214,8 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureIoPressure)
   if config.memoryPressureOn:
     result.incl(measureMemoryPressure)
+  if config.leaseCpuOn:
+    result.incl(measureLeaseCpu)
   # Reported on only where it does something: a `[fleet]` table and capture.
   if config.fleetShipOn and config.fleetConfigured and
       measureCapture in result:
@@ -278,6 +282,7 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
   config.captureOn = measureCapture in measurements
   config.ioPressureOn = measureIoPressure in measurements
   config.memoryPressureOn = memoryPressureOn
+  config.leaseCpuOn = measureLeaseCpu in measurements
   if measureFleetShip in namedOn:
     config.fleetShipOn = true
   if measureFleetShip in namedOff:
@@ -4353,13 +4358,123 @@ proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
     ambient.atUnixMillis)
   result.ambient = ambient
 
+proc namesLeases(msg: QueryPressureMessage): bool =
+  ## Whether the answer carries `lease_use`: the whole one alone. One for a
+  ## group or a class stays what it was.
+  msg.scope == psAll and msg.groupName.len == 0
+
+proc leaseUseSources(daemon: RunQuotaDaemon): seq[LeaseUseSource] =
+  ## The running top-level host leases, and where each is read. A lease of a
+  ## client in another pid namespace is listed without a process: the one the
+  ## daemon watches for it is not the command (`watchedChildProcessId`).
+  var nestedNow: HashSet[uint64]
+  for lease in daemon.leases.values:
+    if lease.state.isResourceActive and lease.parentLeaseId != 0'u64:
+      nestedNow.incl(lease.parentLeaseId)
+  for id, lease in daemon.leases.pairs:
+    if lease.state.isResourceActive and lease.parentLeaseId == 0'u64 and
+        lease.resources.resolvedMachineId() == DefaultMachineId:
+      result.add(LeaseUseSource(leaseId: id, grantSeq: lease.grantSeq,
+        childPid:
+        if lease.foreignPidNamespace: 0'u64 else: lease.childProcessId,
+        childStartStamp: lease.childStartStamp,
+        witnessPath: lease.witness.path, witnessInode: lease.witness.inode,
+        nestedNow: id in nestedNow, nestedAtMillis: lease.nestedAtMillis))
+
+proc readLeaseUse(shared: var RunQuotaDaemon; lock, readers: var Lock) =
+  ## What the leases use now, unless that was read a moment ago. THE FILES ARE
+  ## READ WITHOUT THE DAEMON'S LOCK, because large process trees must not hold
+  ## up admission. `readers` lets one connection read at a time; the others
+  ## then find its reading.
+  when defined(linux):
+    withLock readers:
+      let now = max(1'i64, monoMillis())
+      var sources: seq[LeaseUseSource]
+      var windows: Table[uint64, LeaseCpuWindow]
+      var procRoot, cgroupFs = ""
+      var cpuOn = false
+      withLock lock:
+        if shared.leaseUseRead.atMillis > 0 and
+            now - shared.leaseUseRead.atMillis < LeaseUseKeptMillis:
+          return
+        sources = shared.leaseUseSources()
+        windows = shared.leaseCpuWindows
+        procRoot = shared.memoryProcRoot
+        cgroupFs = shared.memoryCgroupFs
+        cpuOn = shared.config.leaseCpuOn
+      var answer: LeaseUseAnswer
+      for source in sources:
+        let window = windows.getOrDefault(source.leaseId)
+        answer.uses.add((source, source.look(procRoot, cgroupFs).useOf(
+          if window.source.sameTree(source): window.readings else: @[], cpuOn,
+          monoMillis())))
+      # When it ENDED: a reading that took longer than it is kept would
+      # otherwise be repeated by every connection that waits for it.
+      answer.atMillis = max(1'i64, monoMillis())
+      withLock lock:
+        shared.leaseUseRead = answer
+
+proc leaseUseJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## `lease_use` of `runquota pressure`: the largest unused memory first.
+  ## Another owner's lease is shown by its id and figures only.
+  when not defined(linux):
+    return "null"
+  else:
+    type Row = tuple[unused: uint64; id: uint64; json: string]
+    var rows: seq[Row]
+    let now = monoMillis()
+    for (source, use) in daemon.leaseUseRead.uses:
+      let id = source.leaseId
+      if id notin daemon.leases or daemon.leases[id].grantSeq !=
+          source.grantSeq:
+        continue
+      let lease = daemon.leases[id]
+      let reserved = lease.resources.memory.value
+      let used = use.usedBytes.get(reserved)
+      var json = "{\"lease_id\":" & $id
+      if viewer.sees(ownerIdOf(lease.peer)):
+        json.add(",\"label\":" & jsonEscape(lease.label) &
+          ",\"stats_key\":" & jsonEscape(lease.commandStatsId) &
+          ",\"session_group\":" &
+          (if lease.groupKey.len > 0 and
+              daemon.sessionGroups.hasKey(lease.groupKey):
+            jsonEscape(daemon.sessionGroups[lease.groupKey].name)
+          else: "null"))
+      else:
+        json.add(",\"other_owner\":true")
+      # A lease of an earlier daemon run is older than this one knows.
+      json.add(",\"age_millis\":" & (if lease.recharged: "null"
+        else: $max(0'i64, now - lease.grantedAtMillis)) &
+        ",\"reserved_bytes\":" & $reserved & ",\"used_bytes\":" &
+        (if use.usedBytes.isSome: $use.usedBytes.get() else: "null") &
+        (if use.cpu.kind == cuKnown:
+          ",\"cpu_millis\":" & $use.cpu.cpuMillis &
+          ",\"cpu_window_millis\":" & $use.cpu.windowMillis &
+          ",\"cpu_whole\":" & $use.cpu.whole
+        else: ",\"cpu_millis\":null,\"cpu_window_millis\":null," &
+          "\"cpu_whole\":null") &
+        ",\"state\":" & jsonEscape($use.word) & "}")
+      let unused = if reserved > used: reserved - used else: 0'u64
+      rows.add((unused, id, json))
+    rows.sort(proc (a, b: Row): int =
+      result = cmp(b.unused, a.unused)
+      if result == 0: result = cmp(a.id, b.id))
+    result = "{\"cpu_measured\":" & $daemon.config.leaseCpuOn &
+      ",\"leases\":["
+    for i, row in rows:
+      if i > 0: result.add(",")
+      result.add(row.json)
+    result.add("]}")
+
 proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
-                  groupName: string; viewer: Viewer): string =
+                  groupName: string; viewer: Viewer;
+                  leaseUse = false): string =
   ## The `QueryPressure` answer, and the `pressure` member of `status
   ## --json`: the host, the groups that have reported (optionally only those
   ## named `groupName`), the open sessions that have reported, and the
   ## classes (none exist yet). `groupName` limits both the groups and the
   ## sessions to those of a group so named. Averages are decayed to now.
+  ## `leaseUse` adds what the leases use, as `readLeaseUse` last read it.
   let snap = capacitySnapshot(daemon.capacityCopy())
   let now = snap.nowMillis
   result = "{\"long_wait_millis\":" & $daemon.config.pressureLongWaitMillis &
@@ -4445,6 +4560,8 @@ proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
           ",\"wait_max_millis\":" & $figures.waitMaxMillis & "}," &
         pressureFiguresJson(figures.pressure, now) & "}")
     result.add("]")
+  if leaseUse:
+    result.add(",\"lease_use\":" & daemon.leaseUseJson(viewer))
   result.add("}")
 
 proc metricsTextfileJson(config: DaemonConfig): string =
@@ -8563,6 +8680,8 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
 proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
   var lease = daemon.leases[id]
   lease.grantedAtMillis = monoMillis()
+  if lease.parentLeaseId != 0'u64 and lease.parentLeaseId in daemon.leases:
+    daemon.leases[lease.parentLeaseId].nestedAtMillis = lease.grantedAtMillis
   # THE GRANTED WIDTH, for every grant. A host lease granted from free
   # capacity or into reclaimed slack has it set by its grant already; a
   # sub-lease, or any other grant, is granted at the width it holds now.
@@ -12611,10 +12730,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid QueryPressure payload"))
       return
+    let leaseUse = msg.namesLeases()
     connection.sendResponse(rqPressureAnswer, frame.header.requestId,
       encodePressureAnswer(PressureAnswerMessage(
         json: daemon.pressureJson(msg.scope, msg.groupName,
-          viewerOf(context.peer, daemonOwnerId())))))
+          viewerOf(context.peer, daemonOwnerId()), leaseUse))))
   of rqPressureAnswer:
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "PressureAnswer is the daemon's answer, not a request"))
@@ -12998,6 +13118,9 @@ type
   SharedDaemon = object
     lock: Lock
     daemon: RunQuotaDaemon
+    leaseUseLock: Lock
+      ## One reading of what the leases use at a time (`readLeaseUse`). Taken
+      ## before `lock`, never inside it.
     fleetLock: Lock
       ## Serializes what the fleet does to the store OUTSIDE `lock`: the
       ## journal plans applied, and `ExportSince` (which sweeps the spool's
@@ -13314,6 +13437,70 @@ proc metricsWriterMain() {.thread, gcsafe.} =
         nextAt = monoMillis() + int64(interval)
     sleep(int(max(1'i64, min(int64(MetricsStopPollMillis),
       nextAt - monoMillis()))))
+
+when defined(linux):
+  var
+    leaseCpuThread: Thread[void]
+    leaseCpuStop: Atomic[bool]
+    leaseCpuActive = false
+      ## Set and read by the thread that starts and stops the daemon only.
+
+  proc readLeaseCpu*(shared: var RunQuotaDaemon; lock: var Lock) =
+    ## One reading of every running lease's CPU time. THE FILES ARE READ
+    ## WITHOUT THE LOCK: a large process tree must not hold up admission.
+    var sources: seq[LeaseUseSource]
+    var procRoot, cgroupFs = ""
+    withLock lock:
+      sources = shared.leaseUseSources()
+      procRoot = shared.memoryProcRoot
+      cgroupFs = shared.memoryCgroupFs
+    var totals: seq[(LeaseUseSource, CpuReading)]
+    for source in sources:
+      if leaseCpuStop.load():
+        return
+      let look = source.look(procRoot, cgroupFs)
+      if look.cpuMicros.isSome:
+        totals.add((source, CpuReading(atMillis: monoMillis(),
+          cpuMicros: look.cpuMicros.get(), whole: look.whole)))
+    withLock lock:
+      var kept = initTable[uint64, LeaseCpuWindow]()
+      for (source, reading) in totals:
+        var window = shared.leaseCpuWindows.getOrDefault(source.leaseId)
+        if not window.source.sameTree(source):
+          window = LeaseCpuWindow(source: source)
+        window.readings.note(reading)
+        kept[source.leaseId] = window
+      # Leases that ended, or could not be read, start again.
+      shared.leaseCpuWindows = kept
+
+  proc leaseCpuMain() {.thread, gcsafe.} =
+    ## A failure here must not end the host's lease authority, as for the
+    ## metrics writer.
+    var nextAt = monoMillis()
+    while not leaseCpuStop.load():
+      if monoMillis() >= nextAt:
+        {.cast(gcsafe).}:
+          try:
+            readLeaseCpu(sharedDaemon.daemon, sharedDaemon.lock)
+          except CatchableError:
+            discard
+        nextAt = monoMillis() + LeaseCpuCadenceMillis
+      sleep(MetricsStopPollMillis)
+
+proc startLeaseCpuReader(config: DaemonConfig) =
+  when defined(linux):
+    if config.leaseCpuOn and not leaseCpuActive:
+      leaseCpuStop.store(false)
+      leaseCpuActive = true
+      createThread(leaseCpuThread, leaseCpuMain)
+
+proc stopLeaseCpuReader() =
+  ## Before the daemon's lock is taken for good: the reader takes it.
+  when defined(linux):
+    if leaseCpuActive:
+      leaseCpuStop.store(true)
+      joinThread(leaseCpuThread)
+      leaseCpuActive = false
 
 proc startMetricsWriter(config: DaemonConfig) =
   if config.metricsTextfilePath.len == 0:
@@ -14622,6 +14809,15 @@ proc walkBeforeTheLock(context: var ConnectionContext; kind: RqspMessageKind;
     context.insideAnswer = answerInsideOffLock(context.peer,
       context.peerStartStamp, context.foreignPidNamespace, read)
 
+proc prepareLeaseUse(frame: RqspFrame) =
+  ## OUTSIDE THE LOCK: what a pressure answer says of the leases is read from
+  ## their process trees. A payload that does not decode is `handleRequest`'s
+  ## to refuse.
+  var msg: QueryPressureMessage
+  if decodeQueryPressure(frame.payload, msg) and msg.namesLeases():
+    readLeaseUse(sharedDaemon.daemon, sharedDaemon.lock,
+      sharedDaemon.leaseUseLock)
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -14723,6 +14919,8 @@ proc handleSharedConnection(accepted: AcceptedConnection;
         # OUTSIDE THE LOCK: whether a host-lease request comes from inside
         # a running lease's own tree reads one /proc entry per ancestor.
         context.walkBeforeTheLock(frame.header.messageKind)
+        if frame.header.messageKind == rqQueryPressure:
+          prepareLeaseUse(frame)
         if frame.header.messageKind in {rqExportSince, rqAckExport,
                                         rqBackfillJournal}:
           # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
@@ -15693,6 +15891,7 @@ proc serve*(config: DaemonConfig): int =
     defer: releaseHeldTerm()
   initLock(sharedDaemon.lock)
   initLock(sharedDaemon.fleetLock)
+  initLock(sharedDaemon.leaseUseLock)
   initLock(sharedDaemon.growthLock)
   initConnectionQueue()
   # THE STORE IS NOT OPENED HERE. See `captureOpenerMain`.
@@ -15732,6 +15931,7 @@ proc serve*(config: DaemonConfig): int =
     stopObservationWriter()
     deinitLock(sharedDaemon.lock)
     deinitLock(sharedDaemon.fleetLock)
+    deinitLock(sharedDaemon.leaseUseLock)
     deinitLock(sharedDaemon.growthLock)
     deinitConnectionQueue()
     when defined(posix):
@@ -15752,6 +15952,7 @@ proc serve*(config: DaemonConfig): int =
   # The capacity text file, when one is named. It reads the daemon under
   # its lock and nothing else, so it can start once the daemon is serving.
   startMetricsWriter(config)
+  startLeaseCpuReader(config)
   # THE DEGRADATION IS SAID OUT LOUD, and it is appended to the listening
   # line rather than printed on one of its own: the startup output is a
   # FIXED number of lines that readers consume by count, and a fourth line
@@ -16115,6 +16316,7 @@ proc serve*(config: DaemonConfig): int =
     # is left in place, like the published table: node-exporter's
     # `node_textfile_mtime_seconds` tells a reader how old it is.
     stopMetricsWriter()
+    stopLeaseCpuReader()
     acquire(sharedDaemon.lock)
     try:
       sharedDaemon.daemon.state = dsStopping
@@ -16164,6 +16366,7 @@ proc serve*(config: DaemonConfig): int =
         stopClassSockets()
       deinitLock(sharedDaemon.lock)
       deinitLock(sharedDaemon.fleetLock)
+      deinitLock(sharedDaemon.leaseUseLock)
       deinitLock(sharedDaemon.growthLock)
       deinitConnectionQueue()
       # THE LIFETIME LOCK GOES LAST: until here this process still holds the

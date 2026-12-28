@@ -192,7 +192,40 @@ proc childrenByParent(procRoot: string): Table[uint64, seq[uint64]] =
   except OSError:
     discard
 
-proc isWithin(cgroupPath, dir: string): bool =
+iterator linuxTree*(procRoot: string; rootPid: uint64):
+    tuple[pid: uint64; status: string] =
+  ## `rootPid` and its descendants that can be read, each once, with its
+  ## `status` file.
+  var visited = initHashSet[uint64]()
+  var queue = if rootPid == 0'u64: @[] else: @[rootPid]
+  var byParent: Table[uint64, seq[uint64]]
+  var scanned = false
+  var head = 0
+  while head < queue.len and visited.len < MaxTreeProcesses:
+    let pid = queue[head]
+    inc head
+    if pid in visited:
+      continue
+    visited.incl(pid)
+    let status = readSmallFile(procRoot / $pid / "status")
+    if status.len == 0:
+      continue
+    yield (pid, status)
+    var found = false
+    let children = childrenOf(procRoot, pid, found)
+    if found:
+      queue.add(children)
+    else:
+      if not scanned:
+        byParent = childrenByParent(procRoot)
+        scanned = true
+      queue.add(byParent.getOrDefault(pid, @[]))
+
+proc residentBytes*(status: string): uint64 =
+  ## `VmRSS` of a `status` file, 0 when it has none.
+  parseKibField(status, "VmRSS").bytes
+
+proc isWithin*(cgroupPath, dir: string): bool =
   ## Whether `cgroupPath` is `dir` or below it, where its memory is charged
   ## to `dir` as well.
   cgroupPath == dir or cgroupPath.startsWith(dir & "/")
@@ -206,36 +239,13 @@ proc linuxTreeRss*(procRoot: string; rootPid: uint64;
   ## With `outside`, a cgroup's path, only of the processes that are not in
   ## that cgroup. One whose cgroup cannot be read has just exited, and is
   ## left out.
-  if rootPid == 0'u64:
-    return 0'u64
-  var visited = initHashSet[uint64]()
-  var queue = @[rootPid]
-  var byParent: Table[uint64, seq[uint64]]
-  var scanned = false
-  var head = 0
-  while head < queue.len and visited.len < MaxTreeProcesses:
-    let pid = queue[head]
-    inc head
-    if pid in visited:
+  for pid, status in linuxTree(procRoot, rootPid):
+    let rss = residentBytes(status)
+    if rss == 0'u64:
       continue
-    visited.incl(pid)
-    let status = readSmallFile(procRoot / $pid / "status")
-    if status.len == 0:
-      continue
-    let rss = parseKibField(status, "VmRSS")
-    if rss.ok and rss.bytes > 0'u64:
-      let path = if outside.len > 0: cgroupPathOf(procRoot, pid) else: ""
-      if outside.len == 0 or (path.len > 0 and not path.isWithin(outside)):
-        result = saturatingAdd(result, rss.bytes)
-    var found = false
-    let children = childrenOf(procRoot, pid, found)
-    if found:
-      queue.add(children)
-    else:
-      if not scanned:
-        byParent = childrenByParent(procRoot)
-        scanned = true
-      queue.add(byParent.getOrDefault(pid, @[]))
+    let path = if outside.len > 0: cgroupPathOf(procRoot, pid) else: ""
+    if outside.len == 0 or (path.len > 0 and not path.isWithin(outside)):
+      result = saturatingAdd(result, rss)
 
 proc readMemoryCurrent*(cgroupFs, cgroupPath: string): TreeUse =
   ## `memory.current` of a cgroup v2 directory, in bytes.

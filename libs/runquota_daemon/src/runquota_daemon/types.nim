@@ -8,6 +8,7 @@ import runquota_persistence
 import runquota_persistence/crash_recovery
 import runquota_protocol
 import runquota_stats_table/publisher
+import ./lease_use
 import ./owners
 import ./untouched_memory
 import ./cpu_shape
@@ -390,6 +391,9 @@ type
     ioPressureOn*: bool
       ## Whether the `io-pressure` measurement is on. Off, the I/O signal
       ## is never read and the I/O gate holds nothing.
+    leaseCpuOn*: bool
+      ## `--measurement lease-cpu=on`: read each lease's CPU time once a
+      ## minute (`lease_use`).
     memoryPressureOn*: bool
       ## Whether the `memory-pressure` measurement is on (Linux only). Off,
       ## the memory PSI is never read and the memory-pressure gate holds
@@ -580,6 +584,9 @@ type
     grantSeq*: uint64
       ## The daemon's grant count when this lease was granted (1 for the
       ## first grant); 0 while queued. Orders grants for the set-aside.
+    nestedAtMillis*: int64
+      ## When a nested lease was last granted under this one (monotonic
+      ## milliseconds); 0: never. For the report on what leases use only.
     starvedRecorded*: bool
     starvedGrantSeq*: uint64
       ## A queued memory-heavy request: whether it has been seen starved,
@@ -1344,6 +1351,11 @@ type
       ## when (monotonic milliseconds); reported by status. 0: none yet.
     lastMemorySampleUnixMillis*: int64
       ## The same moment in Unix time, for the metrics' timestamp.
+    leaseCpuWindows*: Table[uint64, LeaseCpuWindow]
+      ## By lease id: the CPU readings of the running leases (`lease-cpu`).
+    leaseUseRead*: LeaseUseAnswer
+      ## The last reading of what the leases use, kept for
+      ## `LeaseUseKeptMillis` so that repeated questions walk no tree.
     memoryProcRoot*: string
       ## Where the Linux sampler reads `meminfo` and `arcstats`:
       ## `host_memory.memoryProcRoot` of the daemon's environment, fixed at start.

@@ -1151,6 +1151,41 @@ wait, `class-queue <started-unix-millis> <length-millis>`, and answers
 cannot read). The daemon trusts no wait longer than the reporting session
 has existed, which is why it is one long-lived session and not one per job.
 
+**Who holds memory without using it.** Without `--group`, on Linux, the answer
+ends with one line per running lease, the largest unused memory first: what
+it holds, what it uses now, its CPU time in the last ten minutes at most, its
+age, and one word. `--json` carries the same as `lease_use`; a figure that
+could not be read is `null`. The report ends no lease, and no grant depends on
+it. The words, of which the first that holds is printed:
+
+| Word | Means |
+|---|---|
+| `frozen` | The lease's cgroup is frozen. |
+| `stopped` | Every process of it is stopped (SIGSTOP, Ctrl-Z). |
+| `unknown` | A figure could not be read or is off, or it used almost no CPU time while work of it may run where the report does not look. |
+| `not visible` | Under 128 MiB (without page cache) and under 1 % of one CPU for at least a minute. It may only wait for work done elsewhere, such as a systemd unit. |
+| `idle` | More memory than that, and under 1 % of one CPU for at least five minutes, with all its processes in the cgroup of its lease. |
+| `new` | Read for too short a time to say. |
+| `working` | Anything else. |
+
+**Ask the owner before you continue or end any of them.** A frozen or stopped
+command may hold its lease on purpose. An idle one may wait for a GPU, the
+network or a server.
+
+`idle` is only said of a lease that has a cgroup of its own. Work can leave a
+process tree or a cgroup, for example through a nested lease, a daemon or
+`systemd-run --scope`. Where that is seen, the lease is `unknown`, or `working`
+when the rest of it works, and `cpu_whole` is `false`. It is looked for once a
+minute, so work that a systemd unit did in between can be missed.
+
+The CPU time is the `lease-cpu` measurement, off by default: start the daemon
+with `--measurement lease-cpu=on`. Without it the report still shows the
+memory and the age. The age of a lease from before a daemon restart is not
+known. A lease with a cgroup of its own is read there, any other
+through its command's process tree. A lease of a client in a container that
+has its own process ids is `unknown` unless it has such a cgroup. Of another
+user's lease only its id and figures are shown.
+
 ## `runquota vm hold`
 
 ```text
