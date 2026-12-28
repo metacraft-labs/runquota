@@ -893,7 +893,10 @@ almost no room would be killed at once. It is granted only once that much is
 free: 1 GiB (a sixteenth of the budget on a machine under 16 GiB), or the
 largest peak recorded for the command, a killed run's included.
 `--expect-mem` replaces both: your figure decides alone. The queue reason
-says `waiting for memory room` and names the figure. The wait for a recorded
+says `waiting for memory room`, names the figure, and names that way out in
+the waiting command's words: `runquota run --expect-mem SIZE`, `runquota
+jobserver --expect-mem SIZE`, or, for another launcher, to state the
+expected peak with the request. A run that stated one is not told to. The wait for a recorded
 peak ends: it is never more than the budget less what is reserved for other
 classes, and after two `admission.max-wait` (4 minutes by default) the run
 starts with the room there is, from that 1 GiB up. That room is then its

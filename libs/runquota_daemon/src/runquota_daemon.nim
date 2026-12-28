@@ -7376,6 +7376,21 @@ proc creditCapRoomWait(daemon: var RunQuotaDaemon; id: uint64) =
     daemon.capRoomHeldBefore.excl(id)
     daemon.leases[id].capRoomWaitMillis += daemon.capRoomSinceLastPassMillis
 
+proc expectedPeakWayOut*(launcher: string): string =
+  ## How the caller of a waiting first run states its expected peak, in the
+  ## words of the launcher that asked (its session name), so the waiting
+  ## line names the flag of the command that is waiting. A launcher with no
+  ## such flag, or one RunQuota does not know, is told what to state and
+  ## where the flag exists.
+  case launcher
+  of "runquota run":
+    "declare its peak with runquota run --expect-mem SIZE"
+  of "runquota jobserver":
+    "declare its peak with runquota jobserver --expect-mem SIZE"
+  else:
+    "state its expected peak with the request (runquota run and " &
+      "runquota jobserver take --expect-mem SIZE)"
+
 proc noteCapRoomWait(daemon: var RunQuotaDaemon; id: uint64) =
   ## In this pass the room for its memory cap is all that keeps `id` from
   ## being granted: everything else would admit it. Its queue reason says
@@ -7393,9 +7408,20 @@ proc noteCapRoomWait(daemon: var RunQuotaDaemon; id: uint64) =
       "the floor for a first run"
     else: "what this command is recorded to have reached (runquota " &
       "estimates)"
+  # THE WAY OUT IS IN THE MESSAGE, not only in the detail: a client that
+  # prints one line shows the message. A request that stated its peak has
+  # used it already, and is not told to.
+  let launcher =
+    if daemon.sessions.hasKey(lease.sessionId.value):
+      daemon.sessions[lease.sessionId.value].name
+    else: ""
+  let wayOut =
+    if lease.expectedMemoryBytes > 0'u64: ""
+    else: expectedPeakWayOut(launcher)
   daemon.capRoomHeld[id] = diagnostic(diagDenied,
     "waiting for memory room: " & humanBytes(room) & " free for its " &
-    "memory cap, needs " & humanBytes(needed),
+    "memory cap, needs " & humanBytes(needed) &
+    (if wayOut.len > 0: "; " & wayOut else: ""),
     "no learned memory cap is recorded for " &
     (if lease.commandStatsId.len > 0: lease.commandStatsId
       else: "this command") &
@@ -7410,8 +7436,9 @@ proc noteCapRoomWait(daemon: var RunQuotaDaemon; id: uint64) =
         "with the room there is, from " &
         humanBytes(budgetCapRoomFloor(budget)) & " up. "
     else: "") &
-    "Declare its peak (runquota run --expect-mem) to be judged by your " &
-    "figure")
+    (if wayOut.len > 0:
+      "To be judged by your figure instead, " & wayOut & "."
+    else: "It is judged by the peak it stated."))
 
 proc growthExpectation(daemon: RunQuotaDaemon;
                        commandStatsId: string): GrowthExpectationMessage =

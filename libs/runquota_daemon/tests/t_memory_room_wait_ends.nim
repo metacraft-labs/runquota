@@ -281,5 +281,38 @@ suite "waiting for memory room ends":
     discard daemon.tryPromoteQueued()
     check daemon.granted(big)
 
+  test "the waiting message names the way out in the launcher's own words":
+    # The short message, not only the detail, says how to be judged by a
+    # stated peak, with the flag of the command that is waiting; a request
+    # that stated one is not told to. Mutation: the hint only in the detail
+    # fails the message checks; one fixed wording fails the launcher
+    # checks; a hint for a stated peak fails the last.
+    for (launcher, flag) in [
+        ("runquota run", "runquota run --expect-mem SIZE"),
+        ("runquota jobserver", "runquota jobserver --expect-mem SIZE"),
+        ("runquota acquire", "state its expected peak with the request"),
+        ("a build tool", "state its expected peak with the request")]:
+      checkpoint launcher
+      var daemon = testDaemon("wayout")
+      let s = daemon.session(1, launcher)
+      discard daemon.ask(s, "service", 31'u64 * GiB + 512'u64 * MiB)
+      let fresh = daemon.ask(s, "fresh", 64'u64 * MiB)
+      check not daemon.granted(fresh)
+      let why = daemon.capRoomHeld[fresh]
+      check why.message.startsWith("waiting for memory room: ")
+      check flag in why.message
+      check flag in why.detail
+    var daemon = testDaemon("stated")
+    let s = daemon.session(1, "runquota run")
+    discard daemon.ask(s, "service", 31'u64 * GiB + 512'u64 * MiB)
+    let stated = daemon.ask(s, "stated", 64'u64 * MiB)
+    daemon.leases[stated].expectedMemoryBytes = 2'u64 * GiB
+    daemon.pass(1)
+    check not daemon.granted(stated)
+    let why = daemon.capRoomHeld[stated]
+    check "--expect-mem" notin why.message
+    check "--expect-mem" notin why.detail
+    check "judged by the peak it stated" in why.detail
+
 for root in scratchRoots:
   removeDir(root)
