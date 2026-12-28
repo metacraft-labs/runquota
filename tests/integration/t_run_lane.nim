@@ -51,6 +51,16 @@
 ##   lane is granted first at the next admission pass. Control: without the
 ##   change, the `normal` lane goes first.
 ##
+## * `a_step_over_ssh_without_a_group_is_warned`: one line says that the step
+##   joins `interactive`. Control: with a group, or without
+##   `SSH_CONNECTION`, there is no such line.
+## * `a_service_unit_is_its_own_group`: a step started as a real systemd
+##   service, with no `RUNQUOTA_SESSION`, is in a group named after its unit
+##   and its command sees that name. Control: the same service with the
+##   variable set is in the group it names. Fails if the unit is not looked
+##   up, or not passed down. SKIPPED, with the reason, where this user cannot
+##   start a service.
+##
 ## The four levels serve as tiers, top first: `urgent`, `high`, `normal`,
 ## `low`.
 ##
@@ -72,6 +82,7 @@ when defined(posix):
 
   import runquota_client
   import runquota_core
+  import runquota_core/unit_group
   import daemon_binary
   import private_daemon_fixture
 
@@ -330,6 +341,74 @@ when defined(posix):
           ("lane-normal", @[(SessionPriorityEnvVar, "normal")]),
           ("lane-raised", @[(SessionPriorityEnvVar, "low")]))
         check order == @["lane-normal", "lane-raised"]
+
+    test "a_step_over_ssh_without_a_group_is_warned":
+      # A test run is often inside a service itself, whose group the step would
+      # take: there it is started in a scope, which leaves the service.
+      const Scope = "systemd-run --user --scope --quiet -- "
+      let prefix = if unitSessionGroup().len > 0: Scope else: ""
+      if prefix.len > 0 and execCmdEx(prefix & "true").exitCode != 0:
+        skipBecause("this test runs in a service and " &
+          "systemd-run --user --scope does not work here")
+      else:
+        var fixture = startFixture("rqlane7")
+        defer: stopFixture(fixture)
+        proc warned(extra: openArray[(string, string)]): bool =
+          let (output, code) = execCmdEx(prefix & quoteShell(cliPath()) &
+            " run -- true", env = fixture.stepEnv(extra),
+            workingDir = fixture.root)
+          checkpoint(output)
+          check code == 0
+          "names no session group" in output
+        const ssh = ("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22")
+        check warned([ssh])
+        check not warned([ssh, (SessionGroupEnvVar, "named")])
+        check not warned([("SSH_CONNECTION", "")])
+
+    test "a_service_unit_is_its_own_group":
+      proc serviceProblem(): string =
+        when defined(linux):
+          if findExe("systemd-run").len == 0: return "no systemd-run on PATH"
+          let (output, code) = execCmdEx(
+            "systemd-run --user --quiet --wait --collect -- true")
+          if code == 0: ""
+          else: "systemd-run --user does not work here (exit " & $code &
+            "): " & output.strip()
+        else:
+          "systemd services exist only on Linux"
+      let problem = serviceProblem()
+      if problem.len > 0:
+        skipBecause(problem)
+      else:
+        var fixture = startFixture("rqlane6")
+        defer: stopFixture(fixture)
+        for named in [false, true]:
+          let unit = "rq-unit-group-" & $getCurrentProcessId() & "-" & $named
+          let seen = fixture.root / unit
+          var args = @["--user", "--quiet", "--wait", "--collect",
+            "--unit=" & unit, "--setenv=PATH=" & getEnv("PATH")]
+          for key, value in fixture.env:
+            if key.startsWith("RUNQUOTA_"):
+              args.add("--setenv=" & key & "=" & value)
+          if named: args.add("--setenv=" & SessionGroupEnvVar & "=named")
+          # It applies to the unit's group as to any other.
+          args.add("--setenv=" & SessionPriorityEnvVar & "=high")
+          args.add(["--", cliPath(), "run", "--", "/bin/sh", "-c",
+            "echo \"$" & SessionGroupEnvVar & "\" > " & quoteShell(seen) &
+                "; " &
+            quoteShell(cliPath()) & " status --json >> " & quoteShell(seen)])
+          let (output, code) = execCmdEx(quoteShellCommand(@["systemd-run"] &
+            args))
+          checkpoint(output)
+          check code == 0
+          let want = if named: "named" else: unit & ".service"
+          let lines = readFile(seen).strip().splitLines()
+          check lines[0] == want
+          let status = parseJson(lines[^1])
+          let row = status.groupNamed(want)
+          check row != nil
+          if row != nil: check row["priority"].getStr() == "high"
+          check status.groupNamed(InteractiveSessionGroup) == nil
 
 else:
   platformUnavailable("t_run_lane", "Linux and macOS",

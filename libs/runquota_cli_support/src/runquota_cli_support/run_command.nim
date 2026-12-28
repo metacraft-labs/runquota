@@ -99,7 +99,7 @@
 ## priority and cache deadline follow the usual rules (the environment's,
 ## applied only by the session that creates the group). A step started as its
 ## own service unit inherits none of its agent's environment, and without a
-## lane it lands in the owner's `interactive` group. A name the group rule
+## lane it is in a group named after the unit. A name the group rule
 ## refuses is a bad argument, refused before anything starts.
 ##
 ## LABEL. `--label TEXT` names this one run -- a job id, a ticket -- on its
@@ -891,6 +891,12 @@ proc runRun*(args: seq[string];
   # bridge, the unleased fallback -- then runs the command with it.
   if options.lane.len > 0:
     putEnv(SessionGroupEnvVar, options.lane)
+  else:
+    # THE SERVICE UNIT'S GROUP IS PASSED DOWN LIKE A LANE: the command runs in
+    # a cgroup of its own, where the clients it starts could not find it.
+    let group = sessionGroupFromEnvironment()
+    if group.name.len > 0:
+      putEnv(SessionGroupEnvVar, group.name)
   let statsKey = runStatsKey(options, getCurrentDir())
   let adapterIndex = chooseAdapter(options)
   let adapters = registry()
@@ -947,6 +953,15 @@ proc runRun*(args: seq[string];
   if attestedNotice.len > 0 and (options.verbose or strictRequested()):
     sayNotice(attestedNotice)
 
+  # Only here, where the step asks the host for a lease of its own: under a
+  # parent lease or a bridge its group decides nothing. A terminal of the
+  # user's own is `interactive`'s and is not warned; a command over ssh
+  # carries nothing of who sent it.
+  if getEnv(SessionGroupEnvVar).len == 0 and getEnv(ClassEnvVar).len == 0 and
+      getEnv("SSH_CONNECTION").len > 0:
+    sayNotice("runquota run: warning: this step names no session group and " &
+      "runs over ssh, so it joins your interactive group; name its lane " &
+      "(--lane NAME) or set " & SessionGroupEnvVar)
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
   # THE EXPECTED PEAK goes only on a HOST lease, and only to a daemon that

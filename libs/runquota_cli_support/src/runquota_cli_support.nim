@@ -1066,8 +1066,7 @@ proc runPressureReport(args: seq[string]): int =
       $client.capabilities.protocolMinor & ") predates classes (needs " &
       $ClassesMinor & ")")
     return 1
-  var group = sessionGroupFromEnvironment()
-  group.className = className
+  let group = sessionGroupFromEnvironment(className)
   var session: RunQuotaSession
   try:
     session = client.registerSession("runquota-pressure-report", "0", group)

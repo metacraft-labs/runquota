@@ -1053,8 +1053,10 @@ else:
       check env["RUNQUOTA_ENDPOINT_SCOPE"] == "private"
       check env["RUNQUOTA_SESSION"] == "req-group"
       check env["RUNQUOTA_SESSION_PRIORITY"] == "high"
-      # No group: the requester's interactive group, never the daemon's.
-      check not holderEnv(Requester(uid: 1, gid: 1)).hasKey("RUNQUOTA_SESSION")
+      # No group: the requester's interactive group, never the daemon's, and
+      # said by name: without one the holder would take the daemon's unit.
+      check holderEnv(Requester(uid: 1, gid: 1))["RUNQUOTA_SESSION"] ==
+        "interactive"
       for key in ["GITHUB_TOKEN", "NIX_CONFIG", "RUNQUOTA_PARENT_LEASE",
                   "RUNQUOTA_SESSION", "RUNQUOTA_ENDPOINT_SCOPE"]:
         delEnv(key)

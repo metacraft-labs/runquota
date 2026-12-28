@@ -49,8 +49,15 @@ Every session belongs to a **session group**: everything started under one
 agent session, or one user's terminal. A launcher names the group by exporting
 `RUNQUOTA_SESSION` (an agent session's handle, `<host>:<window>`), and every
 RunQuota client below it sends that name when it registers its session. A
-client that names no group — including every client from before groups existed
-— joins its user's `interactive` group.
+client that names no group joins its user's `interactive` group, with one
+exception on Linux: in a systemd service (`systemd-run`, a timer) the group is
+the unit's name, such as `nightly-build.service`, because a service does not
+inherit the environment of whoever started it. `RUNQUOTA_SESSION_PRIORITY` and
+`RUNQUOTA_SESSION_CACHE_TTL`, if set there, apply to that group. Some desktops
+run their terminals inside a service: those terminals share its group, unless
+you set `RUNQUOTA_SESSION`. `runquota run` over ssh that
+finds no group says so in one line. A client from before groups existed is
+always in `interactive`.
 
 A group name, and the name a client registers its session under, must be
 valid UTF-8 with no control characters: the tools of the session's owner and

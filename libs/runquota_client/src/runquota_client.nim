@@ -11,6 +11,7 @@ import runquota_codec
 import runquota_core
 import runquota_core/measurement
 import runquota_core/byte_sizes
+import runquota_core/unit_group
 import runquota_ipc
 import runquota_protocol
 import runquota_ladder
@@ -1210,7 +1211,8 @@ const
   SessionGroupEnvVar* = "RUNQUOTA_SESSION"
     ## The session group this process's sessions join: the handle
     ## `<host>:<window>` of the agent session it runs under, exported
-    ## by the launcher. Unset or empty: the user's `interactive` group.
+    ## by the launcher. Unset or empty: the systemd service the process runs
+    ## in, else the user's `interactive` group.
   SessionPriorityEnvVar* = "RUNQUOTA_SESSION_PRIORITY"
     ## `urgent`, `high`, `normal` or `low`: the group's priority if this
     ## session is the one that creates it.
@@ -1338,9 +1340,11 @@ proc supportsClasses*(client: RunQuotaClient): bool =
   ## block of `RegisterSession`. An older daemon would refuse it.
   client.capabilities.protocolMinor >= ClassesMinor
 
-proc sessionGroupFromEnvironment*(): SessionGroupDeclaration =
+proc sessionGroupFromEnvironment*(className = ""): SessionGroupDeclaration =
   ## The group the launcher exported, read from `RUNQUOTA_SESSION`,
   ## `RUNQUOTA_SESSION_PRIORITY` and `RUNQUOTA_SESSION_CACHE_TTL`.
+  ## `className` is the class the caller was given, for one that takes it from
+  ## its command line; empty, `RUNQUOTA_CLASS` says it.
   ##
   ## A PRIORITY OR TTL THAT DOES NOT PARSE IS IGNORED, and the daemon's
   ## default applies. Every RunQuota client below a launcher reads these, and
@@ -1352,7 +1356,14 @@ proc sessionGroupFromEnvironment*(): SessionGroupDeclaration =
   result.name = getEnv(SessionGroupEnvVar)
   # THE CLASS IS READ WITH OR WITHOUT A GROUP: a session that names a class
   # and no group joins its owner's group named after the class.
-  result.className = getEnv(ClassEnvVar).strip()
+  result.className =
+    if className.len > 0: className else: getEnv(ClassEnvVar).strip()
+  # NO NAME, AND NO CLASS TO NAME THE GROUP: the service unit this process
+  # runs in, whose environment did not carry one (`unit_group`).
+  if result.name.len == 0 and result.className.len == 0:
+    let unit = unitSessionGroup()
+    if sessionGroupNameProblem(unit).len == 0:
+      result.name = unit
   if result.name.len == 0:
     return
   var priority: SessionPriority

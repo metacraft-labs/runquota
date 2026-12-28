@@ -3176,6 +3176,11 @@ proc holderEnv*(requester: Requester): StringTableRef =
       result[SessionPriorityEnvVar] = requester.priority
     if requester.cacheTtl.len > 0:
       result[SessionCacheTtlEnvVar] = requester.cacheTtl
+  else:
+    # NAMED, because a holder runs in the nix daemon's service unit: with no
+    # name it would join that service's group, together with every other
+    # requester's builds (`unit_group`).
+    result[SessionGroupEnvVar] = InteractiveSessionGroup
 
 when defined(posix):
   type

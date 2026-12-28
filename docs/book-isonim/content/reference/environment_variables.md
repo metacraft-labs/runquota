@@ -40,7 +40,7 @@ agent session's starter) exports them; see
 
 | Variable | Meaning |
 |---|---|
-| `RUNQUOTA_SESSION` | The session group to join, at most 128 bytes with no control characters (an invalid name is an error). Unset or empty: the user's `interactive` group. |
+| `RUNQUOTA_SESSION` | The session group to join, at most 128 bytes with no control characters (an invalid name is an error). Unset or empty: on Linux the systemd service the client runs in, else the user's `interactive` group. |
 | `RUNQUOTA_SESSION_PRIORITY` | `urgent`, `high`, `normal` or `low`: the group's priority if this session creates it. Any other value is ignored. |
 | `RUNQUOTA_SESSION_CACHE_TTL` | Whole seconds until the group's prompt cache expires: its cache deadline, if this session creates it. Any other value is ignored. |
 | `RUNQUOTA_CLASS` | The reservation class of the session's group (1 to 64 letters, digits, `_` and `-`; anything else is an error). The client connects on the class's own socket, `class-<class>.sock` beside the daemon's endpoint, whose permissions decide who may claim the class; a refusal there is an error naming the socket and the class, never a fallback to the shared socket. See [Running the daemon](/usage_guide/daemon). |

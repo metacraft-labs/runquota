@@ -356,7 +356,7 @@ runquota run --adapter list
 | `--project P` | `RUNQUOTA_PROJECT` | The project the run works for, recorded with it (see [resource profiles](#resource-profiles-and-sizing)). Given, it replaces the variable. |
 | `--entry-point E` | `RUNQUOTA_ENTRY_POINT` | The entry point the run is (`build`, `test`, a CI job name), recorded with it as `--project` is. |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
-| `--lane NAME` | none | Run the step in [session group](/getting_started/concepts#session-group) `NAME`, its lane, in place of a `RUNQUOTA_SESSION` it inherited, and give the command `RUNQUOTA_SESSION=NAME`, so the RunQuota clients it starts join the same lane. The group's priority is set as for any group: from `RUNQUOTA_SESSION_PRIORITY` when this step creates it, and with [`runquota session set NAME --priority`](#runquota-session-set) at any time. Use it for a step started as its own service unit (`systemd-run --user`), which inherits none of its launcher's environment and would otherwise land in your `interactive` group. A name that is not a valid group name (empty, over 128 bytes, or with control characters) exits 2 before the command starts. |
+| `--lane NAME` | none | Run the step in [session group](/getting_started/concepts#session-group) `NAME`, its lane, in place of a `RUNQUOTA_SESSION` it inherited, and give the command `RUNQUOTA_SESSION=NAME`, so the RunQuota clients it starts join the same lane. The group's priority is set as for any group: from `RUNQUOTA_SESSION_PRIORITY` when this step creates it, and with [`runquota session set NAME --priority`](#runquota-session-set) at any time. Use it for a step started as its own service unit (`systemd-run --user`), which inherits none of its launcher's environment and would otherwise be in a group named after the unit. A name that is not a valid group name (empty, over 128 bytes, or with control characters) exits 2 before the command starts. |
 | `--stop-grace SECONDS` | `RUNQUOTA_STOP_GRACE`, else 5 | **Linux:** how long the step may take to end once `run` is stopped (SIGTERM, or SIGHUP unless `run` was started under `nohup`; not Ctrl-C) or killed, before its cgroup is ended with everything still in it: 0 to 3600 seconds, whole or decimal. Only for a step in a cgroup of its own outside the caller's unit, with [placement](#priority-below-admission) on; elsewhere it has no effect: on other systems, inside another lease's tree, joined to a jobserver bridge, or with no daemon. A bad value exits 2; a `RUNQUOTA_STOP_GRACE` that is not one is reported, and 5 applies. |
 | `--label TEXT` | `run <program>` | Names this one run (a job id, a ticket) on its lease, where `runquota leases` shows it. It is **never part of the stats key**: runs with different labels and one `--stats-key` are recorded and learned as one command, so put a run's id here, not into the key. Letters, digits and `. _ : / @ -`, 1 to 80 bytes; anything else exits 2 before anything starts. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
@@ -366,7 +366,8 @@ runquota run --adapter list
 The command also gets two environment variables whatever the adapter:
 `RUNQUOTA_RUN_WIDTH` (the grant in slots, for scripts and tools no adapter
 covers) and `RUNQUOTA_RUN_STATS_KEY`. A `RUNQUOTA_SESSION` group exported by a
-launcher is joined, as for every other client.
+launcher is joined, as for every other client. In a systemd service without one,
+the group is the unit's name, and the command gets it as `RUNQUOTA_SESSION`.
 
 ### The learned width
 

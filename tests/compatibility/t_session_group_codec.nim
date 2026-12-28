@@ -20,6 +20,7 @@ import std/[os, strutils, unittest]
 import runquota_client
 import runquota_codec
 import runquota_core
+import runquota_core/unit_group
 import runquota_protocol
 
 proc oldRegisterSession(name, version: string): string =
@@ -90,7 +91,11 @@ suite "session group codec":
     for key in [SessionGroupEnvVar, SessionPriorityEnvVar,
         SessionCacheTtlEnvVar]:
       delEnv(key)
-    check sessionGroupFromEnvironment().name.len == 0
+    # No name: the service this test runs in, if it runs in one.
+    check sessionGroupFromEnvironment().name == unitSessionGroup()
+    # A class names the group, so then the service does not.
+    check sessionGroupFromEnvironment("ci").name.len == 0
+    check sessionGroupFromEnvironment("ci").className == "ci"
     putEnv(SessionGroupEnvVar, "host:7")
     putEnv(SessionPriorityEnvVar, "urgent")
     putEnv(SessionCacheTtlEnvVar, "300")
