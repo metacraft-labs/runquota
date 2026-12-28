@@ -10552,6 +10552,10 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
   ## with the file and line. The budget in force stays the last one that
   ## parsed -- the same "a half-read budget is worse than none" rule that
   ## stops the daemon at start, applied where stopping is not an option.
+  ## So does a file that `--host-config` named and that is missing
+  ## (`hostConfigNamed`, whatever the path): a rollback that removed it must
+  ## not put a running host on the built-in budget. Without `--host-config` a
+  ## missing file is the empty one, as at start.
   ##
   ## WHAT A NEW BUDGET DOES TO LEASES, which is the whole of the decision:
   ##
@@ -10574,7 +10578,8 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
   ## Flags still win: `budgetFlags` is re-applied over the file, and the
   ## answer names what they pin so an operator who edited a pinned key is
   ## told it had no effect.
-  let host = readHostConfig(daemon.config.hostConfigPath)
+  let host = readHostConfig(daemon.config.hostConfigPath,
+    named = daemon.config.hostConfigNamed)
   var next = daemon.config
   # Raises when the reservations do not fit the budget in force, which
   # `resolveBudget` takes from a `--machine local=...` flag where there is

@@ -25,6 +25,7 @@
 
 when defined(posix):
   import private_broker_owner
+  import named_host_file
   import std/[os, osproc, posix, strutils, unittest]
 
   from runquota_ipc import endpointDirectoryPermissions
@@ -317,7 +318,7 @@ elif defined(windows):
     result.pipe = uniquePipe()
     result.env = hostEnv(result.pipe)
     var args = @["--socket", result.pipe,
-      "--host-config", result.root / "host.toml",
+      "--host-config", namedHostFile(result.root / "host.toml"),
       "--host-identity-file", result.root / "host-id",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",

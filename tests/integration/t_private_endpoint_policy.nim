@@ -21,6 +21,7 @@ when defined(posix):
   import runquota_protocol
   import runquota_stats_table
   import daemon_binary
+  import named_host_file
   import daemon_endpoint
   import pinned_cpu_pressure
   from private_daemon_fixture import IsolationKeys, cli
@@ -83,7 +84,8 @@ when defined(posix):
     # Capture is turned on (it is off by default: it costs more than the
     # measurement budget allows), with all mutable files inside this fixture.
     startProcess(daemonPath(), env = env, args = @["--socket", socket,
-      "--host-config", root / "host.toml", "--estimate-db", root / "est.sqlite",
+      "--host-config", namedHostFile(root / "host.toml"),
+      "--estimate-db", root / "est.sqlite",
       "--observation-db", root / "obs.sqlite", "--measurement", "capture=on",
       "--host-identity-file", root / "host-id",
       "--ambient-sample-interval-millis", "0"] & pinnedCpuPressureArgs(root),

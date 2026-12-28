@@ -50,6 +50,7 @@ when defined(posix):
 
   import bounded_output
   import daemon_binary
+  import named_host_file
   import pinned_cpu_pressure
   import private_daemon_fixture
 
@@ -112,7 +113,7 @@ when defined(posix):
   proc daemonArguments(scene: RestartScene; extra: openArray[string]):
       seq[string] =
     result = @["--socket", scene.socket,
-      "--host-config", scene.root / "host.toml",
+      "--host-config", namedHostFile(scene.root / "host.toml"),
       "--host-identity-file", scene.root / "host-id",
       "--estimate-db", scene.root / "est.sqlite",
       "--no-write-stats",

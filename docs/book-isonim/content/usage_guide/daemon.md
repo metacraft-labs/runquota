@@ -135,8 +135,12 @@ defaults until an administrator puts the settings in
 every reload, and `runquota config show` say so while the earlier file is
 there.
 
-A missing file is not refused: it is the empty file, every key at its
-default.
+A missing file at the host's own path is not refused: it is the empty file,
+every key at its default. A file named with `runquotad --host-config PATH` must
+exist: if it is missing, the daemon exits **2** with that path, and
+`runquota config reload` is refused with that path and changes nothing, as for
+a file that does not parse. It counts as named whenever the flag is given,
+even with the host's own path. An empty file keeps every default.
 
 An amount of memory (`memory_bytes`, `floor_bytes` and a class's
 `memory-bytes`) is a number of bytes, or a [size](/usage_guide/cli#sizes) in
@@ -528,7 +532,8 @@ between digits, a string is plain double-quoted without escapes, an array
 fits on one line); and `#` comments. Anything else
 is refused with the file and line, and the daemon exits **2** without starting,
 because a budget file that was half-read would look configured when it is not.
-A missing file is not an error, and the daemon never creates the file or its
+A missing file at the host's own path is not an error; a missing file that
+`--host-config` names is (see above). The daemon never creates the file or its
 directory. The installers create the directory and seed a file whose keys are
 all commented out (see [provisioning](/getting_started/provisioning)).
 

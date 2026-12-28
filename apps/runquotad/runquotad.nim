@@ -193,11 +193,13 @@ when isMainModule:
     of "--host-config":
       # The host budget file, read at start and on every reload. The default
       # is the literal `hostConfigPath`; this names another for a test that
-      # must not read -- or reload -- the host's real one.
+      # must not read -- or reload -- the host's real one. A named file must
+      # exist (`hostConfigNamed`).
       if i + 1 >= args.len:
         echo usage
         quit 2
       config.hostConfigPath = args[i + 1]
+      config.hostConfigNamed = true
       i += 2
     of "--cpu-milli":
       if i + 1 >= args.len:
@@ -627,9 +629,12 @@ when isMainModule:
   # a flag still overrides it for one launch. Read after the flags
   # because one of them (`--host-config`) says where it is. A malformed file
   # stops the daemon: a budget that is silently half-read looks configured and
-  # is not. A missing file is the ordinary case and changes nothing.
+  # is not. Without `--host-config` a missing file is the ordinary case and
+  # changes nothing; a missing file that `--host-config` named (whatever the
+  # path) stops it too.
   try:
-    let host = readHostConfig(config.hostConfigPath)
+    let host = readHostConfig(config.hostConfigPath,
+      named = config.hostConfigNamed)
     config.resolveBudget(host)
     config.hostConfigSource = host.sourcePath
     config.hostConfigIgnored = host.ignoredReason

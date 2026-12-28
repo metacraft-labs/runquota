@@ -81,6 +81,7 @@ when defined(linux) or defined(macosx):
   import runquota_observation_store
   import runquota_protocol
   import daemon_binary
+  import named_host_file
   import private_daemon_fixture
   import pinned_cpu_pressure
 
@@ -171,7 +172,7 @@ when defined(linux) or defined(macosx):
 
   proc startDaemon(root, socket: string; extra: openArray[string]): Process =
     var args = @["--socket", socket,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--observation-db", root / "observations.sqlite3",
       # Capture is named explicitly (on by default; this

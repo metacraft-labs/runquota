@@ -40,6 +40,7 @@ when defined(linux):
 
   import runquota_observation_store
   import daemon_binary
+  import named_host_file
   import private_daemon_fixture
   import pinned_cpu_pressure
 
@@ -76,7 +77,7 @@ when defined(linux):
       let estimates = root / "est.sqlite"
       let daemon = startProcess(daemonPath(), env = env, args = @[
         "--socket", socket,
-        "--host-config", root / "host.toml",
+        "--host-config", namedHostFile(root / "host.toml"),
         "--host-identity-file", root / "host-id",
         "--observation-db", store,
         "--measurement", "capture=on",

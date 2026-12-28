@@ -36,6 +36,7 @@ when defined(linux) or defined(macosx):
   import runquota_core
   import runquota_protocol
   import daemon_binary
+  import named_host_file
   import pinned_cpu_pressure
   import private_daemon_fixture
 
@@ -49,7 +50,7 @@ when defined(linux) or defined(macosx):
 
   proc startDaemon(root, socket: string): Process =
     var args = @["--socket", socket,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--observation-db", root / "observations.sqlite3",
       "--estimate-db", root / "est.sqlite",

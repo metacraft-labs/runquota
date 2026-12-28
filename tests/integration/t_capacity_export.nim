@@ -52,6 +52,7 @@ when defined(linux) or defined(macosx):
   import runquota_core
   import runquota_protocol
   import daemon_binary
+  import named_host_file
   import private_daemon_fixture
   import pinned_cpu_pressure
 
@@ -61,7 +62,7 @@ when defined(linux) or defined(macosx):
     ## asked for: the ambient sampler, whose reading the file carries, runs
     ## only beside a store.
     var args = @["--socket", socket,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--estimate-db", root / "est.sqlite",
       "--cpu-milli", "16000",

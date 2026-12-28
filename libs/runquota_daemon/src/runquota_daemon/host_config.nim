@@ -1337,15 +1337,26 @@ proc earlierHostConfigNotice*(): string =
     earlierHostConfigPath.len > 0 and fileExists(earlierHostConfigPath))
 
 proc readHostConfig*(path = hostConfigPath;
-                     platform = currentHostConfigPlatform()): HostConfig =
+                     platform = currentHostConfigPlatform();
+                     named = false): HostConfig =
   ## The empty config when the file does not exist, and when an account
   ## other than an administrator could have changed it (then
   ## `ignoredReason` says so).
+  ##
+  ## `named`: `runquotad --host-config` named `path`. Then a missing file
+  ## raises `HostConfigError` like a file that does not parse: a file someone
+  ## named and that is not there (removed, or the wrong path) must not put
+  ## the host on the built-in budget without a word.
   # Judged and read through ONE open (`readTrustedHostFile`): what is read
   # is the file that passed, never a name changed after the check.
   let read = readTrustedHostFile(path,
     readerNamedIt = not isHostsOwnConfigPath(path))
   if read.absent:
+    if named:
+      raise newException(HostConfigError, path &
+        ": no runquota host configuration found at this path (missing, or " &
+        "in a folder this account cannot search), which --host-config " &
+        "names; a named file must exist (an empty file keeps every default)")
     result.pools = initOrderedTable[string, uint32]()
     return
   if read.error.len > 0:

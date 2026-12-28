@@ -36,6 +36,7 @@
 ## depend on the shared host's load.
 
 import private_broker_owner
+import named_host_file
 import std/[monotimes, os, osproc, streams, strutils, times, unittest]
 
 from runquota_ipc import Endpoint, endpointDirectoryPermissions,
@@ -78,7 +79,7 @@ proc hostStateDir(root: string): string =
 proc startDaemon(socketPath, stateDir: string): Process =
   result = startProcess(daemonPath(),
     args = @["--socket", socketPath,
-             "--host-config", stateDir / "runquotad.toml",
+             "--host-config", namedHostFile(stateDir / "runquotad.toml"),
              "--host-identity-file", stateDir / "host-id",
              "--ambient-sample-interval-millis", "0", "--no-write-stats",
              "--memory-bytes", $(8'u64 * 1024'u64 * MiB),

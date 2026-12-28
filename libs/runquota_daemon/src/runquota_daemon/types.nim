@@ -236,6 +236,11 @@ type
       ## `runquota_daemon/host_config` unless `runquotad --host-config PATH`
       ## named another (a test's private file). Empty: no file, and a reload
       ## re-applies the built-in defaults and the flags.
+    hostConfigNamed*: bool
+      ## `runquotad --host-config PATH` was given, whatever the path. A file
+      ## the flag names must exist: missing, the daemon does not start and a
+      ## reload changes nothing, as for a file that does not parse. Without
+      ## the flag a missing host file is the empty one.
     builtinMemoryBytes*: Bytes
     builtinCpuSlots*: MilliCpu
       ## The defaults the file is laid over -- 75% of physical memory and

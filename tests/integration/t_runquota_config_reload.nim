@@ -402,6 +402,9 @@ suite "runquota config and a running daemon":
     let socket = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
     putEnv("RUNQUOTA_SOCKET", socket)
+    # The daemon's own file, only the schema (a named file must exist); the
+    # verb then writes another one, which the daemon does not read.
+    writeFile(root / "daemon.toml", "schema = \"runquota.host-config.v1\"\n")
     var daemon = startDaemon(socket, root / "daemon.toml", state)
     defer: daemon.stop()
     let answer = runCli("config", "set", "machine.cpu_milli", "2000",
@@ -428,27 +431,34 @@ suite "runquota config and a running daemon":
     let file = root / "runquotad.toml"
     putEnv("RUNQUOTA_SOCKET", socket)
 
-    proc refusedAtStart(machine: string): string =
-      ## The output of a `runquotad --machine MACHINE` that must not start.
+    template refusedAtStart(machine: string): string =
+      ## The output of a `runquotad --machine MACHINE` that must not start. A
+      ## TEMPLATE, not a proc: a `check` inside a proc does not fail the test
+      ## that calls it, and this exit code is the whole point.
       let process = startProcess(daemonPath(), args = @["--socket", socket,
         "--host-config", file, "--host-identity-file", state / "host-id",
         "--ambient-sample-interval-millis", "0", "--no-write-stats",
         "--memory-pressure-source", "unavailable"] &
         pinnedCpuPressureArgs(state) & @["--machine", machine],
         options = {poStdErrToStdOut})
-      defer: process.close()
-      # A daemon that started does not exit by itself: the wait ends it
-      # (SIGKILL), and the exit code then is not 2.
-      let code = process.waitForExit(30_000)
-      result = process.outputStream.readAll()
+      var code = -1
+      var output = ""
+      try:
+        # A daemon that started does not exit by itself: the wait ends it
+        # (SIGKILL), and the exit code then is not 2.
+        code = process.waitForExit(30_000)
+        output = process.outputStream.readAll()
+      finally:
+        process.close()
       checkpoint "runquotad --machine " & machine & " -> " & $code & "\n" &
-        result
+        output
       check code == 2
+      output
 
     writeFile(file, "schema = \"runquota.host-config.v1\"\n" &
       "[machine]\ncpu_milli = 4000\n[reservation.ci]\ncpu-milli = 3000\n")
-    check "the class reservations hold 3000m CPU" in
-      refusedAtStart("local=1000," & $(4'u64 * GiB))
+    let flagTooSmall = refusedAtStart("local=1000," & $(4'u64 * GiB))
+    check "the class reservations hold 3000m CPU" in flagTooSmall
 
     writeFile(file, "schema = \"runquota.host-config.v1\"\n" &
       "[machine]\ncpu_milli = 4000\n[reservation.ci]\ncpu-milli = 6000\n")
@@ -456,8 +466,77 @@ suite "runquota config and a running daemon":
       var daemon = startDaemon(socket, file, state,
         ["--machine", "local=8000," & $(4'u64 * GiB)])
       defer: daemon.stop()
-    check "the class reservations hold 6000m CPU" in
-      refusedAtStart("x=1000,1024")
+    let otherMachine = refusedAtStart("x=1000,1024")
+    check "the class reservations hold 6000m CPU" in otherMachine
+
+  test "a named host file that is gone: the reload is refused and names it":
+    # A rollback that removes the file `--host-config` names must not put a
+    # running host on the built-in budget: the reload is refused like a file
+    # that does not parse, and the budget in force stays.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("named-gone")
+    defer: removeScratchRoot(root)
+    var endpointPolicyG: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicyG)
+    let socket = rendezvousDir(root, endpointPolicyG) / "d.sock"
+    let state = hostStateDir(root)
+    let file = root / "runquotad.toml"
+    writeFile(file, "schema = \"runquota.host-config.v1\"\n[machine]\n" &
+      "memory_bytes = 8589934592\n")
+    putEnv("RUNQUOTA_SOCKET", socket)
+    var daemon = startDaemon(socket, file, state)
+    defer: daemon.stop()
+    var client = connect(endpointForPath(socket))
+    defer: client.close()
+    var one = client.registerSession("one", "1")
+    var held = one.offerOne(1, "held", 6)
+    check held.lease.active and not held.queued
+
+    removeFile(file)
+    let gone = runCli("config", "reload")
+    check gone.code == 1
+    check "runquotad did not reload" in gone.output
+    check file & ": no runquota host configuration found at this path" in gone.output
+    check "which --host-config names" in gone.output
+    check "budget in force is unchanged" in gone.output
+    # Still the file's 8 GiB: the lease stays, and a 9 GiB request is refused
+    # as larger than the 8 GiB budget, not judged under the built-in one.
+    check client.daemonStatus().activeLeases == 1'u32
+    let over = one.offerOne(2, "over", 9)
+    check not over.lease.active
+    check over.diagnostic.message ==
+      "lease request exceeds machine memory budget: local " &
+      "(requested 9 GiB, budget 8 GiB)"
+    held.lease.release()
+    one.closeSession()
+
+  test "a named host file that is missing: runquotad exits 2 with its path":
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("named-missing")
+    defer: removeScratchRoot(root)
+    var endpointPolicyM: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicyM)
+    let socket = rendezvousDir(root, endpointPolicyM) / "d.sock"
+    let state = hostStateDir(root)
+    let file = root / "runquotad.toml"
+    check not fileExists(file)
+    let process = startProcess(daemonPath(), args = @["--socket", socket,
+      "--host-config", file, "--host-identity-file", state / "host-id",
+      "--ambient-sample-interval-millis", "0", "--no-write-stats",
+      "--memory-pressure-source", "unavailable"] & pinnedCpuPressureArgs(state),
+      options = {poStdErrToStdOut})
+    defer: process.close()
+    # A daemon that started does not exit by itself: the wait ends it
+    # (SIGKILL), and the exit code then is not 2.
+    let code = process.waitForExit(30_000)
+    let output = process.outputStream.readAll()
+    checkpoint "runquotad -> " & $code & "\n" & output
+    check code == 2
+    check file & ": no runquota host configuration found at this path" in output
+    check "which --host-config names" in output
+    check not endpointIsBound(socket)
 
   test "the verb never creates the host directory":
     let root = scratchRoot("unprovisioned")

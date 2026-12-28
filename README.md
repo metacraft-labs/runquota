@@ -58,8 +58,11 @@ Direct binary archives and release checksums are available on [GitHub Releases](
 RunQuota operates via a background coordinator daemon (`runquotad`) managing the machine's resource pools:
 
 ```bash
-runquotad --host-config /etc/runquota/runquota.toml
+runquotad
 ```
+
+It reads the host's budget file, `/etc/runquota/runquotad.toml`; no file there
+means the built-in defaults. A file named with `--host-config PATH` must exist.
 
 ### Acquiring a lease
 

@@ -19,6 +19,7 @@ when defined(windows):
 
   import bounded_tool_windows
   import daemon_binary
+  import named_host_file
   import pinned_cpu_pressure
   from runquota_core/child_process import readToEnd
 
@@ -98,7 +99,7 @@ when defined(windows):
     ## would read otherwise). A test about the gate passes its own
     ## `--cpu-pressure-file` in `extra`, which comes later and wins.
     result = @["--socket", pipe,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--no-write-stats",
       "--ambient-sample-interval-millis", "0",

@@ -32,6 +32,7 @@ when defined(windows):
   import bounded_tool_windows
   import windows_daemon_fixture
   import daemon_binary
+  import named_host_file
   import pinned_cpu_pressure
 
   const TestGroupPrefix = "rqm-pipe-group-test-"
@@ -460,7 +461,7 @@ when defined(windows):
           let daemonOut = root / "daemon-out.txt"
           let stopFlag = root / "daemon-stop.flag"
           var daemonArgs = @["--socket", pipe,
-            "--host-config", root / "host.toml",
+            "--host-config", namedHostFile(root / "host.toml"),
             "--host-identity-file", root / "host-id",
             "--no-write-stats", "--ambient-sample-interval-millis", "0",
             "--memory-pressure-source", "unavailable"]

@@ -1064,8 +1064,10 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
           "socket (" & $result.socket.len & " bytes): " & result.socket &
           "; set TMPDIR to a shorter directory")
     result.log = dir / "runquotad.log"
-    if hostConfigText.len > 0:
-      writeFile(dir / "host.toml", hostConfigText)
+    # Always a file, only the schema for the defaults: a file `--host-config`
+    # names must exist.
+    writeFile(dir / "host.toml", (if hostConfigText.len > 0: hostConfigText
+      else: "schema = \"runquota.host-config.v1\"\n"))
     var args = @[cfg.daemonBin,
       "--socket", result.socket,
       "--host-config", dir / "host.toml",

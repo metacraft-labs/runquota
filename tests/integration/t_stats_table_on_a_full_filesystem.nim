@@ -69,6 +69,7 @@ if [ "$fill" = full ]; then
   if [ -s "$root/probe" ]; then exit 91; fi
   rm -f "$root/probe"
 fi
+echo 'schema = "runquota.host-config.v1"' > "$out/host.toml"   # a file --host-config names must exist
 "$daemon" --socket "$root/d.sock" \
   --host-config "$out/host.toml" --host-identity-file "$out/host-id" \
   --estimate-db "$out/est.sqlite" --no-write-stats \

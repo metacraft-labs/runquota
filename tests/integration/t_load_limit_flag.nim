@@ -85,9 +85,13 @@ when defined(posix):
       check "admission.load-limit" in reload.output
       check host.granted()
       check host.status()["limit_x"].getFloat() == 4.0
-      # Also without a file: the reload then goes back to the defaults.
+      # A file --host-config named that is gone: the reload changes nothing
+      # and names the path, and the flag's limit still holds.
       removeFile(host.root / "host.toml")
-      check cli(privateEnv(host.socket), ["config", "reload"]).code == 0
+      let gone = cli(privateEnv(host.socket), ["config", "reload"])
+      checkpoint(gone.output)
+      check gone.code == 1
+      check (host.root / "host.toml") in gone.output
       check host.status()["limit_x"].getFloat() == 4.0
 
     test "off applies no limit":

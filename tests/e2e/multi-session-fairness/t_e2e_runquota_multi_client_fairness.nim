@@ -13,6 +13,7 @@ import runquota_ipc except connectDefault
 import runquota_protocol
 import daemon_binary
 import scratch_root
+import named_host_file
 import pinned_cpu_pressure
 
 const MarkerFixtureArg = "--write-benchmark-marker"
@@ -176,9 +177,9 @@ suite "e2e_runquota_multi_client_fairness":
         # Not the host's budget file: `/etc/runquota/runquotad.toml`, where
           # a host has one, sets its own machine budget, and this daemon read
           # it at start (on a host whose file sets 35 200 milli-CPU, the
-          # shared-CPU request fitted and the topology case failed). A path
-          # in the scratch directory that does not exist means no file.
-      "--host-config", socketPath.parentDir / "host.toml",
+          # shared-CPU request fitted and the topology case failed). A
+          # schema-only file in the scratch directory: a named file must exist.
+      "--host-config", namedHostFile(socketPath.parentDir / "host.toml"),
       # The ledger alone decides here, not this machine's free memory
       # (the memory-heavy grant rule of the host source).
       "--memory-pressure-source", "unavailable",
@@ -329,7 +330,7 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-      "--host-config", socketPath.parentDir / "host.toml",
+      "--host-config", namedHostFile(socketPath.parentDir / "host.toml"),
       # The ledger alone decides here, not this machine's free memory
       # (the memory-heavy grant rule of the host source).
       "--memory-pressure-source", "unavailable",
@@ -455,7 +456,7 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-      "--host-config", socketPath.parentDir / "host.toml",
+      "--host-config", namedHostFile(socketPath.parentDir / "host.toml"),
       # The ledger alone decides here, not this machine's free memory
       # (the memory-heavy grant rule of the host source).
       "--memory-pressure-source", "unavailable",
@@ -599,7 +600,7 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-      "--host-config", socketPath.parentDir / "host.toml",
+      "--host-config", namedHostFile(socketPath.parentDir / "host.toml"),
       # The ledger alone decides here, not this machine's free memory
       # (the memory-heavy grant rule of the host source).
       "--memory-pressure-source", "unavailable",
@@ -712,7 +713,7 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-      "--host-config", socketPath.parentDir / "host.toml",
+      "--host-config", namedHostFile(socketPath.parentDir / "host.toml"),
       # The ledger alone decides here, not this machine's free memory
       # (the memory-heavy grant rule of the host source).
       "--memory-pressure-source", "unavailable",

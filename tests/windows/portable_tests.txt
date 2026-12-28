@@ -144,3 +144,6 @@ libs/runquota_daemon/tests/t_host_config_admission.nim
 # removing the file returns to the built-in defaults, and a flag still wins
 # after a reload. No live daemon, no socket and no sqlite3.
 libs/runquota_daemon/tests/t_host_config_reload.nim
+# A file --host-config named must exist: a reload of one that is gone changes
+# nothing, and without the flag a missing file stays the empty one.
+libs/runquota_daemon/tests/t_a_named_host_file_must_exist.nim

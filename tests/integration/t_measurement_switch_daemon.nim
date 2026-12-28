@@ -38,6 +38,7 @@ when defined(posix):
   import std/[json, os, osproc, strutils, unittest]
 
   import daemon_binary
+  import named_host_file
   import pinned_cpu_pressure
   import private_daemon_fixture
 
@@ -46,7 +47,7 @@ when defined(posix):
     ## Like the fixture's `daemonArgs`, but with a scratch store named
     ## (which the fixture turns off) and no measurement switch.
     result = @["--socket", socket,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--observation-db", root / "observations.sqlite3",
       "--estimate-db", root / "est.sqlite",

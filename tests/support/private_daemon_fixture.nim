@@ -25,6 +25,7 @@ when defined(posix):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import named_host_file
   import user_namespaces
   import daemon_endpoint
   from runquota_core/child_process import runCapturedProcess
@@ -171,7 +172,7 @@ when defined(posix):
     ## grants because the shared host it runs on is busy, and a test about
     ## the ceiling writes the file.
     result = @["--socket", socket,
-      "--host-config", root / "host.toml",
+      "--host-config", namedHostFile(root / "host.toml"),
       "--host-identity-file", root / "host-id",
       "--estimate-db", root / "est.sqlite",
       "--no-write-stats",
