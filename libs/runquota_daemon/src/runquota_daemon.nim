@@ -3192,6 +3192,13 @@ proc minimumResources(lease: LeaseRow): ResourceVector
 proc budgetCapRoomFor(daemon: RunQuotaDaemon; lease: LeaseRow;
                       room, budget: var uint64): uint64
 
+proc heldStillQueued(daemon: RunQuotaDaemon): bool =
+  ## Whether the held request (`backfillHeldId`) is still waiting: a hold
+  ## whose request was granted, refused or withdrawn after the pass that
+  ## held it is shown nowhere (`status`, the queue diagnostics).
+  daemon.backfillHeldId != 0'u64 and daemon.backfillHeldId in daemon.leases and
+    daemon.leases[daemon.backfillHeldId].state == leaseStateQueued
+
 proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
                       owner: string): bool =
   ## Whether a request behind the held request (`backfillHeldId`) may take
@@ -3312,6 +3319,52 @@ proc clearBackfillHold(daemon: var RunQuotaDaemon) =
   daemon.backfillAllowanceCpu = 0'u64
   daemon.backfillAllowanceMemory = 0'u64
   daemon.backfillAllowanceIo = 0'u64
+  daemon.backfillHeldSinceMillis = 0'i64
+  daemon.backfillHeldSinceUnixMillis = 0'i64
+
+proc heldMachineFree(daemon: RunQuotaDaemon; held: LeaseRow;
+                     machine: var MachineCapacity;
+                     cpu, memory, io: var uint64): bool =
+  ## What `held`'s machine has free now, less what other classes'
+  ## reservations keep from it: CPU on the machine and on its shared CPU
+  ## group (the smaller), memory and I/O slots on the machine. False when
+  ## its machine is unknown.
+  if not daemon.machineFor(held.resources.resolvedMachineId(), machine):
+    return false
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(held.className, protectedCpu, protectedMemory)
+  let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let group = daemon.cpuShareGroupFor(machine)
+  let usedGroup = uint64(daemon.cpuShareGroupUsage.getOrDefault(group.id,
+    0'u32))
+  proc left(budget, used: uint64): uint64 =
+    if used >= budget: 0'u64 else: budget - used
+  cpu = min(
+    left(uint64(daemon.oversubscribed(machine.cpuSlots.value)),
+      uint64(usage.cpu) + protectedCpu),
+    left(uint64(daemon.oversubscribed(group.cpuSlots.value)),
+      usedGroup + protectedCpu))
+  memory = left(machine.memoryBytes.value, usage.memory + protectedMemory)
+  io = left(uint64(machine.ioSlots), uint64(usage.ioSlots))
+  true
+
+proc snapshotBackfillFree(daemon: var RunQuotaDaemon) =
+  ## The free capacity `status` shows beside the allowance, taken at the
+  ## end of a pass (`backfillFreeCpu`).
+  daemon.backfillFreeCpu = 0'u64
+  daemon.backfillFreeMemory = 0'u64
+  daemon.backfillFreeIo = 0'u64
+  if daemon.backfillHeldId == 0'u64 or
+      daemon.backfillHeldId notin daemon.leases:
+    return
+  var machine: MachineCapacity
+  var cpu, memory, io: uint64
+  if daemon.heldMachineFree(daemon.leases[daemon.backfillHeldId], machine,
+      cpu, memory, io):
+    daemon.backfillFreeCpu = cpu
+    daemon.backfillFreeMemory = memory
+    daemon.backfillFreeIo = io
 
 proc startBackfillHold(daemon: var RunQuotaDaemon; heldId: uint64) =
   ## A request becomes the held request: nothing was granted past it yet,
@@ -3322,15 +3375,15 @@ proc startBackfillHold(daemon: var RunQuotaDaemon; heldId: uint64) =
   ## happened while it was starved and is collected for it, not backfilled.
   daemon.clearBackfillHold()
   daemon.backfillHeldId = heldId
+  daemon.backfillHeldSinceMillis = monoMillis()
+  daemon.backfillHeldSinceUnixMillis = int64(epochTime() * 1000.0)
   if heldId notin daemon.leases:
     return
   let held = daemon.leases[heldId]
   var machine: MachineCapacity
-  if not daemon.machineFor(held.resources.resolvedMachineId(), machine):
+  var freeCpu, freeMemory, freeIo: uint64
+  if not daemon.heldMachineFree(held, machine, freeCpu, freeMemory, freeIo):
     return
-  var protectedCpu, protectedMemory: uint64
-  if machine.id == DefaultMachineId:
-    daemon.protectedFrom(held.className, protectedCpu, protectedMemory)
   let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
   let before = daemon.usageAtLastPass.getOrDefault(machine.id, usage)
   let group = daemon.cpuShareGroupFor(machine)
@@ -3342,19 +3395,12 @@ proc startBackfillHold(daemon: var RunQuotaDaemon; heldId: uint64) =
     if used >= budget: 0'u64 else: budget - used
   proc released(before, now: uint64): uint64 =
     if before > now: before - now else: 0'u64
-  let freeCpu = min(
-    left(uint64(daemon.oversubscribed(machine.cpuSlots.value)),
-      uint64(usage.cpu) + protectedCpu),
-    left(uint64(daemon.oversubscribed(group.cpuSlots.value)),
-      usedGroup + protectedCpu))
   let releasedCpu = max(released(uint64(before.cpu), uint64(usage.cpu)),
     released(uint64(groupBefore), usedGroup))
   daemon.backfillAllowanceCpu = left(freeCpu, releasedCpu)
-  daemon.backfillAllowanceMemory = left(
-    left(machine.memoryBytes.value, usage.memory + protectedMemory),
+  daemon.backfillAllowanceMemory = left(freeMemory,
     released(before.memory, usage.memory))
-  daemon.backfillAllowanceIo = left(
-    left(uint64(machine.ioSlots), uint64(usage.ioSlots)),
+  daemon.backfillAllowanceIo = left(freeIo,
     released(uint64(before.ioSlots), uint64(usage.ioSlots)))
 
 proc chargeBackfill(daemon: var RunQuotaDaemon; id: uint64) =
@@ -3685,6 +3731,21 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
     # Not reached by this pass (its decision limit): the last pass that
     # judged it held it on host memory, and nothing since says otherwise.
     return lease.queueDiagnostic
+  if lease.id.value in daemon.backfillBehindIds and
+      daemon.heldStillQueued():
+    # It fits the free capacity, behind a held request whose backfill room
+    # or allowance it does not fit (the `starvation` rule).
+    return diagnostic(diagDenied, "waiting behind a held request",
+      "fits, but room is being kept for request " & $daemon.backfillHeldId &
+      ": it is starved and held, freed capacity is collected for it, and " &
+      "work behind it is granted only within its backfill room and " &
+      "allowance (runquota status shows them)")
+  if lease.id.value == daemon.backfillHeldId and daemon.heldStillQueued():
+    return diagnostic(diagDenied, "held for: waiting for resource budget",
+      "starved and held: it does not fit the free CPU, memory, IO or pool " &
+      "budget yet; capacity freed from now on is collected for it, and " &
+      "work behind it is granted only within its backfill room and " &
+      "allowance (runquota status shows them)")
   diagnostic(diagDenied, "waiting for resource budget", "candidate does not fit current CPU, memory, IO, or pool budget")
 
 proc stateName(state: LeaseLifecycleState): string =
@@ -4314,6 +4375,68 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
     ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
     "}"
 
+proc backfillHoldJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## THE HELD REQUEST of the `starvation` rule as the last admission pass
+  ## left it, or `null` with none: what it asks, when the HOLD began (not
+  ## when it was queued; its queue wait is beside it), what its machine had
+  ## free at the end of that pass, and the allowance others may still take.
+  ## The held id, the free figures, the allowance and the queue diagnostics
+  ## are all that pass's. ANOTHER OWNER'S held request is shown by its id
+  ## and figures only: no stats key, no group (`host_administrator.sees`).
+  ## Shown only: no decision reads any of it.
+  let heldId = daemon.backfillHeldId
+  if not daemon.heldStillQueued():
+    return "null"
+  let held = daemon.leases[heldId]
+  let now = monoMillis()
+  # The requests waiting behind it now, as their own queue diagnostic says.
+  var behind = 0
+  for lease in daemon.leases.values:
+    if lease.state == leaseStateQueued and
+        lease.queueDiagnostic.message == "waiting behind a held request":
+      inc behind
+  # What the hold rule judges by (`fitsBackfillRoom`): the minimum, its
+  # memory raised to the room its memory cap waits for.
+  var need = held.minimumResources()
+  var capRoom, capBudget: uint64
+  let roomNeeded = daemon.budgetCapRoomFor(held, capRoom, capBudget)
+  if roomNeeded > need.memory.value:
+    need.memory = bytes(roomNeeded)
+  var machine: MachineCapacity
+  let ioSlots =
+    if daemon.machineFor(need.resolvedMachineId(), machine):
+      uint64(need.ioSlots(machine.ioSlots))
+    else: 0'u64
+  var granted = 0
+  for id in daemon.backfillGrantedPast:
+    if id in daemon.leases and daemon.leases[id].state.isResourceActive:
+      inc granted
+  let visible = viewer.sees(ownerIdOf(held.peer))
+  var group = "null"
+  if visible and held.groupKey.len > 0 and
+      daemon.sessionGroups.hasKey(held.groupKey):
+    group = jsonEscape(daemon.sessionGroups[held.groupKey].name)
+  "{\"lease_id\":" & $heldId &
+    (if visible:
+      ",\"stats_key\":" & jsonEscape(held.commandStatsId) &
+      ",\"session_group\":" & group
+    else: ",\"other_owner\":true") &
+    ",\"machine\":" & jsonEscape(need.resolvedMachineId()) &
+    ",\"asks\":{\"cpu_milli\":" & $need.cpu.value &
+      ",\"memory_bytes\":" & $need.memory.value &
+      ",\"io_slots\":" & $ioSlots & "}" &
+    ",\"held_since_unix_millis\":" & $daemon.backfillHeldSinceUnixMillis &
+    ",\"held_millis\":" & $max(0'i64, now - daemon.backfillHeldSinceMillis) &
+    ",\"queued_millis\":" & $max(0'i64, now - held.queuedAtMillis) &
+    ",\"free\":{\"cpu_milli\":" & $daemon.backfillFreeCpu &
+      ",\"memory_bytes\":" & $daemon.backfillFreeMemory &
+      ",\"io_slots\":" & $daemon.backfillFreeIo & "}" &
+    ",\"allowance\":{\"cpu_milli\":" & $daemon.backfillAllowanceCpu &
+      ",\"memory_bytes\":" & $daemon.backfillAllowanceMemory &
+      ",\"io_slots\":" & $daemon.backfillAllowanceIo & "}" &
+    ",\"granted_past\":" & $granted &
+    ",\"waiting_behind\":" & $behind & "}"
+
 proc ioPressureJson(daemon: RunQuotaDaemon): string =
   ## The I/O pressure gate as in force: whether the signal is measured, its
   ## source and last reading, the thresholds, the gate's state, and the
@@ -4593,6 +4716,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       viewer.sees(if ownerKnown: some(ownerUid) else: none(int64))) &
     ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
+    ",\"backfill_hold\":" & daemon.backfillHoldJson(viewer) &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
     # THE MEMORY-PRESSURE GATE (Linux PSI), `null` while it is not measured.
     ",\"memory_pressure_gate\":" & daemon.memoryPressureJson() &
@@ -9777,6 +9901,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.gateHeldInLastPass = 0'u64
   daemon.gateHeldIds.clear()
   daemon.ioGateHeldIds.clear()
+  daemon.backfillBehindIds.clear()
   # The request `starvation` holds in this pass (0: none yet).
   var holdThisPass = 0'u64
   # The request the last reclaim decision found room for, until it is
@@ -9810,10 +9935,15 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # neither. IT IS JUDGED LAST: the load ceiling, the gates with their
     # timer and host memory come first, as for any request the ledger fits,
     # so that what waits for room below waits for nothing else.
-    let fitsLedger = daemon.fitsNow(minimum,
-      ownerKeyOf(lease.peer), className = lease.className) and
+    let fitsFree = daemon.fitsNow(minimum,
+      ownerKeyOf(lease.peer), className = lease.className)
+    let fitsLedger = fitsFree and
       (not behindHold or daemon.fitsBackfillRoom(minimum,
         ownerKeyOf(lease.peer)))
+    if fitsFree and not fitsLedger:
+      # SHOWN ONLY: it fits the free capacity, but that is room the held
+      # request is collecting; its diagnostic says so (`waitingDiagnostic`).
+      daemon.backfillBehindIds.incl(candidate.id)
     var capRoom = daemon.budgetCapRoomAllows(candidate.id)
     let reclaimable =
       if fitsLedger or not capRoom: 0'u32
@@ -9985,6 +10115,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # held request a pass did not reach, or passed over for pressure or
     # host memory, keeps its hold, its allowance and its past grants.
     daemon.clearBackfillHold()
+  daemon.snapshotBackfillFree()
   # What each machine and CPU group held at the end of this pass: a hold
   # that begins in the next pass collects what was released in between.
   daemon.usageAtLastPass = daemon.machineUsage

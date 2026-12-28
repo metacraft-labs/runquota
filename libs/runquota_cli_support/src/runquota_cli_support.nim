@@ -92,6 +92,48 @@ proc memoryPressureGateLine(statusJson: string): string =
     $gate{"high"}.getFloat() & "%, opens below " & $gate{"low"}.getFloat() &
     "%)"
 
+proc printBackfillHold(statusJson: string) =
+  ## The held request of the `starvation` rule, from the `status` inspection
+  ## JSON: `backfill_hold: none`, or two lines, what it asks and since when
+  ## the HOLD began (its queue wait beside it), and what is free and what
+  ## work behind it may still take. Nothing for a daemon that does not
+  ## report it.
+  let parsed = parseJson(statusJson)
+  if parsed.kind != JObject or not parsed.hasKey("backfill_hold"):
+    return
+  let hold = parsed["backfill_hold"]
+  if hold.kind != JObject:
+    echo "backfill_hold: none"
+    return
+  proc mib(node: JsonNode): string =
+    $(node.getBiggestInt() div (1024 * 1024)) & "MiB"
+  proc seconds(node: JsonNode): string =
+    formatFloat(float(node.getBiggestInt()) / 1000.0, ffDecimal, 1) & "s"
+  let who =
+    if hold{"other_owner"}.getBool(): "another owner's request"
+    else:
+      "stats key " & hold{"stats_key"}.getStr() & ", group " &
+        (if hold{"session_group"}.kind == JString:
+          hold{"session_group"}.getStr() else: "none")
+  let asks = hold["asks"]
+  echo "backfill_hold: lease " & $hold["lease_id"].getBiggestInt() &
+    " (" & who & ") asks cpu " & $asks["cpu_milli"].getBiggestInt() &
+    "m, memory " & mib(asks["memory_bytes"]) & ", io " &
+    $asks["io_slots"].getBiggestInt() & "; held for " &
+    seconds(hold["held_millis"]) & " (since unix ms " &
+    $hold["held_since_unix_millis"].getBiggestInt() & "), queued for " &
+    seconds(hold["queued_millis"])
+  let free = hold["free"]
+  let allowance = hold["allowance"]
+  echo "backfill_room: free cpu " & $free["cpu_milli"].getBiggestInt() &
+    "m, memory " & mib(free["memory_bytes"]) & ", io " &
+    $free["io_slots"].getBiggestInt() & "; others may still take cpu " &
+    $allowance["cpu_milli"].getBiggestInt() & "m, memory " &
+    mib(allowance["memory_bytes"]) & ", io " &
+    $allowance["io_slots"].getBiggestInt() & "; granted past it " &
+    $hold["granted_past"].getBiggestInt() & ", waiting behind it " &
+    $hold["waiting_behind"].getBiggestInt()
+
 proc printSessionGroups(statusJson: string) =
   ## One line per session group, from the `status` inspection JSON.
   let parsed = parseJson(statusJson)
@@ -346,6 +388,11 @@ proc printStatus(json: bool): int =
       except JsonParsingError, KeyError, ValueError:
         stderr.writeLine("runquota status: could not read the admission " &
           "counters: " & getCurrentExceptionMsg())
+      try:
+        printBackfillHold(statusJson)
+      except JsonParsingError, KeyError, ValueError:
+        stderr.writeLine("runquota status: could not read the held " &
+          "request: " & getCurrentExceptionMsg())
       try:
         printVirtualMachines(statusJson)
       except JsonParsingError, KeyError, ValueError:

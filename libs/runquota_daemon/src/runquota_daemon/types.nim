@@ -1429,6 +1429,23 @@ type
       ## request the last admission pass could not grant. Requests behind
       ## it are granted only within its backfill room
       ## (`fitsBackfillRoom`; the `starvation` rule since 2026-12-09).
+    backfillHeldSinceMillis*: int64
+    backfillHeldSinceUnixMillis*: int64
+      ## When the hold on `backfillHeldId` began (monotonic, and the wall
+      ## clock for `status`); 0 with no hold. Shown only: no decision reads
+      ## them.
+    backfillFreeCpu*: uint64
+    backfillFreeMemory*: uint64
+    backfillFreeIo*: uint64
+      ## What the held request's machine had free at the end of the last
+      ## admission pass (less what other classes' reservations keep from
+      ## it), so `status` shows the free capacity, the allowance and the
+      ## queue diagnostics of ONE pass. 0 with no hold. Shown only.
+    backfillBehindIds*: HashSet[uint64]
+      ## The requests the last admission pass found fitting the free
+      ## capacity but not the held request's backfill room or allowance,
+      ## so their queue diagnostic names the request the room is kept for.
+      ## Recorded only: no decision reads it.
     backfillGrantedPast*: HashSet[uint64]
       ## The leases granted past that hold, while it stood. What they still
       ## hold comes off the room, so backfill never takes what the held
