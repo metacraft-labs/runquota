@@ -140,15 +140,25 @@ requests in this order:
 1. **Between users,** the user whose granted leases hold the smallest share of
    the host (the larger of its CPU and memory share) goes first. A user can
    borrow what nobody else wants; nothing granted is taken back. Between users
-   with equal shares, the one with a starved request (step 2) goes first, then
-   the one whose group became busy first: a user's group attributes rank only
-   that user's own requests.
+   with equal shares, the one with a starved request (step 2) goes first. When
+   both have one, the request that arrived first goes first, otherwise the
+   group that became busy first: a user's group attributes rank only that
+   user's own requests.
 2. **Within one user, the starvation bound.** A request that has waited longer
    than the bound (`admission.max-wait` in the host file, or
    `--admission-max-wait-millis`; default two minutes, below the shortest
-   prompt-cache lifetime) goes before that user's other requests, oldest
-   first, and the capacity that frees up is held for it rather than handed to
-   a request behind it.
+   prompt-cache lifetime) goes before that user's other requests, and the
+   capacity that frees up is held for it rather than handed to a request
+   behind it. Group priority still counts among such requests:
+   - The request that capacity is being held for keeps its place until it is
+     granted or leaves the queue.
+   - An `urgent` group goes first. After three `urgent` requests have been
+     granted past an older one, the next grant goes to the oldest request
+     that can be granted, so every fourth grant is the oldest's.
+   - Each other level counts as 30 more minutes of waiting, and the longest
+     wait goes first. So a `high` group goes before a `normal` one that has
+     waited up to 30 minutes longer, and never before one that has waited
+     more than that.
 3. **Then** the group with the higher priority goes first, then the one whose
    cache deadline is earliest (a group with none goes after every group with
    one), then the group that became busy first. Inside one group, a request's
@@ -170,7 +180,7 @@ The keys are applied in turn, each only where the ones before it tie:
 | Key | Goes first |
 |---|---|
 | `starvation` | a request that has waited past the bound; freed capacity is held for it |
-| `priority` | the group with the higher priority |
+| `priority` | the group with the higher priority; among starved requests as step 2 says |
 | `cache-deadline` | the group with the earliest cache deadline; none goes last |
 | `fair-share` | the group that has used the least CPU recently |
 | `arrival` | the group that became busy first; in `interactive`, the request that arrived first |
@@ -184,12 +194,12 @@ groups rather than handed to one. `order = ["starvation", "fair-share",
 "arrival"]` asks for equal shares between sessions.
 
 While the bound is on and `starvation` comes first, as by default, a group's
-priority and cache deadline decide only between requests that have waited less
-than the bound. A request that has waited as long as the bound is starved, and
-a user's starved requests go strictly oldest first, whatever their groups'
-priorities and cache deadlines. So raising a group's priority does not move its
-requests ahead of starved ones. The host file's `admission.order` and
-`admission.max-wait` (or `--admission-max-wait-millis`) change this.
+cache deadline decides only between requests that have waited less than the
+bound. Its priority decides there too, and among starved requests as step 2
+says. A high priority does not move a request ahead of a starved one before it
+has waited past the bound itself. Without `priority` in `admission.order`, a
+user's starved requests go strictly oldest first; listed before `starvation`,
+it decides first and the bound orders only requests of equal priority.
 
 `admission.share-between-users = "none"` drops the division by usage in
 step 1. Group priorities and cache deadlines still rank only their own

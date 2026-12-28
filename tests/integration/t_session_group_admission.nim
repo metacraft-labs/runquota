@@ -751,11 +751,11 @@ when defined(posix):
       # a freed slot is not handed to the stream: it is held until a second
       # one frees, and the starved request gets both.
       const
-        MaxWaitMillis = 1000
+        MaxWaitMillis = 4000
         MarginMillis = 250
         QuietMillis = 300
         CycleMillis = 100
-        BudgetMillis = 10_000
+        BudgetMillis = 20_000
       var fixture = startFixture("sgahold",
         ["--admission-max-wait-millis", $MaxWaitMillis])
       defer: stopFixture(fixture)
@@ -776,7 +776,10 @@ when defined(posix):
       # slot goes to its oldest queued request (the two-slot request does not
       # fit in one -- backfill), and a new request takes that one's place.
       # Its queued requests therefore stay younger than the bound and are
-      # never starved themselves when the checks below run.
+      # never starved themselves when the checks below run. That matters:
+      # past the bound too, they would go before the two-slot request, by
+      # their priority. They are about two cycles and the quiet time old
+      # then, under a second; the bound leaves a slow host room.
       var turned = 0
       while (getMonoTime() - queuedAt).inMilliseconds <
           MaxWaitMillis - QuietMillis:

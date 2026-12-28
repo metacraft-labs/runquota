@@ -20,7 +20,10 @@
 ##
 ##    * `starvation` -- a request that has waited at least
 ##      `AdmissionPolicy.maxWaitMillis` goes before the requests the keys
-##      after it would rank, oldest first. The caller HOLDS capacity for it:
+##      after it would rank. Where the order also lists `priority`, the
+##      starved requests of one owner go in the order *Among starved
+##      requests* below; otherwise oldest first. The caller HOLDS capacity
+##      for it:
 ##      the first starved request a pass cannot grant becomes the held
 ##      request, capacity released while it is held goes to it, and a
 ##      request behind it is granted only within what does not delay it
@@ -39,6 +42,17 @@
 ##
 ##    Every order ends with `arrival`, listed or not, so it is total.
 ##
+##    AMONG STARVED REQUESTS of one owner, where the order lists
+##    `starvation` before `priority` (listed after it, the bound only orders
+##    requests of equal priority):
+##
+##    1. the held request keeps its place until it is granted or leaves;
+##    2. after `UrgentStartsInARow` grants to `urgent` requests past an older
+##       one, requests are tried oldest first until one is granted;
+##    3. an `urgent` request goes first;
+##    4. each other level of priority counts as `StarvedPriorityLeadMillis`
+##       of extra waiting, and the longest wait goes first.
+##
 ## A request that does not fit is skipped and the next one tried (backfill);
 ## behind a request held under `starvation`, only within the hold's limits.
 ##
@@ -55,8 +69,9 @@
 ## grant back with `noteGranted` so the owners' shares and the groups'
 ## fair-share figures stay current for the rest of the pass.
 
-import std/[algorithm, math, strutils, tables]
+import std/[algorithm, math, sets, strutils, tables]
 
+import runquota_core
 import runquota_admission/types
 
 export types
@@ -67,6 +82,21 @@ const DefaultMaxWaitMillis* = 120_000'i64
   ## The default starvation bound: two minutes, below the shortest provider
   ## prompt-cache lifetime (five minutes), so a session held back by others
   ## still runs before its cache goes cold.
+
+const StarvedPriorityLeadMillis* = 30 * 60_000'i64
+  ## What one level of group priority is worth among STARVED requests of one
+  ## owner: a request goes before one that has waited up to this much longer.
+  ## It is also the bound between the levels below `urgent`: a starved
+  ## request is never passed by one of those that arrived more than (levels
+  ## between them) x this after it. Both requests age alike, so their order
+  ## stays the same while they wait.
+
+const UrgentStartsInARow* = 3'u32
+  ## How many starved `urgent` requests of one owner may be granted past an
+  ## older request before the oldest has its turn: every fourth grant is the
+  ## oldest's that can be granted. `urgent` has no bound in time, so this
+  ## count is what keeps a stream of urgent work from holding everything else
+  ## back for ever.
 
 const DefaultAdmissionOrder* = [akStarvation, akPriority, akCacheDeadline,
     akArrival]
@@ -183,6 +213,15 @@ proc arrivalCmp(a, b: PendingRequest): int =
     return cmp(a.localRank, b.localRank)
   cmp(a.queueOrder, b.queueOrder)
 
+proc isUrgent(request: PendingRequest): bool =
+  request.groupPriority == sessionPriorityUrgent
+
+proc effectiveWaitMillis(request: PendingRequest): int64 =
+  ## How long a starved request counts as having waited, with its group
+  ## priority's lead (`StarvedPriorityLeadMillis`).
+  request.waitedMillis +
+    int64(ord(request.groupPriority)) * StarvedPriorityLeadMillis
+
 proc orderCmp*(a, b: PendingRequest; order: openArray[AdmissionKey];
                fairShareOf: proc (r: PendingRequest): float64 {.closure.} = nil):
     int =
@@ -196,7 +235,26 @@ proc orderCmp*(a, b: PendingRequest; order: openArray[AdmissionKey];
       if a.starved != b.starved:
         return (if a.starved: -1 else: 1)
       if a.starved:
-        # Starved requests among themselves: oldest first.
+        # Starved requests among themselves. An order that lists `priority`
+        # puts `urgent` first and gives each other level a bounded lead; the
+        # order between two owners never lists it (`crossOwnerOrder`), so no
+        # owner gains by it.
+        if akPriority in order:
+          # THE HELD REQUEST KEEPS ITS PLACE. Freed capacity has been
+          # collected for it; a new head would start the hold again and
+          # spend what was collected.
+          if a.held != b.held:
+            return (if a.held: -1 else: 1)
+          # Every fourth grant is the oldest's (`UrgentStartsInARow`). One
+          # that cannot be granted leaves the turn to the next oldest.
+          if a.oldestsTurn and b.oldestsTurn:
+            return cmp(a.queueOrder, b.queueOrder)
+          if a.isUrgent != b.isUrgent:
+            return (if a.isUrgent: -1 else: 1)
+          let c = cmp(b.effectiveWaitMillis, a.effectiveWaitMillis)
+          if c != 0:
+            return c
+        # Otherwise, and between equals: oldest first.
         return cmp(a.queueOrder, b.queueOrder)
     of akPriority:
       if a.groupPriority != b.groupPriority:
@@ -232,8 +290,16 @@ proc ownerTieLess*(a, b: PendingRequest): bool =
   ## gains nothing over another user. A starved request goes first (only an
   ## order with `starvation` starves one), then the group that became busy
   ## first, then the request that arrived first.
+  ##
+  ## TWO STARVED REQUESTS COMPARE BY THEIR OWN ARRIVAL ALONE. Priority may
+  ## have chosen which starved request an owner offers next, and that one's
+  ## group may have been busy for longer than its oldest request's group. By
+  ## the group's place, the owner's priority would then move it ahead of
+  ## another owner. By arrival it can only ever move it back.
   if a.starved != b.starved:
     return a.starved
+  if a.starved:
+    return a.queueOrder < b.queueOrder
   if a.groupArrival != b.groupArrival:
     return a.groupArrival < b.groupArrival
   a.queueOrder < b.queueOrder
@@ -268,6 +334,12 @@ type
     load: Table[string, OwnerLoad]
     fairShare: Table[string, float64]
       ## Each group's fair-share figure, raised by `noteGranted`.
+    urgentRun: Table[string, uint32]
+      ## `AdmissionPolicy.urgentRun`, brought up to date by `noteGranted`.
+    offered: PendingRequest
+      ## The request `next` returned last: what `noteGranted` is about.
+    granted: HashSet[uint64]
+      ## The ids granted in this plan.
 
 proc sortRemaining(plan: var AdmissionPlan; owner: string) =
   ## Order what `owner` has not been offered yet, by the figures as they
@@ -278,6 +350,12 @@ proc sortRemaining(plan: var AdmissionPlan; owner: string) =
     figures.getOrDefault(r.groupKey, r.fairShareCpu)
   let start = plan.cursor[owner]
   var tail = plan.byOwner[owner][start .. ^1]
+  if akPriority in order:
+    # THE OLDEST'S TURN: while it is due, every starved request of the owner
+    # is tried by its arrival. The first grant ends it (`noteUrgentRun`).
+    let due = plan.urgentRun.getOrDefault(owner, 0'u32) >= UrgentStartsInARow
+    for request in tail.mitems:
+      request.oldestsTurn = due and request.starved
   tail.sort(proc (a, b: PendingRequest): int = orderCmp(a, b, order, figureOf))
   for i, request in tail:
     plan.byOwner[owner][start + i] = request
@@ -302,9 +380,11 @@ proc planAdmission*(requests: openArray[PendingRequest];
   result.order = policy.effectiveOrder
   result.crossOrder = crossOwnerOrder(result.order)
   result.load = load
+  result.urgentRun = policy.urgentRun
   for request in requests:
     var entry = request
     entry.starved = entry.isStarved(policy)
+    entry.held = policy.heldId != 0'u64 and entry.id == policy.heldId
     if not result.fairShare.hasKey(entry.groupKey):
       result.fairShare[entry.groupKey] = entry.fairShareCpu
     if not result.byOwner.hasKey(entry.owner):
@@ -358,22 +438,79 @@ proc next*(plan: var AdmissionPlan; request: var PendingRequest): bool =
     return false
   request = plan.byOwner[chosen][plan.cursor[chosen]]
   inc plan.cursor[chosen]
+  plan.offered = request
   true
+
+proc urgentRun*(plan: AdmissionPlan): Table[string, uint32] =
+  ## The counts to give the next pass (`AdmissionPolicy.urgentRun`). An owner
+  ## with nothing in this plan has none: nothing of theirs waited, so
+  ## nothing was passed.
+  for owner, count in plan.urgentRun.pairs:
+    if count > 0'u32 and plan.byOwner.hasKey(owner):
+      result[owner] = count
+
+proc policyForSome*(policy: AdmissionPolicy; requests,
+                    some: openArray[PendingRequest]): AdmissionPolicy =
+  ## `policy` for a plan of only `some` of the waiting `requests`. An owner
+  ## whose oldest starved request is not among them keeps no count: the turn
+  ## is that request's, not that of the oldest in the plan.
+  result = policy
+  if policy.urgentRun.len == 0:
+    return
+  var oldest: Table[string, PendingRequest]
+  for request in requests:
+    if request.isStarved(policy) and (request.owner notin oldest or
+        request.queueOrder < oldest[request.owner].queueOrder):
+      oldest[request.owner] = request
+  var planned: HashSet[uint64]
+  for request in some:
+    planned.incl(request.id)
+  for owner, request in oldest.pairs:
+    if request.id notin planned:
+      result.urgentRun.del(owner)
+
+proc noteUrgentRun(plan: var AdmissionPlan; request: PendingRequest): bool =
+  ## Count a grant towards the oldest request's turn. True when that changes
+  ## whose turn it is.
+  if akPriority notin plan.order or not request.starved:
+    return false
+  let owner = request.owner
+  let before = plan.urgentRun.getOrDefault(owner, 0'u32)
+  var oldest = true
+  for other in plan.byOwner[owner]:
+    if other.starved and other.id notin plan.granted and
+        other.queueOrder < request.queueOrder:
+      oldest = false
+      break
+  # ONLY AN URGENT GRANT TO A REQUEST THAT IS NOT THE OLDEST LEAVES A TURN
+  # OPEN. A small urgent request that is backfilled while the oldest does not
+  # fit must not use the turn up, or such grants could use up every one; any
+  # other grant is the older work the turn is for, a held request's too.
+  let after =
+    if oldest or (request.oldestsTurn and not request.isUrgent): 0'u32
+    elif request.isUrgent: min(before + 1'u32, UrgentStartsInARow)
+    else: before
+  plan.urgentRun[owner] = after
+  (before >= UrgentStartsInARow) != (after >= UrgentStartsInARow)
 
 proc noteGranted*(plan: var AdmissionPlan; owner: string;
                   cpuMilli, memoryBytes: uint64; groupKey = "") =
-  ## Record that the caller granted a request of `owner` in group `groupKey`,
-  ## so the next `next` sees the owner's larger share and, under
-  ## `fair-share`, the group's larger figure.
+  ## Record that the caller granted the request `next` returned last, of
+  ## `owner` in group `groupKey`, so the next `next` sees the owner's larger
+  ## share, under `fair-share` the group's larger figure, and whether the
+  ## oldest request's turn has come (`UrgentStartsInARow`).
   var held = plan.load.getOrDefault(owner, OwnerLoad())
   held.cpuMilli += cpuMilli
   held.memoryBytes += memoryBytes
   plan.load[owner] = held
+  plan.granted.incl(plan.offered.id)
+  var resort = plan.noteUrgentRun(plan.offered)
   if akFairShare in plan.order and plan.fairShare.hasKey(groupKey):
     plan.fairShare[groupKey] += committedCpu(cpuMilli)
     # Only this group's figure moved, and only upward; re-order what is left
     # of its owner's requests (`next` compares the owners' next requests by
     # the current figures too). Grants per pass are bounded by the host's
     # capacity, so this is a handful of sorts, not one per request tried.
-    if plan.byOwner.hasKey(owner):
-      plan.sortRemaining(owner)
+    resort = true
+  if resort and plan.byOwner.hasKey(owner):
+    plan.sortRemaining(owner)

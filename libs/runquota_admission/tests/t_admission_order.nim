@@ -82,6 +82,172 @@ suite "admission order":
     var next: PendingRequest
     check plan.next(next) and next.starved
 
+  test "among starved requests a level of priority is worth 30 minutes":
+    # A higher priority goes first until the other has waited more than the
+    # lead longer: 30 minutes a level, so 60 from low to high. Ordering by
+    # arrival alone breaks the first two checks, by priority alone the last
+    # two.
+    const minute = 60_000'i64
+    proc pair(older, younger: SessionPriority; apart: int64): seq[uint64] =
+      order([request(1, priority = older, waited = 5 * minute + apart),
+        request(2, priority = younger, waited = 5 * minute)],
+        maxWait = 2 * minute)
+    check pair(sessionPriorityNormal, sessionPriorityHigh, 30 * minute - 1) ==
+      @[2'u64, 1]
+    check pair(sessionPriorityLow, sessionPriorityHigh, 60 * minute - 1) ==
+      @[2'u64, 1]
+    check pair(sessionPriorityNormal, sessionPriorityHigh, 30 * minute) ==
+      @[1'u64, 2]
+    check pair(sessionPriorityLow, sessionPriorityHigh, 60 * minute) ==
+      @[1'u64, 2]
+
+  test "an urgent starved request goes before every other, however old":
+    # Giving `urgent` only its level's lead breaks this. A request that is
+    # not starved yet stays behind the starved ones, urgent or not.
+    const minute = 60_000'i64
+    check order([
+      request(1, priority = sessionPriorityHigh, waited = 600 * minute),
+      request(2, priority = sessionPriorityUrgent, waited = 3 * minute),
+      request(3, priority = sessionPriorityUrgent, waited = 1 * minute)],
+      maxWait = 2 * minute) == @[2'u64, 1, 3]
+
+  proc grantAll(requests: openArray[PendingRequest];
+                run = initTable[string, uint32]();
+                keys: seq[AdmissionKey] = @[]; held = 0'u64): seq[uint64] =
+    ## The order in which one pass with room for everything grants.
+    var plan = planAdmission(requests, initTable[string, OwnerLoad](),
+      AdmissionPolicy(order: keys, maxWaitMillis: 500, capacityCpuMilli: 4000,
+        capacityMemoryBytes: 4096, urgentRun: run, heldId: held))
+    var next: PendingRequest
+    while plan.next(next):
+      plan.noteGranted(next.owner, 1, 1, next.groupKey)
+      result.add(next.id)
+
+  test "every fourth grant goes to the oldest while urgent requests wait":
+    # Two normal requests older than nine urgent ones. Without the count
+    # both go last.
+    var requests = @[request(1, waited = 5000), request(2, waited = 4000)]
+    for id in 3'u64 .. 11'u64:
+      requests.add(request(id, priority = sessionPriorityUrgent, waited = 900))
+    check requests.grantAll == @[3'u64, 4, 5, 1, 6, 7, 8, 2, 9, 10, 11]
+    # An order without `priority` has no urgent requests: oldest first.
+    check requests.grantAll(keys = @[akStarvation, akArrival]) ==
+      @[1'u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+  test "the oldest goes by its arrival, and only a passed request counts":
+    # The oldest's turn does not use the lead: the normal request is older
+    # than the high one and goes first when the turn comes.
+    var requests = @[request(1, waited = 5000),
+      request(2, priority = sessionPriorityHigh, waited = 4000)]
+    for id in 3'u64 .. 6'u64:
+      requests.add(request(id, priority = sessionPriorityUrgent, waited = 900))
+    check requests.grantAll == @[3'u64, 4, 5, 1, 6, 2]
+    # Urgent requests that are older than everything else pass nobody.
+    requests.setLen(0)
+    for id in 1'u64 .. 5'u64:
+      requests.add(request(id, priority = sessionPriorityUrgent, waited = 900))
+    requests.add(request(6, waited = 800))
+    check requests.grantAll == @[1'u64, 2, 3, 4, 5, 6]
+
+  test "an oldest request that cannot be granted leaves its turn to the next":
+    # The turn is due. Request 1, the oldest, is refused (host memory, say);
+    # the next oldest goes before the urgent ones, and once it is granted
+    # they are first again. Giving the turn to the oldest alone lets urgent
+    # work pass request 2 for as long as request 1 is stopped.
+    var requests = @[request(1, waited = 5000), request(2, waited = 4000),
+      request(3, waited = 3000)]
+    for id in 4'u64 .. 5'u64:
+      requests.add(request(id, priority = sessionPriorityUrgent, waited = 900))
+    var plan = planAdmission(requests, initTable[string, OwnerLoad](),
+      AdmissionPolicy(maxWaitMillis: 500, urgentRun: toTable({"1000": 3'u32})))
+    var next: PendingRequest
+    var tried: seq[uint64]
+    while plan.next(next):
+      tried.add(next.id)
+      if next.id != 1: plan.noteGranted(next.owner, 1, 1)
+    check tried == @[1'u64, 2, 4, 5, 3]
+
+  test "a held urgent request does not use up the oldest's turn":
+    let requests = [request(1, waited = 5000),
+      request(2, priority = sessionPriorityUrgent, waited = 900),
+      request(3, priority = sessionPriorityUrgent, waited = 900)]
+    check grantAll(requests, run = toTable({"1000": 3'u32}), held = 2) ==
+      @[2'u64, 1, 3]
+
+  proc grantAllBut(refused: uint64; requests: openArray[PendingRequest];
+                   held: uint64): (seq[uint64], uint32) =
+    ## One pass that begins with the oldest's turn due, refuses `refused` and
+    ## grants the rest: the order tried, and the count it ends with.
+    var plan = planAdmission(requests, initTable[string, OwnerLoad](),
+      AdmissionPolicy(maxWaitMillis: 500, heldId: held,
+        urgentRun: toTable({"1000": 3'u32})))
+    var next: PendingRequest
+    while plan.next(next):
+      result[0].add(next.id)
+      if next.id != refused: plan.noteGranted(next.owner, 1, 1)
+    result[1] = plan.urgentRun.getOrDefault("1000")
+
+  test "an urgent backfill does not use up the turn of a blocked oldest":
+    # 2 is held; 1, the oldest, is refused; 3 is urgent and small enough to
+    # be granted past both. The turn is still 1's afterwards.
+    check grantAllBut(1, [request(1, waited = 5000),
+      request(2, priority = sessionPriorityUrgent, waited = 900),
+      request(3, priority = sessionPriorityUrgent, waited = 900)],
+      held = 2) == (@[2'u64, 1, 3], 3'u32)
+
+  test "a held normal request uses the turn when it is granted":
+    # Otherwise, while the oldest is blocked, every normal request held one
+    # after another would go before urgent work, not every fourth.
+    check grantAllBut(1, [request(1, waited = 5000), request(2, waited = 4000),
+      request(3, priority = sessionPriorityUrgent, waited = 900),
+      request(4, waited = 3000)], held = 2) == (@[2'u64, 3, 1, 4], 1'u32)
+
+  test "a plan of some requests gives nobody another's turn":
+    # The oldest request, 1, is not in the plan: urgent goes first there.
+    # With it in the plan the turn stands.
+    let all = [request(1, waited = 5000), request(2, waited = 4000),
+      request(3, priority = sessionPriorityUrgent, waited = 900)]
+    let policy = AdmissionPolicy(maxWaitMillis: 500,
+      urgentRun: toTable({"1000": 3'u32}))
+    check policy.policyForSome(all, all[1 .. 2]).urgentRun.len == 0
+    check policy.policyForSome(all, all[0 .. 1]).urgentRun == policy.urgentRun
+
+  test "the count of urgent grants is each owner's own and is carried on":
+    # Owner 1000 comes in with three urgent grants already made; owner 2000
+    # with none. Counting them together gives owner 2000 the turn as well.
+    var requests: seq[PendingRequest]
+    for i, owner in ["1000", "2000"]:
+      let base = uint64(i) * 10
+      requests.add(request(base + 1, owner = owner, waited = 5000))
+      requests.add(request(base + 2, owner = owner,
+        priority = sessionPriorityUrgent, waited = 900))
+    let run = toTable({"1000": 3'u32, "9": 2'u32})
+    let granted = requests.grantAll(run)
+    check granted.find(1'u64) < granted.find(2'u64)
+    check granted.find(12'u64) < granted.find(11'u64)
+    # What the caller is to keep: counts of owners that still have work.
+    var plan = planAdmission(requests, initTable[string, OwnerLoad](),
+      AdmissionPolicy(maxWaitMillis: 500, urgentRun: run))
+    check plan.urgentRun == toTable({"1000": 3'u32})
+
+  test "an order without priority ranks starved requests by arrival":
+    check order([request(1, waited = 900),
+      request(2, priority = sessionPriorityUrgent, waited = 500)],
+      maxWait = 500, keys = @[akStarvation, akArrival]) == @[1'u64, 2]
+
+  test "priority among starved requests takes nothing from another owner":
+    # Owner 1000 marks its younger request, of the group that has been busy
+    # longest, urgent. That changes which of ITS requests is next, and must
+    # not put it before owner 2000's older one. Breaking the tie between
+    # owners by the group's place does.
+    for share in [sbuDrf, sbuNone]:
+      check order([
+        request(1, owner = "1000", arrival = 50, waited = 900),
+        request(3, owner = "1000", priority = sessionPriorityUrgent,
+          arrival = 10, waited = 700),
+        request(2, owner = "2000", arrival = 30, waited = 800)],
+        maxWait = 500, share = share) == @[2'u64, 3, 1]
+
   test "the starvation bound applies within each owner's share":
     # The host is divided between owners first: owner 2000 holds less, so
     # its fresh request goes before owner 1000's starved one. Ranking starved

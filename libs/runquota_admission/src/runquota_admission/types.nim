@@ -1,3 +1,5 @@
+import std/tables
+
 import runquota_core
 
 type
@@ -66,6 +68,12 @@ type
     starved*: bool
       ## Set by `planAdmission`: the request has waited at least the
       ## starvation bound, and the order includes `starvation`.
+    held*: bool
+      ## Set by `planAdmission`: the caller is collecting freed capacity for
+      ## this request (`AdmissionPolicy.heldId`).
+    oldestsTurn*: bool
+      ## Set by the plan on every starved request of an owner whose oldest
+      ## is due a grant (`UrgentStartsInARow`): they are tried by arrival.
     groupKey*: string
       ## The daemon's key for the request's session group. Requests with the
       ## same key share one fair-share figure; see `fairShareCpu`.
@@ -89,6 +97,15 @@ type
     maxWaitMillis*: int64
       ## The starvation bound. Zero or negative turns it off, and so does an
       ## order without `starvation`.
+    heldId*: uint64
+      ## The request the caller is collecting freed capacity for (0: none).
+      ## While it is starved, no other starved request of its owner goes
+      ## before it, whatever their priorities.
+    urgentRun*: Table[string, uint32]
+      ## Per owner, how many starved `urgent` requests have been granted past
+      ## an older one since the oldest last had its turn.
+      ## The plan counts on from here (`urgentRun`); the caller keeps the
+      ## result for its next pass.
     capacityCpuMilli*: uint64
     capacityMemoryBytes*: uint64
       ## The host budget the owners' dominant shares are fractions of.

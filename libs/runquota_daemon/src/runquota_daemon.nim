@@ -9398,7 +9398,8 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   let floor = daemon.config.memoryFloorBytes
   let fitBase = sample.availableBytes -
     min(sample.availableBytes, daemon.lastUntouched.bytes)
-  var plan = planAdmission(candidates, daemon.ownerLoads(), policy)
+  var plan = planAdmission(candidates, daemon.ownerLoads(),
+    policy.policyForSome(pending, candidates))
   var candidate: PendingRequest
   var shares = 0'u64
   while plan.next(candidate):
@@ -9748,6 +9749,10 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     order: daemon.config.admissionOrder,
     shareBetweenUsers: daemon.config.shareBetweenUsers,
     maxWaitMillis: daemon.config.admissionMaxWaitMillis,
+    # A hold outlives the pass that began it: a higher-priority request that
+      # starves meanwhile must not take the held request's place.
+    heldId: daemon.backfillHeldId,
+    urgentRun: daemon.urgentRun,
     capacityCpuMilli: uint64(daemon.config.cpuSlots.value),
     capacityMemoryBytes: daemon.config.memoryBytes.value)
   # The memory set aside for starved memory-heavy requests, for the whole
@@ -9798,9 +9803,15 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     width
 
   # THE RESERVED PASS.
-  if reservedPending.len > 0:
+  if reservedPending.len == 0:
+    daemon.urgentRunReserved.clear()
+  else:
+    # Every fourth grant to the oldest is counted for this pass on its own:
+    # its oldest request is not the owner's oldest.
+    var reservedPolicy = policy
+    reservedPolicy.urgentRun = daemon.urgentRunReserved
     var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
-      policy)
+      reservedPolicy)
     while promoted < maxDecisions and reservedPlan.next(candidate):
       if not daemon.leaseFile.hasFreeSlot:
         # No slot to record a grant in: everything waits, as for a budget
@@ -9876,6 +9887,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         waiting = true
         if headWaiter == 0'u64:
           headWaiter = candidate.id
+    daemon.urgentRunReserved = reservedPlan.urgentRun
     if grantedInPass.len > 0:
       # A class whose every waiter was served no longer has its idle
       # reservation held for it.
@@ -10104,6 +10116,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
           # A new hold: leases granted past an earlier one are ordinary
           # running work for this one, which waits for them to end.
           daemon.startBackfillHold(candidate.id)
+  daemon.urgentRun = plan.urgentRun
   if promoted >= maxDecisions:
     # The pass stopped early; what it did not reach may be waiting too.
     waiting = true

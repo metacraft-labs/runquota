@@ -329,6 +329,38 @@ when defined(linux):
       check daemon.state(heavy) == leaseStateGranted
       removeDir(root)
 
+    test "the set-aside does not give a heavy request the oldest's turn":
+      # Three urgent grants are counted, so the turn is the oldest's: a light
+      # request that waits for a pool. Of the two heavy ones the urgent one
+      # is set aside for. Counting the turn among the heavy ones alone sets
+      # memory aside for the older, normal one.
+      let root = scratch("turn")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 30'u64 * GiB)
+      var daemon = testDaemon(root, "\n[pools]\ntoken = 1\n")
+      daemon.config.admissionMaxWaitMillis = 60_000
+      let key = sessionGroupKey(userPeer(alice), "urgent")
+      daemon.sessionGroups[key] = SessionGroupRow(key: key, name: "urgent",
+        ownerKnown: true, ownerUid: int64(alice),
+        priority: sessionPriorityUrgent, sessions: 1, busySince: 1)
+      daemon.sessions[3'u64] = SessionRow(id: sessionId(3'u64),
+        name: "alice-urgent", peer: userPeer(alice), groupKey: key)
+      let holder = daemon.offer(1, 6'u64 * GiB, pool = "token")
+      check daemon.state(holder) == leaseStateGranted
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      let oldest = daemon.offer(1, 256'u64 * MiB, pool = "token")
+      let normal = daemon.offer(1, 8'u64 * GiB)
+      let urgent = daemon.offer(3, 8'u64 * GiB)
+      for id in [oldest, normal, urgent]:
+        check daemon.state(id) == leaseStateQueued
+        daemon.leases[id].queuedAtMillis -= 70_000
+      daemon.urgentRun[ownerKeyOf(userPeer(alice))] = 3'u32
+      discard daemon.promote()
+      check toSeq(daemon.memoryPass.setAsideFor.keys) == @[urgent]
+      removeDir(root)
+
     test "a request the ledger cannot grant now sets nothing aside":
       # The request waits on a pool held by alice's lease, so the ledger
       # would not grant it (nor could predictive reclaim, which admits CPU

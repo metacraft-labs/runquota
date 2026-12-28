@@ -1458,6 +1458,10 @@ type
       ## there when the hold began, less every grant made past it since
       ## (never given back). Capacity freed while the request is held is
       ## COLLECTED for it, so backfill takes only what was already free.
+    urgentRun*: Table[string, uint32]
+    urgentRunReserved*: Table[string, uint32]
+      ## `AdmissionPolicy.urgentRun` between passes, for the ordinary pass
+      ## and for the reserved one.
     usageAtLastPass*: Table[string, MachineUsage]
     groupUsageAtLastPass*: Table[string, uint32]
       ## Each machine's and CPU group's usage at the end of the last
