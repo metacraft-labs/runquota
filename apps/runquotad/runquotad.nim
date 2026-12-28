@@ -175,7 +175,7 @@ when isMainModule:
   var config = defaultDaemonConfig(defaultEndpoint())
   config.exitWithParentPid = exitWithParentPid
   config.socketActivation = socketActivation
-  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes SIZE] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes SIZE] [--cpu-pressure-file PATH] [--load-file PATH] [--io-pressure-file PATH] [--memory-psi-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
+  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes SIZE] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes SIZE] [--cpu-pressure-file PATH] [--load-file PATH] [--load-limit N|off] [--io-pressure-file PATH] [--memory-psi-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
   var measurementSwitches: seq[string]
   var i = 0
   while i < args.len:
@@ -263,6 +263,18 @@ when isMainModule:
         echo "runquotad: --cpu-pressure-file needs a path\n" & usage
         quit 2
       config.cpuPressureFile = args[i + 1]
+      i += 2
+    of "--load-limit":
+      # `admission.load-limit` for this launch, in the file's own spelling.
+      # Recorded as a FLAG, as `--cpu-milli` is: a reload re-applies it over
+      # the file.
+      var limit = 0.0
+      if i + 1 >= args.len or not parseLoadLimit(args[i + 1], limit):
+        echo "runquotad: --load-limit needs a multiple of the logical " &
+          "processors from " & $MinLoadLimit & " to " & $int(MaxLoadLimit) &
+          ", such as 1.5, or off\n" & usage
+        quit 2
+      config.budgetFlags.loadLimit = some(limit)
       i += 2
     of "--load-file":
       # The host's one-minute load, which the host-load ceiling over every
@@ -577,6 +589,9 @@ when isMainModule:
         "queued this long is served before its user's others (default " &
         "120000; 0 turns the bound off); overrides the host file's " &
         "admission.max-wait\n" &
+        "  --load-limit N|off  grant no new host lease while the one-minute " &
+        "load is above N times the logical processors (default 1.5); " &
+        "overrides the host file's admission.load-limit\n" &
         "  --vm-link-vsock-port PORT  accept links from the RunQuota daemons " &
         "of registered virtual machines on this vsock port (default: none; " &
         "an unlinked VM is charged its full shape)\n" &

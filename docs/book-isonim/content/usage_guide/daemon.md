@@ -286,7 +286,14 @@ load-limit = "3"             # x the logical processors, or "off"
 the load is read, whether it could be, the last reading, the processors, the
 limit and the load it stands for, whether the last pass held anything for
 it, which requests it held, and how many passes it has held. A `runquotad`
-older than `load-limit` refuses a file that sets it.
+older than `load-limit` refuses a file that sets it, and so does a client:
+clients read `[enforcement]` from the same file, and one that refuses it goes
+on without cgroup placement. While a host still runs older clients, leave the
+key out of the file and start the daemon with `--load-limit 3` (or
+`--load-limit off`). The flag wins over the key, also after a reload. The
+limit in force is `limit_x` in the status above; `runquota config show`
+prints only what the file says. A `runquotad` older than the flag does not
+start with it, so take it out before you go back to one.
 
 
 A second gate watches the disk. CPU pressure says runnable threads wait for
@@ -921,6 +928,7 @@ CPU pressure:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cpu-pressure-file PATH` | `/proc/pressure/cpu` | Where the CPU pressure signal that corrects predictive admission and stops widening is read (a file in the kernel's PSI format). |
+| `--load-limit N\|off` | the host file's `admission.load-limit`, else `1.5` | The host-load ceiling for this launch, as a multiple of the logical processors, or `off`. Wins over the file, also after a reload; the reload answer then names `admission.load-limit` as pinned. |
 | `--load-file PATH` | `/proc/loadavg` | Where the host's one-minute load, which the host-load ceiling compares with `admission.load-limit`, is read: the first field of a file in `/proc/loadavg`'s format. On macOS and Windows the default means the platform's own reading; another path replaces it on every platform, for tests. |
 | `--host-cpu-busy-file PATH` | the ambient sampler | Read the host's busy CPU share, which predictive admission takes background demand from, as one percentage (0-100) from this file. For tests: what other tenants of a shared host keep busy is neither controllable nor repeatable. An unreadable file means no reclaimed grants. |
 

@@ -126,6 +126,10 @@ type
     cpuShareGroups*: HashSet[string] ## `--cpu-share-group ID=...`
     admissionMaxWaitMillis*: Option[int64]
       ## `--admission-max-wait-millis`, over the file's `admission.max-wait`.
+    loadLimit*: Option[float64]
+      ## `--load-limit`, over the file's `admission.load-limit`. A flag for
+      ## it because CLIENTS READ THE HOST FILE TOO: one that is older than
+      ## the key refuses the whole file, its enforcement keys included.
 
   DaemonConfig* = object
     endpoint*: Endpoint

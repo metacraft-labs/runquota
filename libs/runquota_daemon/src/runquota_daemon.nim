@@ -291,7 +291,8 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
 proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
   ## `admission.predictive`, `horizon`, `pressure-high` and `pressure-low`:
   ## the file's value or the default, recomputed whole on every reload so
-  ## an unset key goes back to its default. No flag names them.
+  ## an unset key goes back to its default. No flag names them, except
+  ## `--load-limit`, which wins over the file here and on every reload.
   config.predictiveAdmission = host.admissionPredictive.get(false)
   config.smallJobsPass = host.admissionSmallJobsPass.get(false)
   # Recomputed with the other file-only keys, so an unset key goes back to
@@ -305,7 +306,8 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
     host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
   config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
-  config.loadLimit = host.loadLimit.get(DefaultLoadLimit)
+  config.loadLimit = config.budgetFlags.loadLimit.get(
+    host.loadLimit.get(DefaultLoadLimit))
   config.ioPressureHighPct =
     host.ioPressureHighPct.get(DefaultIoPressureHighPct)
   config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
@@ -5099,6 +5101,8 @@ proc pinnedKeys*(config: DaemonConfig): seq[string] =
       result.add("machine.cpu_milli")
   if flags.admissionMaxWaitMillis.isSome:
     result.add("admission.max-wait")
+  if flags.loadLimit.isSome:
+    result.add("admission.load-limit")
   var names: seq[string] = @[]
   for name in flags.pools.keys:
     names.add(name)
