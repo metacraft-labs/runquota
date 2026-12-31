@@ -6,47 +6,50 @@
 
 ## Installation
 
-### Quick install
-
-Install the latest release using the official Metacraft Labs bootstrapper:
-
-- **POSIX Shell (Linux, macOS, WSL)**:
-  ```bash
-  curl -fsSL https://install-package.metacraft-labs.com/runquota/sh | sh
-  ```
-- **PowerShell (Windows)**:
-  ```powershell
-  irm https://install-package.metacraft-labs.com/runquota/pwsh | iex
-  ```
-
 ### Package managers
 
 RunQuota is published across official Metacraft package repositories:
 
-- **Debian / Ubuntu**:
+- **Debian / Ubuntu** (x86_64 only): add the signed repository, then install.
   ```bash
+  curl -fsSLo metacraft-labs-archive-keyring.asc https://deb.metacraft-labs.com/keys/metacraft-labs-archive-keyring.asc
+  gpg --show-keys --with-fingerprint metacraft-labs-archive-keyring.asc
+  # It must print: 22F8 0A4A 65B0 8E36 AEA8  9F57 E127 BF3A C4CE 1719
+  sudo install -m 0644 metacraft-labs-archive-keyring.asc /usr/share/keyrings/
+  sudo tee /etc/apt/sources.list.d/metacraft-labs.sources <<'EOF'
+  Types: deb
+  URIs: https://deb.metacraft-labs.com
+  Suites: stable
+  Components: main
+  Signed-By: /usr/share/keyrings/metacraft-labs-archive-keyring.asc
+  EOF
+  sudo apt-get update
   sudo apt-get install -y runquota
   ```
-  *(Requires `deb.metacraft-labs.com` repository keyring; see [docs](https://metacraft-labs.github.io/runquota/))*
-- **Fedora / RHEL / openSUSE**:
+- **Fedora / RHEL** (x86_64 only): add the signed repository, then install.
   ```bash
-  sudo dnf install -y runquota
+  sudo tee /etc/yum.repos.d/metacraft-labs.repo <<'EOF'
+  [metacraft-labs]
+  name=Metacraft Labs
+  baseurl=https://rpm.metacraft-labs.com
+  enabled=1
+  gpgcheck=1
+  repo_gpgcheck=1
+  gpgkey=https://rpm.metacraft-labs.com/rpmkey.pub
+  EOF
+  sudo dnf install runquota
   ```
-  *(Requires `rpm.metacraft-labs.com` repository)*
-- **macOS (Homebrew)**:
+  On the first install `dnf` asks to import the repository key. Accept it only if
+  its fingerprint is `22F8 0A4A 65B0 8E36 AEA8 9F57 E127 BF3A C4CE 1719`.
+- **macOS (Homebrew)** (Apple silicon):
   ```bash
   brew tap metacraft-labs/metacraft
   brew install runquota
   ```
-- **Windows (Scoop / MSI)**:
-  ```powershell
-  scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
-  scoop install runquota
-  ```
-  *Native Windows MSI installers are also published on [GitHub Releases](https://github.com/metacraft-labs/runquota/releases).*
-- **Nix**:
+- **Windows**: There is no Windows package at the moment.
+- **Nix** (x86_64 Linux, Apple silicon macOS):
   ```bash
-  nix profile install github:metacraft-labs/nixpkgs#runquota
+  nix profile install github:metacraft-labs/nixpkgs/nixpkgs-unstable-metacraft#runquota
   ```
 
 Direct binary archives and release checksums are available on [GitHub Releases](https://github.com/metacraft-labs/runquota/releases).
